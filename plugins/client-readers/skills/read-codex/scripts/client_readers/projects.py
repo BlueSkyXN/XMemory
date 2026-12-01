@@ -29,8 +29,12 @@ def run(ctx, args):
         return rows[path]
     for path in ctx.projects:
         ensure(path)
-    for session in ctx.sessions:
+    sessions = ctx.adapter.project_sessions(ctx, args.since) if ctx.client == 'codex' else ctx.sessions
+    for session in sessions:
         if args.since and epoch(session.get('last')) < args.since:
+            if ctx.client == 'codex' and ctx.session_warnings.get(session['source']):
+                for path in session['cwds']:
+                    ensure(path)
             continue
         for path in session['cwds']:
             row = ensure(path)

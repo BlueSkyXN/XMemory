@@ -4,6 +4,18 @@
 
 当前版本为 XMemory 1.8.2 / Client Readers 0.3.0。发行附件与对应提交见 [1.8.2 Release](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.2)，提交检查见 [PR #25](https://github.com/BlueSkyXN/XMemory/pull/25) 和 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions)。下方按实验日期保留过程记录和仍待验收的范围。
 
+## 读取器近期活动、缺失正文与 SQLite 只读修复（2026-12-01，本地验证）
+
+基线为 `2bf01cc`。在 macOS 上使用合成客户端目录，Python 3.11.9 全套 198 项、Python 3.9.6 运行时四组 182 项全部通过。包检查、六份技能副本同步检查及三个本地 ZIP 的 CRC、内外 SHA256 校验通过。
+
+| 解压后执行的技能入口 | 两套 Python 的实测结果 |
+|---|---|
+| Codex `projects --since` | 跨月续聊的压缩归档按最新事件时间入选。将筛选起点移到续聊次日，项目退出结果。 |
+| Antigravity `sessions search` | 索引有四步、整个 `brain/` 缺失时返回 `transcript_missing`、`scan_complete=false` 和 `content_status=partial`。 |
+| Qoder CN `sessions read` | 在只有主库和 WAL 的只读目录中读到已提交消息。未提交消息未进入结果，源文件清单、内容和修改时间均一致。 |
+
+回归测试另覆盖原生时间索引过期、未知时间、子会话与项目筛选，以及复制期间源库持续变化的告警。首次兼容检查发现系统 Python 3.9.6 无法以普通只读连接打开只有主库的 WAL 模式副本。对已固定且没有日志的私有副本启用 `immutable` 后，两组测试及解压入口复测通过。本轮范围为本地源码及构建包。
+
 ## 1.8.2 / Client Readers 0.3.0 Antigravity CLI 读取（2026-11-25）
 
 基线 `86e264f`，新增 read-antigravity，读取 Antigravity CLI 1.5.16 的会话索引库与 `brain/<ID>/` 正文 JSONL；该客户端没有原生记忆存储。XMemory 升至 1.8.2，三个技能只在来源说明中加入 read-antigravity。

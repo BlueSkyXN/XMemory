@@ -714,13 +714,13 @@ class ProjectTests(MemoryFixture):
         self.assertEqual(main['aliases'], [str(alias)])
         self.assertIn('memory_without_sessions', by_path[str(alone)]['flags'])
 
-    def test_codex_projects_metadata_reader_only_consumes_first_line(self):
+    def test_codex_projects_uses_first_line_for_identity_and_project(self):
         self.codex_session('one', '', extra=[{'type': 'turn_context', 'payload': {'cwd': '/fixture/later'}}])
         ctx = self.ctx('codex')
         self.assertEqual(ctx.sessions[0]['cwds'], [str(self.project)])
         self.assertNotIn('/fixture/later', json.dumps(ctx.sessions))
         from client_readers.clients import codex
-        with mock.patch.object(codex, 'recent_injection', side_effect=AssertionError('projects 不得读会话正文')):
+        with mock.patch.object(codex, 'recent_injection', side_effect=AssertionError('projects 不检查记忆注入')):
             out = projects.run(ctx, argparse.Namespace(since=None, offset=0, limit=200))
         self.assertEqual([r['path'] for r in out['items']], [str(self.project)])
 
@@ -733,6 +733,68 @@ class ProjectTests(MemoryFixture):
         self.assertEqual(out['items'], [])
         self.assertFalse(out['coverage']['scan_complete'])
         self.assertTrue(out['warnings'][0].startswith('unsupported_session_header:'))
+
+    def test_codex_recent_projects_include_resumed_session_by_event_time(self):
+        from client_readers.common import epoch
+        for directory in ('sessions', 'archived_sessions'):
+            source = self.jsonl('.codex/' + directory + '/resumed.jsonl', [
+                {'type': 'session_meta', 'timestamp': '2026-11-01T09:00:00Z',
+                 'payload': {'id': directory, 'cwd': str(self.project)}},
+                {'type': 'response_item', 'timestamp': '2026-11-24T10:00:00Z',
+                 'payload': {'type': 'message', 'role': 'user', 'content': '继续'}},
+                {'type': 'turn_context', 'payload': {'cwd': '/fixture/another-project'}},
+            ])
+            os.utime(source, (epoch('2026-12-01'),) * 2)
+        args = cli.parser('codex').parse_args(['projects', '--since', '2026-11-20'])
+        result = projects.run(self.ctx('codex'), args)
+        self.assertEqual([r['path'] for r in result['items']], [str(self.project)])
+        sessions = result['items'][0]['sessions']
+        self.assertEqual(sessions['count'], 2)
+        self.assertEqual(epoch(sessions['first']), epoch('2026-11-01T09:00:00Z'))
+        self.assertEqual(epoch(sessions['last']), epoch('2026-11-24T10:00:00Z'))
+        args.since = epoch('2026-11-25')
+        self.assertEqual(projects.run(self.ctx('codex'), args)['items'], [])
+
+    def test_codex_project_activity_index_checks_identity_path_and_freshness(self):
+        from client_readers.clients import codex
+        from client_readers.common import epoch
+        args = cli.parser('codex').parse_args(['projects'])
+        project_last = epoch('2026-11-24T10:00:00Z')
+        source = self.jsonl('.codex/sessions/sample.jsonl', [
+            {'type': 'session_meta', 'timestamp': '2026-11-01T09:00:00Z',
+             'payload': {'id': 'sample', 'cwd': str(self.project)}},
+            {'type': 'response_item', 'timestamp': '2026-11-24T10:00:00Z'},
+        ])
+        os.utime(source, (project_last,) * 2)
+        with closing(sqlite3.connect(self.home / '.codex/state_9.sqlite')) as old:
+            old.execute('CREATE TABLE threads(id TEXT, rollout_path TEXT, updated_at INTEGER)')
+        index = self.home / '.codex/state_10.sqlite'
+        with closing(sqlite3.connect(index)) as con:
+            con.execute('CREATE TABLE threads(id TEXT, rollout_path TEXT, updated_at INTEGER, updated_at_ms INTEGER)')
+            for sid, stored_path, millis, scanned in (
+                ('sample', source, project_last * 1000 + 250, False),
+                ('sample', source, None, False),
+                ('different', source, project_last * 1000, True),
+                ('sample', source.with_suffix('.other'), project_last * 1000, True),
+                ('sample', source, (project_last - 86400) * 1000, True),
+            ):
+                with self.subTest(sid=sid, path=stored_path, millis=millis):
+                    con.execute('DELETE FROM threads')
+                    con.execute('INSERT INTO threads VALUES(?, ?, ?, ?)', (sid, str(stored_path), project_last, millis))
+                    con.commit()
+                    with mock.patch.object(codex, 'json_rows', wraps=codex.json_rows) as read_activity:
+                        row = projects.run(self.ctx('codex'), args)['items'][0]
+                    self.assertEqual(read_activity.called, scanned)
+                    expected = millis / 1000 if millis and not scanned else project_last
+                    self.assertEqual(epoch(row['sessions']['last']), expected)
+
+    def test_codex_date_filter_reports_session_without_recorded_timestamps(self):
+        self.jsonl('.codex/sessions/undated.jsonl', [
+            {'type': 'session_meta', 'payload': {'id': 'undated', 'cwd': str(self.project)}}])
+        result = projects.run(self.ctx('codex'), cli.parser('codex').parse_args(['projects', '--since', '2026-11-20']))
+        self.assertEqual(result['items'][0]['sessions'], {'count': 0, 'first': None, 'last': None})
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertTrue(any(w.startswith('session_time_unknown:') for w in result['warnings']))
 
     def test_codex_projects_reports_compressed_unread_count(self):
         from client_readers import runtime
@@ -1041,3 +1103,10 @@ class AntigravityMemoryTests(MemoryFixture):
         self.assertTrue(located['coverage']['scan_complete'])
         self.assertEqual(located['known_non_memory'], [str(self.home / '.gemini/antigravity-cli/brain')])
         self.assertEqual(self.snapshot(), before)
+
+    def test_projects_reports_indexed_steps_without_session_directory(self):
+        (self.home / '.gemini/antigravity-cli/brain' / self.TOP).rename(self.home / 'unavailable')
+        result = projects.run(self.ctx('antigravity'), cli.parser('antigravity').parse_args(['projects']))
+        self.assertEqual(result['items'][0]['sessions']['count'], 1)
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertTrue(any(w.startswith('transcript_missing:') and self.TOP in w for w in result['warnings']))

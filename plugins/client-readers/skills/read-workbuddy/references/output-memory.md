@@ -85,7 +85,9 @@ Codex V1/V2 正规 store 另有 `last_written`。仅 `memory locate` 计算 `rec
 
 `parent` 为最近祖先项目行的主路径，比较时同时检查主路径及 aliases；宽根不参与父子关系，没有祖先时为 null。`children` 为 parent 指向本行的直接子项目数。两项均在 --project 筛选与分页之前计算，筛选后保留原值，供调用方按父项目分组。
 
-`flags`：`case_variant`、`alias`、`collision`、`nested`、`broad_root`、`unmounted`、`memory_without_sessions`、`orphan_nearby`。等于自身 anchor 的文件系统根（含 Windows 盘符根）、用户主目录和 macOS 根目录下 Volumes 的直接子目录标为 `broad_root`，计算 `nested` 时既不作父目录也不作子目录。其余父子项目标为 `nested`。同 inode 的路径合为 aliases；不同 inode 的 worktree 与大小写变体并列，不替用户合并项目。Codex 会话元数据仅取首行 `session_meta`，中途切换目录不计入总览，精确归属用 `sessions read`。
+`flags`：`case_variant`、`alias`、`collision`、`nested`、`broad_root`、`unmounted`、`memory_without_sessions`、`orphan_nearby`。等于自身 anchor 的文件系统根（含 Windows 盘符根）、用户主目录和 macOS 根目录下 Volumes 的直接子目录标为 `broad_root`，计算 `nested` 时既不作父目录也不作子目录。其余父子项目标为 `nested`。同 inode 的路径合为 aliases；不同 inode 的 worktree 与大小写变体并列，不替用户合并项目。
+
+Codex 的项目归属取 rollout 首行 `session_meta`。最近活动优先取原生线程索引里与 ID、原件路径匹配的更新时间。原件晚于该时间或缺少匹配项时，按 rollout 记录中的最新时间筛选与排序。时间缺失时 `last` 为 null，按日期查询会在该项目报告 `session_time_unknown`，只计入已确认的近期会话。会话中途切换目录的归属可用 `sessions read` 核对。
 
 ## 运行环境
 

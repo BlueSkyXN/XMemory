@@ -125,7 +125,7 @@ python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --qu
 
 正文先遮蔽，再检索和切片，字符偏移基于遮蔽后的文本。会话 `--text-offset` 要与 `--record` 配合；记忆 `--section` 和 `--text-offset` 互斥。章节截断后按返回的 `next_text_offset` 继续，并将 `--max-chars` 限在 `section_end - next_text_offset` 内。
 
-`coverage.scan_complete` 结合扫描缺口和结果分页判断，长文本还需检查各条截断字段。SQLite 只保证单次只读事务内一致，跨请求仍为活数据，无法使用 JSONL 的 `--snapshot` 冻结。
+`coverage.scan_complete` 结合扫描缺口和结果分页判断，长文本还需检查各条截断字段。SQLite 查询在私有临时副本上读取已提交数据，系统临时目录需要容纳本次查询的数据库及日志。下一次分页重新读取当时的数据。
 
 | 输出 | schema |
 |---|---|

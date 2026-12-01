@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -13,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 MAX_LINE = 8 * 1024 * 1024
 TEXT_TYPES = {"text", "input_text", "output_text"}
@@ -161,17 +163,72 @@ def fingerprint(path):
     return hashlib.sha256(f"{path}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}".encode()).hexdigest()[:24]
 
 
+def database_files(path):
+    """主库和持久日志共同决定可读取的提交；SHM 索引由 SQLite 在副本上重建。"""
+    files = {}
+    for source in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal")):
+        try:
+            stat = source.stat()
+        except FileNotFoundError:
+            if source == path:
+                raise
+            continue
+        files[source] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return files
+
+
+@contextmanager
+def open_database_snapshot(path):
+    for _ in range(3):
+        with TemporaryDirectory(prefix="client-readers-") as folder:
+            target = Path(folder) / path.name
+            try:
+                before = database_files(path)
+                for source in before:
+                    shutil.copyfile(source, target.parent / source.name)
+                if before != database_files(path):
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise sqlite3.OperationalError(f"无法读取数据库副本 {path}: {exc}") from exc
+            # 已固定且只有主库的副本可声明 immutable，兼容不能为只读连接初始化 WAL 的 SQLite。
+            options = "?mode=ro&immutable=1" if len(before) == 1 else "?mode=ro"
+            with closing(sqlite3.connect(target.as_uri() + options, uri=True, timeout=2)) as con:
+                con.row_factory = sqlite3.Row
+                con.execute("PRAGMA query_only=ON")
+                con.execute("BEGIN")
+                yield con
+            return
+    raise sqlite3.OperationalError(f"数据库或日志在复制期间变化或已移走，请重试: {path}")
+
+
+_request_databases = ContextVar("client_reader_databases", default=None)
+
+
+@contextmanager
+def database_request():
+    """同一检索命令可以逐个读取数百个会话，每个来源只复制、打开一次。"""
+    with ExitStack() as stack:
+        token = _request_databases.set((stack, {}))
+        try:
+            yield
+        finally:
+            _request_databases.reset(token)
+
+
 @contextmanager
 def database(path):
-    # 不使用 immutable=1：活库的 WAL 也必须可见；不做 checkpoint/迁移。
-    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
-    try:
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA query_only=ON")
-        con.execute("BEGIN")
-        yield con
-    finally:
-        con.close()
+    path = path.resolve()
+    request = _request_databases.get()
+    if request is None:
+        with open_database_snapshot(path) as con:
+            yield con
+    else:
+        stack, connections = request
+        if path not in connections:
+            connections[path] = stack.enter_context(open_database_snapshot(path))
+        yield connections[path]
 
 
 def columns(con, table, required):
