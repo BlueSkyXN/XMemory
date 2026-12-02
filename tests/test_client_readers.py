@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import sqlite3
@@ -481,10 +482,23 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(Path(str(p) + "-wal").exists())
         c.execute("INSERT INTO chat_session_messages VALUES(?,?,?,?,?)", ("session-demo", "pending", 2,
                   json.dumps({"role": "user", "text": "尚未提交"}), 2))
-        before = {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in self.root.iterdir()}
+
+        def source_snapshot():
+            files = {}
+            for path in self.root.iterdir():
+                stat = path.stat()
+                data = b""
+                if stat.st_size:
+                    # Windows 上 SQLite 的字节锁限制普通读取，共享内存支持只读映射。
+                    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as view:
+                        data = view[:]
+                files[path.name] = (data, stat.st_mtime_ns)
+            return files
+
+        before = source_snapshot()
         items = self.read("qodercn", p, "read", "--session", "session-demo")["items"]
         self.assertEqual([item["text"] for item in items], ["WAL 中已提交"])
-        self.assertEqual({f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in self.root.iterdir()}, before)
+        self.assertEqual(source_snapshot(), before)
 
     def test_closed_wal_database_read_never_creates_source_sidecars(self):
         path = self.qoder_db()

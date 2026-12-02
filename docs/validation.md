@@ -2,7 +2,7 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-当前版本为 XMemory 1.8.3 / Client Readers 0.3.1。[发行附件](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)
+当前版本为 XMemory 1.8.3 / Client Readers 0.3.1。[发行附件](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [PR #26 及跨平台检查](https://github.com/BlueSkyXN/XMemory/pull/26)
 
 ## 1.8.3 / Client Readers 0.3.1 近期活动、缺失正文与 SQLite 只读修复（2026-12-01，本地验证）
 
@@ -15,6 +15,8 @@
 | Qoder CN `sessions read` | 在只有主库和 WAL 的只读目录中读到已提交消息。未提交消息未进入结果，源文件清单、内容和修改时间均一致。 |
 
 回归测试另覆盖原生时间索引过期、未知时间、子会话与项目筛选，以及复制期间源库持续变化的告警。首次兼容检查发现系统 Python 3.9.6 无法以普通只读连接打开只有主库的 WAL 模式副本。对已固定且没有日志的私有副本启用 `immutable` 后，两组测试及解压入口复测通过。本轮范围为本地源码及构建包。
+
+2026-12-02 首轮 Windows CI 在测试记录源文件内容时遇到 SQLite 字节锁。测试改用只读内存映射，继续逐文件比较内容和修改时间。[首轮运行记录](https://github.com/BlueSkyXN/XMemory/actions/runs/46779601632)
 
 ## 1.8.2 / Client Readers 0.3.0 Antigravity CLI 读取（2026-11-25）
 
