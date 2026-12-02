@@ -12,11 +12,11 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from ..common import ReaderError, columns, database, epoch, iso, json_rows, tool_text
-from ..sessions import event, summary
+from ..sessions import event, project_matches, summary
 
 INDEX = 'conversation_summaries.db'
 FULL, TRUNCATED = 'transcript_full.jsonl', 'transcript.jsonl'
-UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.IGNORECASE | re.ASCII)
 USER = ('USER_EXPLICIT', 'USER_INPUT')
 PLANNER = ('MODEL', 'PLANNER_RESPONSE')
 TOOL_RESULT = ('MODEL', 'GENERIC')
@@ -61,8 +61,14 @@ def index_rows(root, warnings):
             with database(path) as con:
                 columns(con, 'conversation_summaries', ['conversation_id', 'title', 'workspace_uris',
                                                         'last_modified_time', 'parent_conversation_id'])
-                return {r['conversation_id']: {k: r[k] for k in r.keys()}
-                        for r in con.execute('SELECT * FROM conversation_summaries')}
+                result = {}
+                for row in con.execute('SELECT * FROM conversation_summaries'):
+                    sid = row['conversation_id']
+                    if isinstance(sid, str) and UUID.fullmatch(sid):
+                        result[sid] = dict(row)
+                    else:
+                        warnings.append(f'invalid_shape: {path}/conversation_id; 预期会话 UUID')
+                return result
         except sqlite3.OperationalError as exc:
             # 客户端运行中重置 WAL 时，只读连接可能短暂无法打开；有限重试后再报告缺口。
             if attempt == 2:
@@ -74,16 +80,20 @@ def index_rows(root, warnings):
             return None
 
 
-def transcript(directory):
+def transcript(directory, row, warnings):
     for name in (FULL, TRUNCATED):
         path = directory / '.system_generated/logs' / name
         if path.is_file() and not path.is_symlink():
             return path
+    if row and row.get('step_count') != 0:
+        steps = row.get('step_count')
+        detail = f'索引记录 {steps} 步' if isinstance(steps, int) and steps > 0 else '索引步数未知'
+        warnings.append(f'transcript_missing: {directory}; {detail}')
     return None
 
 
 def resolve(root, warnings):
-    """返回 (数据根, [(会话目录, 正文文件或 None, 是否显式指定)])；数据根用于定位索引库。"""
+    """返回索引根和显式来源；来源为 None 时枚举整个 brain 与索引。"""
     if root.is_file():
         if root.name in (FULL, TRUNCATED) and root.parent.name == 'logs' and \
                 root.parent.parent.name == '.system_generated':
@@ -92,17 +102,24 @@ def resolve(root, warnings):
             return base, [(directory, root, True)]
         warnings.append(f'unsupported_source: {root}')
         return None, []
-    if root.name != 'brain' and ((root / 'brain').is_dir() or (root / INDEX).is_file()):
-        if not (root / 'brain').is_dir():
-            return root, []
-        root = root / 'brain'
+    # None 表示整库枚举，需同时检查索引中有步骤但没有目录的会话。
+    if (root / 'brain').is_dir() or (root / INDEX).is_file():
+        return root, None
     if root.name == 'brain':
-        return root.parent, [(p, None, False) for p in root.iterdir() if p.is_dir() and UUID.fullmatch(p.name)]
-    if (root / '.system_generated').is_dir():
+        return root.parent, None
+    if (root / '.system_generated').is_dir() or (root.parent.name == 'brain' and UUID.fullmatch(root.name)):
         base = root.parent.parent if root.parent.name == 'brain' else None
         return base, [(root, None, True)]
     warnings.append(f'unsupported_source: {root}')
     return None, []
+
+
+def indexed_directories(base, index):
+    brain = base / 'brain'
+    names = set(index or ())
+    if brain.is_dir():
+        names.update(p.name for p in brain.iterdir() if p.is_dir() and UUID.fullmatch(p.name))
+    return [(brain / name, None, False) for name in sorted(names)]
 
 
 def record_kind(row):
@@ -171,7 +188,7 @@ def catalogue(args, warnings, source_warnings=None):
     roots = [Path(p).expanduser().resolve() for p in args.root] if args.root else \
         [Path.home() / '.gemini/antigravity-cli']
     sid = args.session.split(':')[-1] if args.session else None
-    candidates, indexes = [], {}
+    candidates, indexes = {}, {}
     for root in roots:
         if not root.exists():
             warnings.append(f'source_unavailable: {root}')
@@ -182,6 +199,8 @@ def catalogue(args, warnings, source_warnings=None):
         elif base is None and directories:
             warnings.append(f'index_unavailable: {root}; 不在 Antigravity 数据根内，标题、项目与父会话未知')
         meta = indexes.get(base) if base is not None else None
+        if directories is None:
+            directories = indexed_directories(base, meta)
         for directory, path, explicit in directories:
             if sid and directory.name != sid:
                 continue
@@ -189,19 +208,25 @@ def catalogue(args, warnings, source_warnings=None):
             # 子会话只在列表范围内默认隐藏；按 ID 点名或直接指定来源时照常读取。
             if row and row.get('parent_conversation_id') and not (explicit or sid or args.include_subagents):
                 continue
-            path = path or transcript(directory)
+            local = []
+            path = path or transcript(directory, row, local)
             if path is None:
-                # 未运行过的空会话只有上传和草稿目录；有步骤却缺正文才是缺口。
-                if row and (row.get('step_count') or 0) > 0:
-                    warnings.append(f'transcript_missing: {directory}; 索引记录 {row["step_count"]} 步')
+                if local and args.project:
+                    project_warnings = []
+                    owners = workspace_paths(row.get('workspace_uris'), f'{INDEX}#{directory.name}', project_warnings)
+                    if owners and not project_warnings and not any(project_matches(p, args.project) for p in owners):
+                        if source_warnings is not None:
+                            source_warnings[str(directory)] = local
+                        continue
+                    local.extend(project_warnings)
+                warnings.extend(local)
                 continue
             stamp = epoch(row.get('last_modified_time')) if row else 0
-            candidates.append((stamp or path.stat().st_mtime, str(path), directory, path, row, meta is not None))
-    candidates.sort(reverse=True)
+            candidates[path] = (stamp or path.stat().st_mtime, str(path), directory, path, row, meta is not None)
     if len(candidates) > args.max_sessions:
         warnings.append('session_scan_limit: Antigravity 仍有未检查的会话；缩小 --root 或增大 --max-sessions')
     result = []
-    for _, _, directory, path, row, indexed in candidates[:args.max_sessions]:
+    for _, _, directory, path, row, indexed in sorted(candidates.values(), reverse=True)[:args.max_sessions]:
         local = []
         if indexed and row is None:
             local.append(f'index_entry_missing: {directory.name}; 标题、项目与父会话未知')
@@ -271,7 +296,7 @@ def sessions(ctx):
             continue
         local = []
         cwds = workspace_paths(row.get('workspace_uris'), f'{INDEX}#{sid}', local)
-        path = transcript(ctx.root / 'brain' / sid)
+        path = transcript(ctx.root / 'brain' / sid, row, local)
         first = None
         if path is not None:
             rows = json_rows(path, local)

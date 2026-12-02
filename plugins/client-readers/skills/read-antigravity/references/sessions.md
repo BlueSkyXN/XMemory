@@ -33,6 +33,6 @@
 
 索引中 `parent_conversation_id` 非空的会话是 swarm 成员或子代理，`variant: subagent`，`session_ref` 为 `antigravity:subagent:<ID>`，列表另给 `parent_session_id` 与 `agent_name`。默认只列顶层会话，加 `--include-subagents` 纳入；`--session` 点名子会话，或 `--root` 直接指定会话目录、正文文件时照常读取。`projects` 的会话计数同样只计顶层会话。
 
-`projects` 与 `--project` 使用索引库的 `workspace_uris`：只识别本机 `file://` URI，百分号编码的中文等路径先解码。未运行过的空会话只有上传与草稿目录，不列出；索引记录有步骤却缺正文时报告 `transcript_missing`。
+`projects` 与 `--project` 使用索引库的 `workspace_uris`：只识别本机 `file://` URI，百分号编码的中文等路径先解码。扫描数据根或 `brain/` 时，同时核对索引和会话目录。索引记有步骤的会话缺少正文或整个目录时，`transcript_missing` 会指出缺口。索引明确记为零步的空会话可跳过。指定单个会话或正文时，只核对所选来源。
 
 `--session` 接受原生 ID、`session_ref` 和 Antigravity 回答里的 `conversation://<ID>` 链接。`--root` 可指定数据根、`brain/` 目录、单个会话目录或正文文件；不在数据根内的来源报告 `index_unavailable`。正文文件可能仍在写入，后续分页传首次返回的 `--snapshot`。

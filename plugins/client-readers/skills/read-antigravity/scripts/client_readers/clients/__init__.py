@@ -35,7 +35,7 @@ class Context:
 
 
 def json_sessions(ctx, root, first_only=False):
-    """只提取会话身份、cwd 和时间；Codex 总览在首行后关闭流。"""
+    """提取会话身份、cwd 和时间；Codex 的项目和身份只取首行。"""
     if not root.exists():
         return []
     paths = sorted(p for p in root.rglob('*.jsonl') if p.is_file() and 'subagents' not in p.parts)

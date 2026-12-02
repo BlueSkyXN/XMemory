@@ -4,6 +4,8 @@ from contextlib import closing
 from pathlib import Path
 import hashlib
 import json
+import mmap
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -478,8 +480,84 @@ class ReaderTests(unittest.TestCase):
         c.execute("INSERT INTO chat_session_messages VALUES(?,?,?,?,?)", ("session-demo", "wal-msg", 1, json.dumps({"role": "user", "text": "WAL 中已提交"}), 1))
         c.commit()
         self.assertTrue(Path(str(p) + "-wal").exists())
+        c.execute("INSERT INTO chat_session_messages VALUES(?,?,?,?,?)", ("session-demo", "pending", 2,
+                  json.dumps({"role": "user", "text": "尚未提交"}), 2))
+
+        def source_snapshot():
+            files = {}
+            for path in self.root.iterdir():
+                stat = path.stat()
+                data = b""
+                if stat.st_size:
+                    # Windows 上 SQLite 的字节锁限制普通读取，共享内存支持只读映射。
+                    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as view:
+                        data = view[:]
+                files[path.name] = (data, stat.st_mtime_ns)
+            return files
+
+        before = source_snapshot()
         items = self.read("qodercn", p, "read", "--session", "session-demo")["items"]
-        self.assertEqual(items[0]["text"], "WAL 中已提交")
+        self.assertEqual([item["text"] for item in items], ["WAL 中已提交"])
+        self.assertEqual(source_snapshot(), before)
+
+    def test_closed_wal_database_read_never_creates_source_sidecars(self):
+        path = self.qoder_db()
+        with closing(sqlite3.connect(path)) as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        for readonly in (False, True):
+            with self.subTest(readonly=readonly):
+                if readonly and os.name != "nt":
+                    self.root.chmod(0o555)
+                    path.chmod(0o444)
+                try:
+                    with reader.database(path) as con:
+                        self.assertEqual(con.execute("SELECT count(*) FROM chat_sessions").fetchone()[0], 1)
+                        self.assertEqual(list(self.root.iterdir()), [path])
+                    self.assertEqual(list(self.root.iterdir()), [path])
+                    self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+                finally:
+                    if readonly and os.name != "nt":
+                        self.root.chmod(0o700)
+                        path.chmod(0o600)
+
+    def test_session_search_uses_one_consistent_database_snapshot_per_call(self):
+        from unittest import mock
+        from client_readers import common
+        path = self.qoder_db()
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)", ("second", "第二项", "/work/demo", "1", "2"))
+        with mock.patch.object(common, "open_database_snapshot", wraps=common.open_database_snapshot) as opened:
+            for _ in range(2):
+                self.read("qodercn", path, "search", "--query", "未命中")
+            self.assertEqual(opened.call_count, 2)
+
+    def test_wal_change_during_copy_retries_and_never_returns_stale_results(self):
+        from unittest import mock
+        from client_readers import common
+        path = self.qoder_db()
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            copy = shutil.copyfile
+            inserted = []
+
+            def copy_then_write(source, target):
+                copy(source, target)
+                if source == path:
+                    number = len(inserted)
+                    writer.execute("INSERT INTO chat_session_messages VALUES(?,?,?,?,?)",
+                                   ("session-demo", str(number), number, '{}', number))
+                    writer.commit()
+                    inserted.append(number)
+
+            with mock.patch.object(common.shutil, "copyfile", side_effect=copy_then_write):
+                out = self.read("qodercn", path, "list")
+            self.assertFalse(out["coverage"]["scan_complete"])
+            self.assertTrue(any(w.startswith("source_error:") for w in out["warnings"]))
+            self.assertGreater(len(inserted), 1)
+            with common.database(path) as con:
+                count = con.execute("SELECT count(*) FROM chat_session_messages").fetchone()[0]
+            self.assertEqual(count, len(inserted))
 
     def test_schema_mismatch_reported(self):
         p = self.root / "unknown.sqlite"
@@ -1323,6 +1401,33 @@ class AntigravityReaderTests(unittest.TestCase):
         self.assertFalse(out["coverage"]["scan_complete"])
         self.assertEqual({s["title"] for s in out["items"]}, {None})
         self.assertFalse(any(s["metadata_complete"] for s in out["items"]))
+
+    def test_index_only_transcript_gap_follows_requested_roots_and_subagents(self):
+        lost = "00000000-0000-4000-8000-000000000004"
+        lost_child = "00000000-0000-4000-8000-000000000005"
+        self.index((lost, "顶层", 4, "2026-11-24", '["file:///work/other"]', "", ""),
+                   (lost_child, "成员", 2, "2026-11-24", "[]", self.TOP, "member"))
+        for root in (self.data, self.data / "brain"):
+            result = self.read("search", "--query", "未命中", root=root)
+            self.assertFalse(result["coverage"]["scan_complete"])
+            self.assertEqual(result["coverage"]["content_status"], "partial")
+            self.assertEqual(len(result["warnings"]), 1)
+            self.assertIn(lost, result["warnings"][0])
+            result = self.read("list", "--include-subagents", root=root)
+            self.assertFalse(result["coverage"]["scan_complete"])
+            self.assertEqual(len(result["warnings"]), 2)
+            self.assertTrue(any(lost_child in w for w in result["warnings"]))
+        for root in (self.top, self.data / "brain" / self.TOP):
+            self.assertTrue(self.read("list", root=root)["coverage"]["scan_complete"])
+        self.assertEqual(self.read("read", "--session", self.TOP)["warnings"], [])
+        scoped = self.read("list", "--project", "/work/项目")
+        self.assertTrue(scoped["coverage"]["scan_complete"])
+        self.assertEqual(scoped["warnings_outside_filter"], 1)
+        (self.data / "brain").rename(self.data.parent / "unavailable")
+        result = self.read("list")
+        self.assertEqual(result["items"], [])
+        self.assertFalse(result["coverage"]["scan_complete"])
+        self.assertTrue(any(w.startswith("transcript_missing:") and lost in w for w in result["warnings"]))
 
 
 if __name__ == "__main__":

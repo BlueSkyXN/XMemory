@@ -18,6 +18,6 @@
 
 正规 V1/V2 store 的 `last_written` 是最新文件时间。仅 `memory locate` 计算 `recent_injection`：扫最近 7 天主会话头部，按用户/自动化分列实际出现的库根，无会话为 null；头部注入后的普通用户提及不计数，摘要正文提及另一套目录也不作为注入证据。它不证明双写开关。`memory list/read/search` 不扫描会话；多 cwd 自动化文件按全部候选路径参与项目筛选。
 
-`projects` 只读每个 rollout 首行 session_meta，包括经已有 zstd 后端读取的压缩文件，不检查中途 turn_context。精确事件项目用 `sessions read`。
+`projects` 从 rollout 首行 `session_meta` 确认会话和项目。近期筛选使用原生线程索引的更新时间。索引缺失、路径或 ID 不符、原件有更新时，读取 JSONL 或压缩流中的记录时间。中途切换目录的具体事件可用 `sessions read` 核对。
 
 输出与运行环境见 [记忆契约](output-memory.md)，会话压缩、身份与偏移见 [会话契约](output-sessions.md)。

@@ -1,16 +1,58 @@
-"""Codex V1/V2 与自动化记忆；项目总览只读 rollout 首行。"""
+"""Codex V1/V2 与自动化记忆；按 rollout 首行归属项目。"""
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import sqlite3
 
 from . import json_sessions
-from ..common import epoch, json_rows
+from ..common import database, epoch, iso, json_rows
 from ..memory import store
 from .. import runtime
 
 
 def sessions(ctx):
     return json_sessions(ctx, ctx.root / 'sessions', True) + json_sessions(ctx, ctx.root / 'archived_sessions', True)
+
+
+def project_activity_index(root):
+    versions = (path for path in root.glob('state_*.sqlite') if path.stem[6:].isdigit())
+    index = max(versions, key=lambda path: int(path.stem[6:]), default=None)
+    if index is None:
+        return {}
+    try:
+        with database(index) as con:
+            fields = {row[1] for row in con.execute('PRAGMA table_info(threads)')}
+            if not {'id', 'rollout_path', 'updated_at'} <= fields:
+                return {}
+            stamp = 'updated_at * 1000'
+            if 'updated_at_ms' in fields:
+                stamp = f'COALESCE(updated_at_ms, {stamp})'
+            rows = con.execute(f'SELECT id, rollout_path, {stamp} FROM threads')
+            return {(sid, path): millis / 1000 for sid, path, millis in rows if isinstance(millis, (float, int))}
+    except (sqlite3.Error, OSError):
+        return {}
+
+
+def project_sessions(ctx, since):
+    if not ctx.sessions:
+        return
+    activity = project_activity_index(ctx.root)
+    for session in ctx.sessions:
+        source = session['source']
+        path = Path(source)
+        warnings = ctx.session_warnings[source]
+        last = activity.get((session['id'], source))
+        try:
+            if last is None or last < path.stat().st_mtime:
+                # 旧索引、未索引的会话和迁移副本都从原件提取时间，项目仍来自首行。
+                last = max((epoch(row.get('timestamp')) for _, row in json_rows(path, warnings)), default=0)
+        except (OSError, ValueError) as exc:
+            warnings.append(f'session_metadata_unreadable: {path}; {type(exc).__name__}')
+            last = None
+        stamp = max(epoch(session['first']), last or 0)
+        if not stamp and since:
+            warnings.append(f'session_time_unknown: {path}; 无法按最近活动时间筛选')
+        yield dict(session, last=iso(stamp) if stamp else None)
 
 
 def recent_injection(ctx):

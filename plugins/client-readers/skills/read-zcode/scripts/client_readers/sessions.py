@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 
-from .common import (CLIENTS, MAX_LINE, TEXT_TYPES, ReaderError, columns, database,
+from .common import (CLIENTS, MAX_LINE, TEXT_TYPES, ReaderError, columns, database, database_request,
                      epoch, fingerprint, iso, json_rows, jsonl_stem, parse_iso,
                      redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
 from . import runtime
@@ -719,6 +719,7 @@ def normalize_session(client, value):
     return value
 
 
+@database_request()
 def run(client, args):
     args.session = normalize_session(client, args.session)
     warnings = []
