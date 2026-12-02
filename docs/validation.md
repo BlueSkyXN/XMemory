@@ -2,9 +2,9 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-当前版本为 XMemory 1.8.2 / Client Readers 0.3.0。发行附件与对应提交见 [1.8.2 Release](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.2)，提交检查见 [PR #25](https://github.com/BlueSkyXN/XMemory/pull/25) 和 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions)。下方按实验日期保留过程记录和仍待验收的范围。
+当前版本为 XMemory 1.8.3 / Client Readers 0.3.1。[发行附件](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)
 
-## 读取器近期活动、缺失正文与 SQLite 只读修复（2026-12-01，本地验证）
+## 1.8.3 / Client Readers 0.3.1 近期活动、缺失正文与 SQLite 只读修复（2026-12-01，本地验证）
 
 基线为 `2bf01cc`。在 macOS 上使用合成客户端目录，Python 3.11.9 全套 198 项、Python 3.9.6 运行时四组 182 项全部通过。包检查、六份技能副本同步检查及三个本地 ZIP 的 CRC、内外 SHA256 校验通过。
 

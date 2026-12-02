@@ -1,17 +1,21 @@
 # Client Readers 验证记录
 
-当前版本 **0.3.0**，随 [XMemory v1.8.2](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.2) 分发，新增 Antigravity CLI 读取技能；0.2.1 随 [XMemory v1.6.1](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.6.1) 首发。0.3.0 的检查发生于 2026-11-25，0.2.1 的程序与本机数据检查发生于 2026-10-16。操作方式见[读取器指南](../README.md)。
+当前版本为 **0.3.1**。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[当前发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [读取器指南](../README.md)
 
 ## 验证范围速查
 
 | 层次 | 已有结果 | 仍需分别验证 |
 |---|---|---|
-| 程序与分发 | 0.3.0 本地回归、六份副本与包检查通过；0.2.1 另有四项 CI 结果，详见下节 | 0.3.0 的 CI 见 [PR #25](https://github.com/BlueSkyXN/XMemory/pull/25)；后续提交按其自身检查结果判断 |
+| 程序与分发 | 0.3.1 在 macOS 上通过 Python 3.11 全套测试、Python 3.9 运行时测试、六份副本与包检查 | 跨平台结果按提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml) |
 | 原生数据读取 | 五端 locate 只读样本、分页与归属回归；Antigravity CLI 1.5.16 会话的本机只读核对 | 其他客户端版本、未适配布局及完整历史覆盖 |
 | 模型整理 | 1.6.0 合成场景有对应行为记录；1.6.1 补充场景完成预检 | 1.6.1 补充场景模型执行、转换迁移的语义关联 |
 | 实际宿主使用 | 可安装包已发布 | 客户端升级、新会话自然触发和定时调度 |
 
 历史章节保留当时的插件名、测试数和安装状态；源码仓库的完整证据见[验证报告](https://github.com/BlueSkyXN/XMemory/blob/main/docs/validation.md)。
+
+## 0.3.1 验证记录
+
+在隔离的客户端样例上，解压后的技能包按最后活动时间找到了跨月续聊的 Codex 压缩会话。Antigravity CLI 索引有步骤、整个正文目录缺失时，搜索返回 `transcript_missing` 和 `scan_complete=false`。Qoder CN 从只读目录中的主库和 WAL 读到已提交消息，源目录的文件清单、内容和修改时间均保持一致。[完整验证记录](https://github.com/BlueSkyXN/XMemory/blob/v1.8.3/docs/validation.md)
 
 ## 0.3.0 验证记录
 
