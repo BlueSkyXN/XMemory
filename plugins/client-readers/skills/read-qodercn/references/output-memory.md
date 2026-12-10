@@ -30,7 +30,7 @@ read.py doctor [--candidates]
 
 ## 共同信封
 
-记忆 `schema=client-readers/memory-v1`，总览 `schema=client-readers/projects-v1`，自检 `schema=client-readers/doctor-v1`。
+原生记忆返回 `object_type=memory`，文件的 `role` 是用途（如 `index`、`topic`、`session_summary`）。某篇摘要仍是记忆文件，追溯说话人时按其原生会话引用进入 `sessions`。记忆 `schema=client-readers/memory-v1`，总览 `schema=client-readers/projects-v1`，自检 `schema=client-readers/doctor-v1`。
 
 `client`、`data_root` 给出客户端与实际数据根。`warnings` 由全局告警与本页局部告警组成：`locate` 包含本页 store 及其下属文件的告警；`list/read/search` 只包含本页文件的告警。`warnings_outside_filter` 是其余已扫描局部告警的条数，包含因筛选或分页未返回的告警，按告警文字去重，不计提示。`projects` 将可归属的局部告警附在对应项目页，其余计入范围外数量。
 

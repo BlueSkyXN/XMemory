@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ..common import ReaderError, columns, database, epoch, iso, json_rows, tool_text
+from ..common import ReaderError, columns, database, epoch, iso, json_rows
 from ..sessions import event, project_matches, summary
 
 INDEX = 'conversation_summaries.db'
@@ -257,7 +257,7 @@ def catalogue(args, warnings, source_warnings=None):
     return result
 
 
-def events(s, warnings, include_tools=True):
+def events(s, warnings):
     source = s['source']
     for offset, row in json_rows(Path(source), warnings):
         loc = f'byte:{offset}'
@@ -283,11 +283,11 @@ def events(s, warnings, include_tools=True):
             if content:
                 yield event(s, loc, 'assistant', content, **base)
             for i, call in enumerate(row.get('tool_calls') or []):
-                yield event(s, f'{loc}/block:{i}', 'assistant', tool_text(call.get('args')),
+                yield event(s, f'{loc}/block:{i}', 'assistant', call.get('args'),
                             kind='tool_call', name=call['name'], **base)
         elif key == TOOL_RESULT:
             # 工具结果按步骤顺序跟随调用，原件不保存 call_id，不补造关联。
-            item = event(s, loc, 'tool', tool_text(content), kind='tool_result', **base)
+            item = event(s, loc, 'tool', content, kind='tool_result', **base)
             item['status'] = row.get('status')
             if media:
                 item['attachments'] = len(media)

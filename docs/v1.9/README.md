@@ -11,6 +11,10 @@
 
 XMemory 按[来源表](../../plugins/xmemory/skills/xmemory/references/sources.md)区分原生记忆、会话正文、元数据和过程产物。跨客户端初始化分页列出每个来源一次，按不重叠的文件批次读取，由一个写入者整合。无需迁移 XMemory 的 Markdown 结构。
 
+## 读取对象和会话正文
+
+`memory` 的对象是客户端原生记忆文件，`sessions` 的对象是会话。两者分别返回 `object_type=memory` 与 `object_type=session`。会话列表提供元数据，读取和检索默认选取用户与助手的正文。作者由 `--role` 筛选，事件类型由 `--kind` 筛选。需要回答和工具证据时可组合 `message tool_call tool_result`，也可单选调用或结果。进度、压缩摘要、附件、代理通信和运行时消息具有单独类型。旧 `--include-tools` 保留原有的宽范围。
+
 ## SQLite 的读取边界
 
 完整 ZCode 会话和 Qoder CN 桌面会话需要原生数据库。使用 `mode=ro`、`query_only` 和同一命令内复用的读事务。SQLite 即使以 `mode=ro` 打开主库也可能尝试创建 WAL，或复用同进程写者的可写 SHM 映射。读取器通过 Python 标准库 ctypes 使用 SQLite 公共 VFS 接口，把打开 WAL、共享内存映射与删除操作限制为只读，原生 VFS 继续处理锁。临时排序在内存完成。

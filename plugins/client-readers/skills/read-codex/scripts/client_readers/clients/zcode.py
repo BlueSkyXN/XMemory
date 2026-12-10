@@ -17,6 +17,22 @@ def key(directory, identity=None):
     return ('project' if identity else slug) + '-' + hashlib.sha256(source.encode()).hexdigest()[:16]
 
 
+def content_kind(message, semantics):
+    role = message['role']
+    kind = semantics.get('kind')
+    if kind == 'compact_summary' or (role == 'assistant' and message.get('summary') is True):
+        return 'summary'
+    if role == 'user':
+        anchor = message.get('anchor')
+        origin = anchor.get('origin') if isinstance(anchor, dict) else None
+        if (kind not in (None, 'user_prompt', 'slash_command')
+                or semantics.get('origin') in ('agent_runtime', 'system')
+                or origin in ('backgroundResult', 'goalContinuation', 'mailbox', 'synthetic')
+                or (message.get('synthetic') is True and semantics.get('origin') != 'real_user' and origin != 'realUser')):
+            return 'system_message'
+    return 'message'
+
+
 def sessions(ctx):
     path = ctx.root / 'db/db.sqlite'
     if not path.is_file():

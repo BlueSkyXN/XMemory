@@ -10,6 +10,81 @@ from ..memory import store
 from .. import runtime
 
 
+def user_block_kinds(payload):
+    """按位置读取原生来源标记。旧版 rollout 可能只有 content_item_kinds。"""
+    meta = payload.get('internal_chat_message_metadata_passthrough')
+    if meta is None:
+        return []
+    if not isinstance(meta, dict):
+        raise ValueError('internal_chat_message_metadata_passthrough')
+    content = payload.get('content')
+    size = len(content) if isinstance(content, list) else 1
+
+    def aligned(key):
+        values = meta.get(key)
+        if values is None or values == []:
+            return [None] * size
+        if not isinstance(values, list) or len(values) != size:
+            raise ValueError(key)
+        return values
+
+    return [user_block_kind(label, detail) for label, detail in zip(
+        aligned('content_item_kinds'), aligned('content_item_metadata'))]
+
+
+def user_block_kind(label, detail):
+    if label is not None and not isinstance(label, str):
+        raise ValueError('content_item_kinds')
+    if detail is not None:
+        if not isinstance(detail, dict):
+            raise ValueError('content_item_metadata')
+        provenance = detail.get('provenance')
+        if provenance is not None:
+            if not isinstance(provenance, dict) or not isinstance(provenance.get('type'), str):
+                raise ValueError('content_item_metadata')
+            origin = provenance['type']
+            if origin == 'user':
+                return 'message'
+            if origin not in ('unknown', 'user_configured'):
+                return 'user_command' if label == 'shell.user_command' else 'system_message'
+        if detail.get('harness_injected') is True or detail.get('source_tool_namespace'):
+            return 'user_command' if label == 'shell.user_command' else 'system_message'
+    if label == 'shell.user_command':
+        return 'user_command'
+    if label and label != 'unknown':
+        return 'message' if label.startswith('user.') else 'system_message'
+    return None
+
+
+_SHELL_COMMAND = re.compile(r'<user_shell_command>\s*<command>\n(.*?)\n</command>\s*'
+                            r'<result>\n(.*?)\n</result>\s*</user_shell_command>', re.DOTALL)
+
+
+def legacy_context_block(text):
+    # 旧版缺少逐块标记时，仅识别宿主完整包裹的片段。
+    text = text.strip()
+    if (text.startswith('# AGENTS.md instructions') and '\n<INSTRUCTIONS>' in text
+            and text.endswith('</INSTRUCTIONS>')):
+        return True
+    return any(text.startswith('<' + tag + '>') and text.endswith('</' + tag + '>')
+               for tag in ('environment_context', 'skill', 'turn_aborted', 'subagent_notification',
+                           'agent_message_board_notification', 'user_shell_command', 'goal_context'))
+
+
+def user_text_parts(text, kind):
+    """一个用户角色的文本块可能同时保存手动命令及其执行结果。"""
+    if kind == 'user_command' or (kind is None and text.lstrip().startswith('<user_shell_command>')):
+        shell = _SHELL_COMMAND.fullmatch(text.strip())
+        if shell:
+            yield '/command', 'user', 'user_command', shell[1]
+            yield '/result', 'tool', 'tool_result', shell[2]
+            return
+        kind = 'system_message'
+    if kind is None:
+        kind = 'system_message' if legacy_context_block(text) else 'message'
+    yield '', 'context' if kind == 'system_message' else 'user', kind, text
+
+
 def sessions(ctx):
     return json_sessions(ctx, ctx.root / 'sessions', True) + json_sessions(ctx, ctx.root / 'archived_sessions', True)
 

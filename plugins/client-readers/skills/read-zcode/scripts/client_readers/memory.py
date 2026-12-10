@@ -374,6 +374,8 @@ def envelope(ctx, action, items, offset=0, limit=40, schema='memory'):
                 coverage=dict(scan_complete=not any(not is_notice(w) for w in warnings) and not more, total_items=len(items)),
                 has_more=more, next_offset=offset + len(page) if more else None,
                 items=[scrub(public(item)) for item in page])
+    if schema == 'memory':
+        result['object_type'] = 'memory'
     if ctx.file_only:
         result['metadata_scope'] = 'file'
     if action == 'locate':
@@ -467,6 +469,8 @@ def run(ctx, args):
     ctx.include_recent_injection = args.action == 'locate'
     target = args.path if args.action == 'read' else args.store
     ctx.memory_target = Path(target).expanduser().resolve() if target else None
+    if args.action == 'read' and ctx.memory_target.suffix.lower() not in ('.md', '.bak'):
+        raise ReaderError('unsupported_memory_file: memory 读取原生记忆文件。会话原件用 sessions read')
     if ctx.file_only:
         return read_files(ctx, args)
     stores, files = catalogue(ctx, args.outline, args.include_backups)

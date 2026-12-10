@@ -4,9 +4,9 @@
 
 ~/.codex/sessions/ 与 ~/.codex/archived_sessions/ 的 rollout JSONL；列表先从 session_index.jsonl 取标题，缺项可从当前 state_*.sqlite 的 threads 表补齐。
 
-response_item 的 user/assistant 消息和 function/custom tool 调用；event_msg 是重复投影，不重复显示。明确标记压缩摘要，不输出 reasoning 或 analysis。
+response_item 的 user/assistant 消息和 function/custom tool 调用；event_msg 是重复投影，不重复显示。压缩摘要为 `summary`。优先依原生 `content_item_metadata` 和 `content_item_kinds` 逐块归类，AGENTS.md 或环境注入归入 `system_message`，用户亲自引用相同文字仍按原生用户标记处理。助手的 `phase=commentary` 归入 `commentary`，`final_answer` 归入正文并保留阶段。对 `shell.user_command` 原生组合块按命令和结果分别给出记录引用。
 
-0.1.6 增加 `response_item/agent_message` 与 `web_search_call`：前者保留作者、接收方、消息 ID 和文本，后者保留搜索词与 status；均只在 `--include-tools` 时输出。会话列表与事件增加 `thread_source`、`parent_session_id`（原生 `parent_thread_id`）、`agent_path`，缺失时为 null；不改变会话 `variant` 或 `session_ref`，不因线程类型自动排除来源。
+0.1.6 增加 `response_item/agent_message` 与 `web_search_call`：前者保留作者、接收方、消息 ID 和文本，后者保留搜索词与 status；可分别用 `--kind agent_message` 与 `--kind tool_call` 读取。会话列表与事件增加 `thread_source`、`parent_session_id`（原生 `parent_thread_id`）、`agent_path`，缺失时为 null；不改变会话 `variant` 或 `session_ref`，不因线程类型自动排除来源。
 
 支持 `list`、`search`、`read`。`--root` 可指定单个 rollout JSONL 或包含它的目录；state_*.sqlite 不能作为 `--root`，指定 `--root` 时也不用它补标题。默认来源不存在时明确报告。可迁移到其他系统，但不同系统的路径需由用户明确指定，本版未宣称完成所有操作系统和客户端版本验收。
 

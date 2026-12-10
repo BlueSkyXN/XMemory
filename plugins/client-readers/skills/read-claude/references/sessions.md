@@ -8,6 +8,8 @@
 
 支持 `list`、`search`、`read`。`--root` 可指定单个 JSONL 或包含 JSONL 的项目目录；默认来源不存在时明确报告。可迁移到其他系统，但不同系统的路径需由用户明确指定，本版未宣称完成所有操作系统和客户端版本验收。
 
+`user` 信封中的 `tool_result` 归入工具结果。有 `isCompactSummary` 的续接记录归入摘要，有非人类 `origin.kind` 的用户角色通知归入运行时上下文。无来源标记的旧 CLI 命令和本地输出按完整的协议标签分别归为 `user_command` 与 `tool_result`。带 human 来源的用户文字按原角色读取。
+
 ## 项目根与存储位置
 
 每个工作区一个编码目录：`~/.claude/projects/<编码>/`，编码把工作区绝对路径中的 `/`、`.` 等非字母数字字符替换为 `-`（如 `/opt/work/demo` → `-opt-work-demo`）。`--project` 按记录中的原生 cwd 路径匹配，不使用编码目录名。

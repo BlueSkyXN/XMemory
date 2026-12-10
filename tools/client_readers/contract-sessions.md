@@ -8,15 +8,33 @@
 
 `coverage.source_scope=specified_file` 指选定文件，`targeted_session` 指已定位的会话。要检查改名副本、其他来源中的相同 ID 或索引字段，使用 `--catalog-metadata` 或完整列表。Codex 列表先从 `session_index.jsonl` 补标题，缺项才查可用的线程数据库。定向读取正文无需标题索引。
 
+## 选择作者与事件
+
+`sessions list` 只列会话元数据。读取与检索的信封为 `object_type=session`。原生记忆使用独立的 `memory` 命令，信封为 `object_type=memory`，其中的 `role` 表示记忆文件用途。
+
+| 想看什么 | 给 `sessions read/search` 的参数 |
+|---|---|
+| 用户消息和 AI 回答正文 | 默认，或 `--kind message` |
+| 用户原话 / AI 回答正文 | `--role user` / `--role assistant` |
+| 正文及工具调用、工具结果 | `--kind message tool_call tool_result` |
+| 只核对调用 / 只核对结果 | `--kind tool_call` / `--kind tool_result` |
+| 助手进度、用户手动命令、压缩摘要、附件占位、代理通信、运行时上下文 | 分别选 `commentary`、`user_command`、`summary`、`attachment`、`agent_message`、`system_message` |
+
+`--kind` 可多选，和 `--role` 取交集。例如 `--kind message commentary --role assistant` 返回助手回答和可识别的进度。`--role tool` 单独使用时选工具结果，`--role context` 单独使用时选摘要和运行时上下文。工具调用的角色是 `assistant`，工具结果是 `tool`。可识别的手动命令为 `role=user, kind=user_command`，其本地执行输出为 `tool_result`。旧 `--include-tools` 仍是包含所有已支持可见事件的宽范围入口，与 `--kind` 互斥。
+
+`coverage.event_kinds` 和 `coverage.role` 记录本次范围。列表的事件类型为空数组。筛选先于工具参数和返回值的序列化、关键词匹配、分页与精确展开。混存于同一原件的记录仍需解析结构；解析缺口随覆盖信息报告。Markdown 逐条标出角色和事件类型。
+
+Codex 按内容块的原生来源标记区分用户输入与宿主注入，并识别 `phase=commentary/final_answer`。缺少标记的旧记录按已知完整上下文包裹及原生角色处理。Claude 风格记录按压缩标记、通知来源与工具块识别。ZCode 按消息语义区分用户输入、助手回答、摘要和运行时通知。客户端未记录回答阶段时，可见的普通助手消息归入 `message`。隐藏推理不属于任何可选类型。
+
 ## 返回信息
 
 0.2.0 调用改为 `read.py sessions list/read/search`。会话历史线格式 `schema=conversation-readers/v1` 与 session_ref 保持原样；保留旧 schema 字符串是兼容约定。共同信封增加 runtime，报告当前解释器与选用 zstd 后端。
 
 0.1.6 为加法更新：Codex 列表与读取事件新增 `thread_source`、`parent_session_id`（来自 `session_meta.payload.parent_thread_id`）、`agent_path`，未保存时为 null。保留原生 `thread_source`，不据此改变 `variant`、`session_ref` 或替采集方筛掉自动化、子代理线程；旧的目录型子代理身份规则仍保留。
 
-Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant` 输出，保留 `author`、`recipient`、`message_id`、`record_id` 与文本；属于工具层，只在 `--include-tools` 时显示、检索或精确展开，不当作用户原话；只取可见文本，忽略同信封中的 `encrypted_content` 及隐藏推理块，无可见文本时不生成空代理消息。`web_search_call` 输出 `kind: tool_call`、`tool_name: web_search`、原生消息 ID 和 `status`，文本取 `action.query`；原件未保存 action/query 时文本为空，不补造搜索词或 call_id。二者均检查结构并沿用脱敏、分页及来源定位，未知形状仍报告缺口；默认可见正文不变。
+Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant` 输出，保留 `author`、`recipient`、`message_id`、`record_id` 与文本；可用 `--kind agent_message` 单独显示、检索或精确展开；只取可见文本，忽略同信封中的 `encrypted_content` 及隐藏推理块，无可见文本时不生成空代理消息。`web_search_call` 输出 `kind: tool_call`、`tool_name: web_search`、原生消息 ID 和 `status`，文本取 `action.query`；原件未保存 action/query 时文本为空，不补造搜索词或 call_id。二者均检查结构并沿用脱敏、分页及来源定位，未知形状仍报告缺口；默认可见正文不变。
 
-0.3.0 为加法更新：新增 Antigravity CLI（`client: antigravity`）。会话元数据来自其索引库，列表条目另有 `agent_name` 与 `transcript`（`full` 或 `truncated`）；工具结果另有原生 `status`，含媒体时有 `attachments` 数量；系统注入消息以 `kind: system_message`、`role: context` 输出，与工具记录一样只在 `--include-tools` 时显示和检索。其他客户端的输出不变，来源细节见该技能的 `references/sessions.md`。
+0.3.0 为加法更新：新增 Antigravity CLI（`client: antigravity`）。会话元数据来自其索引库，列表条目另有 `agent_name` 与 `transcript`（`full` 或 `truncated`）；工具结果另有原生 `status`，含媒体时有 `attachments` 数量；系统注入消息以 `kind: system_message`、`role: context` 输出，可用 `--kind system_message` 精确选择。其他客户端的输出不变，来源细节见该技能的 `references/sessions.md`。
 
 - JSONL 会话的 `projects` 列出原件中实际出现的全部 `cwd`，`project` 保留最后一个已知目录。`--project` 按任一目录的路径边界选择会话，read/search 仍返回所选会话中符合其他条件的内容，不自动丢掉其他项目片段。SQLite 来源仍按原生会话目录匹配。
 - 事件的 `project` 是该条 JSONL 记录的 `cwd`；Codex 使用之前最近的 `session_meta` / `turn_context` 项目上下文。未知时为 null，不用会话最后的目录补造；SQLite 事件没有逐条目录时也为 null。项目归属还须结合正文核实，尤其是跨项目会话和压缩摘要。
@@ -25,23 +43,23 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 - `session_ref` 带客户端及来源类型；同一个 ID 的桌面库、JSONL、子代理或迁移副本不会自动合并。出现歧义时用列表给出的完整引用和 `--root` 选择原件。
 - `--session` 接受三种输入：原生 ID、`session_ref`，以及客户端界面复制的虚拟引用 `<工作区>/<ID>.<客户端>-session`（显示层路径，磁盘上无此文件）；Antigravity 另接受 `conversation://<ID>` 链接。虚拟引用按文件名确定性剥壳且客户端必须匹配，跨客户端引用不做转换；ZCode 裸 UUID 确定性补全 `sess_` 前缀。不做模糊匹配。
 - `message_id`、`record_id`、`parent_id`、`turn_id`、`call_id` 保留可获取的原生标识，缺失为 null，不捏造关联。`record_ref` 是本工具定位符，不冒充原生消息 ID。
-- `kind` 区分正文、工具调用、工具结果、压缩摘要、系统注入消息和附件占位。默认只返回可见正文及摘要标识；`--include-tools` 才展开工具记录与系统注入消息。隐藏推理、内部权限／环境事件不进入结果。
+- `role` 表示事件的作者或来源角色，`kind` 表示事件类型。同一封原生消息可以同时产生回答正文和工具调用，两者各自保留类型与原件位置。
 - 相同原生记录的完全相同块去重；不同消息即使文字相同也保留。客户端保存的更新或分支不会被当成同一条最终结论强行合并；这不是 UI 的逐像素或逐字节复刻。
 - `source_ref` 指回原始文件和字节位置或 SQLite 消息／内容块 ID。判断“完成”需要查看相应工具结果，助手自述仍只是报告。
 
 ## 分页与检索
 
-`list` 支持 `--project`、`--query`（标题或 ID）、`--since`、`--until`。`search --query` 对可见正文做不区分大小写的字面检索，返回命中片段及来源；AI 可用同义词多次检索，不冒充向量语义搜索。工具结果只在 `--include-tools` 时参与搜索。
+`list` 支持 `--project`、`--query`（标题或 ID）、`--since`、`--until`。`search --query` 对可见正文做不区分大小写的字面检索，返回命中片段及来源；AI 可用同义词多次检索，不冒充向量语义搜索。工具结果在选取 `tool_result` 时参与搜索。
 
-`--offset` 是筛选后结果的偏移；`next_offset` 非 null 时用返回值及相同条件继续，不固定加 40。`--include-tools`、角色、关键词、时间或来源条件改变时，从新结果集合的第一页开始。默认每页 40 条，最多 200 条。`--max-sessions` 默认 200，限制候选读取数量；达到上限会报告 `session_scan_limit`，此时“没找到”只针对已检查范围。优先用 `--root` 指定项目目录、会话 JSONL 或 SQLite 文件，避免反复扫描全部来源。时间参数用 ISO 日期或时间，无时区按 UTC；`--until` 含指定时刻，按日查询建议填下一日零点前的明确时间。
+`--offset` 是筛选后结果的偏移；`next_offset` 非 null 时用返回值及相同条件继续，不固定加 40。事件类型、角色、关键词、时间或来源条件改变时，从新结果集合的第一页开始。默认每页 40 条，最多 200 条。`--max-sessions` 默认 200，限制候选读取数量；达到上限会报告 `session_scan_limit`，此时“没找到”只针对已检查范围。优先用 `--root` 指定项目目录、会话 JSONL 或 SQLite 文件，避免反复扫描全部来源。时间参数用 ISO 日期或时间，无时区按 UTC；`--until` 含指定时刻，按日查询建议填下一日零点前的明确时间。
 
-正文默认每块最多 6000 字符，`truncated` 和 `text_chars` 说明截断。全文先遮蔽，再检索、截断和计算 `text_chars`、`text_offset`、`next_text_offset`；这些长度和偏移均基于遮蔽后的文本，切片不会再次被遮蔽而改变长度。展开时先用 `read --session ... --record '<record_ref>'`，再按 `next_text_offset` 传 `--text-offset`。工具记录的精确展开同时携带 `--include-tools`；固定 JSONL 原件时继续传首次返回的 `--snapshot`。`--max-chars` 可调整，单次最多 100000 字符。Markdown 导出也遵守分页和截断，不把单页当完整导出。
+正文默认每块最多 6000 字符，`truncated` 和 `text_chars` 说明截断。全文先遮蔽，再检索、截断和计算 `text_chars`、`text_offset`、`next_text_offset`；这些长度和偏移均基于遮蔽后的文本，切片不会再次被遮蔽而改变长度。展开时先用 `read --session ... --record '<record_ref>'`，再按 `next_text_offset` 传 `--text-offset`。精确展开时沿用选中该记录的事件类型及角色；固定 JSONL 原件时继续传首次返回的 `--snapshot`。`--max-chars` 可调整，单次最多 100000 字符。Markdown 导出也遵守分页和截断，不把单页当完整导出。
 
 ## 覆盖与格式状态
 
 先检查记录结构，再按工具、角色、时间和关键词筛选。`coverage.content_status` 区分：`matches`（有结果）、`no_match`（支持的内容无关键词命中）、`filtered_out`（被读取条件或偏移排除）、`metadata_only`（只有元事件或没有可见正文）、`unsupported`（来源或正文格式不支持）、`partial`（存在解析或来源缺口）；`list` 为 `not_requested`，没有读取正文结果。
 
-JSONL 列表条目的 `metadata_scan: full_stream`、`metadata_complete` 和 `body_format` 分别说明元数据检查方式、完整性及正文形状。全局 `coverage.metadata_complete` 与 `completed_body_sessions`、`examined_events` 分开报告。`scan_complete` 同时要求来源／元数据无缺口、选定正文遍历完成且没有下一页；有未返回的长文本仍需检查各条 `truncated`，该字段不表示全文已输出。错投客户端、部分未知正文和无关键词命中不能混为一类。
+JSONL 列表条目的 `metadata_scan: full_stream`、`metadata_complete` 和 `body_format` 分别说明元数据检查方式、完整性及正文形状。全局 `coverage.metadata_complete` 与 `completed_body_sessions`、`examined_events` 分开报告。后者统计筛选前经过的可识别事件，包含后续去重的事件。`scan_complete` 同时要求来源／元数据无缺口、选定正文遍历完成且没有下一页；有未返回的长文本仍需检查各条 `truncated`，该字段不表示全文已输出。错投客户端、部分未知正文和无关键词命中不能混为一类。
 
 0.1.6 的 `list.warnings` 只包含当前页返回会话的告警与全局告警；`warnings_outside_filter` 是已扫描、但因时间、项目、关键词、身份或分页未返回的会话告警条数，不是受影响会话数。列表的 `metadata_complete` 按当前页与全局缺口判断，`checked_sessions` 仍表示目录筛选后的候选数量；`has_more` 表示还有页面。缺少可靠元数据、来源不可读或扫描受限等无法安全归属的告警仍保留为全局缺口，不因无法出现在结果中而隐藏。read/search 的告警边界保持原样，不能用目录告警计数冒充窗口内正文丢失数。
 

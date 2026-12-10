@@ -15,6 +15,12 @@
 | WorkBuddy | `<项目>/.workbuddy/memory/`、`~/.workbuddy/MEMORY.md`、`~/.workbuddy/memory/` 与 `~/.workbuddy/user-*/` 下的记忆文件 | `~/.workbuddy/projects/` 下的会话 JSONL |
 | Antigravity CLI | 当前适配的布局中未发现原生记忆目录 | `~/.gemini/antigravity-cli/brain/<ID>/.system_generated/logs/transcript_full.jsonl`。索引保存标题与归属，walkthrough、截图等过程产物按用户点名取用 |
 
+## 选择会话内容
+
+用户指定原生记忆时，处理 `memory` 的文件或直接读 Markdown。摘要是摘要作者的转述。需要确认用户原话时，按来源指向的会话读 `sessions read/search --role user`。问 AI 怎样回答时用 `--role assistant`。只读双方正文用默认范围。
+
+核对执行时用 `--kind tool_call tool_result`；需要连同问答还原经过时用 `--kind message tool_call tool_result`。工具调用证明发起过请求，结果结合状态和返回内容判断。进度、摘要、代理消息或运行时上下文按具体需要另选。保留角色、类型和来源引用，再决定哪些内容可进入主记忆。
+
 ## 初始化和补证
 
 1. 全量初始化时，对每个选定客户端列一次文件清单，续完分页。用这个清单分配互不重叠的文件批次，保留已读、待读与失败路径。各批共用清单，仅打开分到的文件。由同一个写入者整合到 XMemory。

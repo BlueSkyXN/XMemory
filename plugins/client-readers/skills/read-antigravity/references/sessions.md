@@ -19,10 +19,10 @@
 | source / type | 输出 |
 |---|---|
 | `USER_EXPLICIT` / `USER_INPUT` | 用户消息；`media` 为附件占位 |
-| `MODEL` / `PLANNER_RESPONSE` | `content` 为助手消息；`tool_calls` 在 `--include-tools` 时输出为 `tool_call`；`thinking` 为隐藏推理，不输出 |
-| `MODEL` / `GENERIC` | 工具结果，`--include-tools` 时输出为 `tool_result`，附原生 `status`（`DONE`、`RUNNING`、`ERROR` 等）；截图等媒体只记 `attachments` 数量 |
+| `MODEL` / `PLANNER_RESPONSE` | `content` 为助手消息；`tool_calls` 可按 `--kind tool_call` 选取；`thinking` 为隐藏推理，不输出 |
+| `MODEL` / `GENERIC` | 工具结果，按 `--kind tool_result` 选取，附原生 `status`（`DONE`、`RUNNING`、`ERROR` 等）；截图等媒体只记 `attachments` 数量 |
 | `SYSTEM` / `CHECKPOINT` | 压缩后的续接摘要，`kind: summary`、`role: context` |
-| `SYSTEM` 或 `SYSTEM_SDK` / `SYSTEM_MESSAGE` | 系统注入的提醒、看板与成员消息，`--include-tools` 时输出为 `kind: system_message`、`role: context` |
+| `SYSTEM` 或 `SYSTEM_SDK` / `SYSTEM_MESSAGE` | 系统注入的提醒、看板与成员消息，按 `--kind system_message` 选取，角色为 `context` |
 | `SYSTEM` / `ERROR_MESSAGE` | API 重试与失败通知，按元数据跳过 |
 
 工具调用和结果按步骤顺序排列，原件不保存调用 ID，`call_id` 为 null，不补造配对。其他 source/type 组合或字段类型不符时报告 `unsupported_body`。

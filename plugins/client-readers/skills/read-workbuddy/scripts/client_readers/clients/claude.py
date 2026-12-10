@@ -6,6 +6,31 @@ from . import json_sessions
 from ..memory import inode, store
 
 
+# 旧 CLI 把本地命令和输出保存为无 origin 的单个字符串，带完整的协议标签。
+_LOCAL_OUTPUT = re.compile(r'<(local-command-stdout|local-command-stderr)>(.*)</\1>', re.DOTALL)
+_COMMAND_NAME = r'<command-name>[^<]*</command-name>'
+_COMMAND_MESSAGE = r'<command-message>[^<]*</command-message>'
+_LOCAL_COMMAND = re.compile(rf'(?:{_COMMAND_NAME}\s*{_COMMAND_MESSAGE}|{_COMMAND_MESSAGE}\s*{_COMMAND_NAME})'
+                            r'\s*<command-args>.*</command-args>', re.DOTALL)
+
+
+def message_content(row, role, content):
+    if row.get('isCompactSummary') is True:
+        return 'context', 'summary', content
+    if role == 'user':
+        origin = row.get('origin')
+        if isinstance(origin, dict) and origin.get('kind') is not None:
+            if origin['kind'] != 'human':
+                return 'context', 'system_message', content
+        elif isinstance(content, str):
+            output = _LOCAL_OUTPUT.fullmatch(content.strip())
+            if output:
+                return 'tool', 'tool_result', output[2]
+            if _LOCAL_COMMAND.fullmatch(content.strip()):
+                return 'user', 'user_command', content
+    return role, 'message', content
+
+
 def encode(path):
     return re.sub(r'[^A-Za-z0-9]', '-', path)
 

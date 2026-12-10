@@ -1,4 +1,4 @@
-"""会话读取契约的实现；W1 只搬迁，不改变解析行为。"""
+"""定位原生会话，按作者与事件类型读取或检索可见内容。"""
 from __future__ import annotations
 
 import argparse
@@ -17,6 +17,26 @@ from .common import (CLIENTS, MAX_LINE, TEXT_TYPES, ReaderError, columns, databa
                      epoch, fingerprint, iso, json_rows, jsonl_stem, parse_iso,
                      redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
 from . import runtime
+
+
+TOOL_KINDS = ('tool_call', 'tool_result')
+EVENT_KINDS = ('message', 'commentary', 'user_command', *TOOL_KINDS, 'summary', 'attachment', 'agent_message', 'system_message')
+
+
+def selected_kinds(args):
+    if args.action == 'list':
+        if args.kind or args.role or args.include_tools:
+            raise ReaderError('event_filter_requires_read_or_search: list 只列会话元数据')
+        return ()
+    if args.kind:
+        return tuple(dict.fromkeys(args.kind))
+    if args.include_tools:
+        return EVENT_KINDS
+    if args.role == 'tool':
+        return ('tool_result',)
+    if args.role == 'context':
+        return ('summary', 'system_message')
+    return ('message',)
 
 
 def defaults(client):
@@ -77,8 +97,8 @@ def json_record_kind(client, row):
             kind = p.get("type")
             if not isinstance(kind, str):
                 return "unsupported"
-            if kind == "reasoning" or (kind == "message" and
-                    (p.get("channel") == "analysis" or p.get("role") in ("system", "developer"))):
+            if kind == "reasoning" or p.get("channel") == "analysis" or (
+                    kind == "message" and p.get("role") in ("system", "developer")):
                 return "metadata"
             if kind == "message":
                 return "body" if p.get("role") in ("user", "assistant") and content_supported(p.get("content")) else "unsupported"
@@ -404,8 +424,8 @@ def sqlite_one(client, path, requested):
 
 def event(s, locator, role, text, *, kind="message", native_id=None, parent_id=None,
           record_id=None, call_id=None, name=None, stamp=None, turn_id=None, native_session_id=None,
-          project=None):
-    # 在截断和计算偏移之前遮蔽完整正文及元数据，切片后不再改变文本长度。
+          project=None, phase=None):
+    # 原始正文只在内部传递，事件类型及角色选定后再脱敏、序列化与分页。
     result = scrub(dict(session_ref=s["session_ref"], session_id=s["session_id"],
                 native_session_id=native_session_id, project=project,
                 message_id=native_id, record_id=record_id, parent_id=parent_id, turn_id=turn_id,
@@ -414,12 +434,13 @@ def event(s, locator, role, text, *, kind="message", native_id=None, parent_id=N
                 record_ref=f'{s["session_ref"]}@{locator}'))
     if s["client"] == "codex":
         result.update(scrub({key: s.get(key) for key in ("thread_source", "parent_session_id", "agent_path")}))
-    # 工具内容已按结构遮蔽并序列化，不能再用文本规则处理其 JSON 转义。
-    result["text"] = text if kind in {"tool_call", "tool_result"} else redact(text)
+    if phase is not None and kind in ("message", "commentary"):
+        result["phase"] = phase
+    result["text"] = text
     return result
 
 
-def blocks(s, content, locator, base, include_tools, warnings):
+def blocks(s, content, locator, base, warnings, *, text_kind='message', origins=()):
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
@@ -432,28 +453,32 @@ def blocks(s, content, locator, base, include_tools, warnings):
         if not isinstance(typ, str):
             continue
         if typ in TEXT_TYPES:
-            if not isinstance(b.get("text"), str):
+            text = b.get('text')
+            if not isinstance(text, str) or not text:
                 continue
-            text = visible_text(b)
-            if text:
-                kind = "summary" if text.startswith("This session is being continued") else "message"
-                yield event(s, loc, text=text, kind=kind, **base)
-        elif include_tools and typ == "tool_use":
+            if s['client'] == 'codex' and base['role'] == 'user':
+                from .clients.codex import user_text_parts
+                for suffix, role, kind, value in user_text_parts(text, origins[i] if origins else None):
+                    yield event(s, loc + suffix, text=value, kind=kind, **dict(base, role=role))
+            else:
+                yield event(s, loc, text=text, kind=text_kind, **base)
+        elif typ in ('image', 'input_image', 'file', 'document'):
+            values = dict(base, role='context') if origins and origins[i] == 'system_message' else base
+            yield event(s, loc, text="[附件：本读取器未展开二进制内容]", kind="attachment", **values)
+        elif typ == "tool_use":
             if not valid_id(b, "id", f'{s["source"]}#{loc}', warnings):
                 continue
-            yield event(s, loc, text=tool_text(b.get("input", {})), kind="tool_call",
-                        call_id=b.get("id"), name=b.get("name"), **base)
-        elif include_tools and typ == "tool_result":
+            yield event(s, loc, text=b.get("input", {}), kind="tool_call",
+                        call_id=b.get("id"), name=b.get("name"), **dict(base, role="assistant"))
+        elif typ == "tool_result":
             if not valid_id(b, "tool_use_id", f'{s["source"]}#{loc}', warnings):
                 continue
             values = dict(base, role="tool")
-            yield event(s, loc, text=tool_text(b.get("content", "")), kind="tool_result",
+            yield event(s, loc, text=b.get("content", ""), kind="tool_result",
                         call_id=b.get("tool_use_id"), **values)
-        elif typ in {"image", "input_image", "file", "document"}:
-            yield event(s, loc, text="[附件：本读取器未展开二进制内容]", kind="attachment", **base)
 
 
-def json_events(s, warnings, include_tools):
+def json_events(s, warnings):
     context_project = None
     for offset, o in json_rows(Path(s["source"]), warnings):
         typ = o.get("type")
@@ -477,16 +502,28 @@ def json_events(s, warnings, include_tools):
             if typ != "response_item":
                 continue
             kind, role = p.get("type"), p.get("role")
-            if not isinstance(kind, str):
+            if not isinstance(kind, str) or p.get('channel') == 'analysis':
                 continue
             base = dict(role=role, native_id=p.get("id"), stamp=o.get("timestamp"), native_session_id=native, project=context_project)
-            if kind == "message" and role in ("user", "assistant") and p.get("channel") != "analysis":
-                yield from blocks(s, p.get("content"), loc, base, include_tools, warnings)
+            if kind == "message" and role in ("user", "assistant"):
+                origins = ()
+                phase = p.get('phase') if role == 'assistant' else None
+                if role == 'user':
+                    from .clients.codex import user_block_kinds
+                    try:
+                        origins = user_block_kinds(p)
+                    except ValueError as exc:
+                        warnings.append(f'invalid_shape: {s["source"]}#{loc}/{exc}; 无法对齐内容块来源')
+                        continue
+                elif phase not in (None, 'commentary', 'final_answer'):
+                    warnings.append(f'unsupported_body: {s["source"]}#{loc}/phase; 未知助手消息阶段')
+                    continue
+                base['phase'] = phase
+                text_kind = 'commentary' if phase == 'commentary' or p.get('channel') == 'commentary' else 'message'
+                yield from blocks(s, p.get("content"), loc, base, warnings, text_kind=text_kind, origins=origins)
             elif kind in {"agent_message", "web_search_call"}:
                 if json_record_kind("codex", o) != "body":
                     warnings.append(f"unsupported_body: {s['source']}#{loc}; 不符合 codex 正文格式")
-                    continue
-                if not include_tools:
                     continue
                 if kind == "agent_message":
                     # 实际信封可同时保存 input_text 与 encrypted_content；只取可见文本。
@@ -498,22 +535,22 @@ def json_events(s, warnings, include_tools):
                                  native_session_id=native, project=context_project)
                     item.update(scrub({key: p.get(key) for key in ("author", "recipient")}))
                 else:
-                    item = event(s, loc, "assistant", redact((p.get("action") or {}).get("query") or ""),
+                    item = event(s, loc, "assistant", (p.get("action") or {}).get("query") or "",
                                  kind="tool_call", name="web_search", native_id=p.get("id"),
                                  record_id=p.get("id"), stamp=o.get("timestamp"),
                                  native_session_id=native, project=context_project)
                     item["status"] = scrub(p.get("status"))
                 yield item
-            elif include_tools and kind in {"function_call", "custom_tool_call"}:
+            elif kind in {"function_call", "custom_tool_call"}:
                 if not valid_id(p, "call_id", f'{s["source"]}#{loc}', warnings):
                     continue
-                yield event(s, loc, "assistant", tool_text(p.get("arguments", p.get("input", ""))),
+                yield event(s, loc, "assistant", p.get("arguments", p.get("input", "")),
                             kind="tool_call", native_id=p.get("id"), call_id=p.get("call_id"),
                             name=p.get("name"), stamp=o.get("timestamp"), native_session_id=native, project=context_project)
-            elif include_tools and kind in {"function_call_output", "custom_tool_call_output"}:
+            elif kind in {"function_call_output", "custom_tool_call_output"}:
                 if not valid_id(p, "call_id", f'{s["source"]}#{loc}', warnings):
                     continue
-                yield event(s, loc, "tool", tool_text(p.get("output", "")), kind="tool_result",
+                yield event(s, loc, "tool", p.get("output", ""), kind="tool_result",
                             native_id=p.get("id"), call_id=p.get("call_id"), stamp=o.get("timestamp"), native_session_id=native, project=context_project)
         elif s["client"] in {"claude", "qodercn"}:
             if typ not in {"user", "assistant"} or o.get("isMeta"):
@@ -525,20 +562,25 @@ def json_events(s, warnings, include_tools):
             # uuid 进入公共去重键的 record_id；异常时跳过整条记录，与 SQLite 消息级 ID 的处理一致。
             if not valid_id(o, "uuid", f'{s["source"]}#{loc}', warnings):
                 continue
-            yield from blocks(s, m.get("content"), loc,
-                              dict(role=typ, native_id=m.get("id") or o.get("uuid"),
+            if m.get('role') is not None and m['role'] != typ:
+                warnings.append(f'unsupported_body: {s["source"]}#{loc}; 消息内外角色冲突')
+                continue
+            from .clients.claude import message_content
+            role, text_kind, content = message_content(o, typ, m.get("content"))
+            yield from blocks(s, content, loc,
+                              dict(role=role, native_id=m.get("id") or o.get("uuid"),
                                    record_id=o.get("uuid"), parent_id=o.get("parentUuid"),
-                                   stamp=o.get("timestamp"), native_session_id=native, project=project), include_tools, warnings)
+                                   stamp=o.get("timestamp"), native_session_id=native, project=project), warnings, text_kind=text_kind)
         elif s["client"] == "workbuddy":
             base = dict(native_id=o.get("id"), parent_id=o.get("parentId"), stamp=o.get("timestamp"), native_session_id=native, project=project)
             if typ == "message" and o.get("role") in ("user", "assistant"):
-                yield from blocks(s, o.get("content"), loc, dict(base, role=o["role"]), include_tools, warnings)
-            elif include_tools and typ in {"function_call", "function_call_result"}:
+                yield from blocks(s, o.get("content"), loc, dict(base, role=o["role"]), warnings)
+            elif typ in {"function_call", "function_call_result"}:
                 if not valid_id(o, "callId", f'{s["source"]}#{loc}', warnings):
                     continue
                 call = typ == "function_call"
                 yield event(s, loc, "assistant" if call else "tool",
-                            tool_text(o.get("arguments" if call else "output", "")),
+                            o.get("arguments" if call else "output", ""),
                             kind="tool_call" if call else "tool_result", call_id=o.get("callId"),
                             name=o.get("name"), **base)
 
@@ -580,17 +622,18 @@ def qoder_tool_events(s, tool, locator, index, base, warnings):
     if not valid_id(tool, "id", f"{s['source']}#{locator}/tool:{index}", warnings):
         return
     locator += f"/tool:{tool.get('id') or index}"
-    yield event(s, locator + "/call", "assistant", tool_text(tool.get("input", {})),
+    yield event(s, locator + "/call", "assistant", tool.get("input", {}),
                 kind="tool_call", call_id=tool.get("id"), name=tool.get("name"), **base)
     if "response" in tool:
-        yield event(s, locator + "/result", "tool", tool_text(tool["response"]),
+        yield event(s, locator + "/result", "tool", tool["response"],
                     kind="tool_result", call_id=tool.get("id"), name=tool.get("name"), **base)
 
 
-def sqlite_events(s, warnings, include_tools):
+def sqlite_events(s, warnings):
     with database(Path(s["source"])) as con:
         sid = s["session_id"]
         if s["client"] == "zcode":
+            from .clients.zcode import content_kind
             mc = columns(con, "message", ["id", "session_id", "data", "time_created"])
             pc = columns(con, "part", ["id", "message_id", "session_id", "data", "time_created"])
             order = 'COALESCE(sequence, time_created), time_created, id' if "sequence" in mc else 'time_created, id'
@@ -608,8 +651,12 @@ def sqlite_events(s, warnings, include_tools):
                 semantics = nested_value(m, "semantics", dict, None, source_loc, warnings)
                 if m.get("semantics") is not None and semantics is None:
                     continue
-                if role not in {"user", "assistant"} or (semantics or {}).get("uiVisibility") == "hidden":
+                semantics = semantics or {}
+                if (role not in {"user", "assistant"} or semantics.get("uiVisibility") in ("hidden", "debug")
+                        or semantics.get("transcriptVisibility") == "hidden" or m.get("visibility") == "model-only"):
                     continue
+                text_kind = content_kind(m, semantics)
+                text_role = 'context' if text_kind in ('summary', 'system_message') else role
                 if not valid_id(m, "parentID", source_loc, warnings):
                     continue
                 for part in con.execute(f'SELECT id, data FROM part WHERE session_id=? AND message_id=? ORDER BY {po}', (sid, row["id"])):
@@ -623,17 +670,17 @@ def sqlite_events(s, warnings, include_tools):
                     if b.get("type") == "text" and not b.get("synthetic") and not b.get("ignored"):
                         text = nested_value(b, "text", str, None, source_part, warnings, required=True)
                         if text is not None:
-                            yield event(s, loc, role, text, **base)
-                    elif include_tools and b.get("type") == "tool":
+                            yield event(s, loc, text_role, text, kind=text_kind, **base)
+                    elif b.get("type") == "tool":
                         if not valid_id(b, "callID", source_part, warnings):
                             continue
                         state = nested_value(b, "state", dict, None, source_part, warnings, required=True)
                         if state is None:
                             continue
-                        yield event(s, loc + "/call", "assistant", tool_text(state.get("input", {})),
+                        yield event(s, loc + "/call", "assistant", state.get("input", {}),
                                     kind="tool_call", call_id=b.get("callID"), name=b.get("tool"), **base)
                         if "output" in state:
-                            yield event(s, loc + "/result", "tool", tool_text(state["output"]),
+                            yield event(s, loc + "/result", "tool", state["output"],
                                         kind="tool_result", call_id=b.get("callID"), name=b.get("tool"), **base)
                     # step-start/step-finish/timeline/compaction 是 ZCode 的生命周期与
                     # 遥测事件（token 计数、模型切换分隔、压缩操作记录）；压缩摘要本体
@@ -682,7 +729,7 @@ def sqlite_events(s, warnings, include_tools):
                             yield event(s, part_loc, role, text, **base)
                     elif b.get("type") == "tool":
                         tool = nested_value(b, "tool", dict, None, source_part, warnings, required=True)
-                        if tool is not None and include_tools:
+                        if tool is not None:
                             yield from qoder_tool_events(s, tool, part_loc, i, base, warnings)
                     elif b.get("type") not in ("reasoning", "thinking", "redacted_thinking", "image", "file", "document"):
                         warnings.append(f"unsupported_body: {source_part}; 未适配的内容块")
@@ -691,24 +738,32 @@ def sqlite_events(s, warnings, include_tools):
                     for i, tool in enumerate(tools):
                         if not isinstance(tool, dict):
                             warnings.append(f"invalid_shape: {source_loc}/tool:{i}; 预期对象")
-                        elif include_tools:
+                        else:
                             yield from qoder_tool_events(s, tool, loc, i, base, warnings)
 
 
-def read_events(s, warnings, include_tools):
-    seen = set()
-    events = sqlite_events if s["variant"] in {"sqlite", "desktop"} else json_events
-    if s["client"] == "antigravity":
+def read_events(s, warnings):
+    if s['client'] == 'antigravity':
         from .clients import antigravity
-        events = antigravity.events
-    for e in events(s, warnings, include_tools):
-        # 只去掉相同原生记录的完全相同重复块，不把同文不同消息合并。
-        block = e["record_ref"].rsplit("/block:", 1)[-1] if "/block:" in e["record_ref"] else None
-        key = (e["record_id"], e["kind"], e["call_id"], block, hashlib.sha256(e["text"].encode()).digest())
-        if e["record_id"] and key in seen:
-            continue
-        seen.add(key)
-        yield e
+        return antigravity.events(s, warnings)
+    if s['variant'] in ('sqlite', 'desktop'):
+        return sqlite_events(s, warnings)
+    return json_events(s, warnings)
+
+
+def render_event(item, seen):
+    """只处理已选中的事件。原生记录可能重复，保留不同作者、不同内容块。"""
+    raw = item['text']
+    item['text'] = tool_text(raw) if item['kind'] in TOOL_KINDS else redact(raw)
+    if item['record_id'] is None:
+        return True
+    block = item['record_ref'].partition('/block:')[2]
+    key = (item['record_id'], item['role'], item['kind'], item['call_id'], block,
+           hashlib.sha256(item['text'].encode()).digest())
+    if key in seen:
+        return False
+    seen.add(key)
+    return True
 
 
 UI_REFERENCE = re.compile(r"(?i)^[\w.-]+\.(?:zcode|claude|codex|qodercn|workbuddy)-session$")
@@ -737,9 +792,13 @@ def normalize_session(client, value):
 
 @database_request()
 def run(client, args):
+    kinds = selected_kinds(args)
     args.session = normalize_session(client, args.session)
     single_file = (len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file() and
                    str(args.root[0]).lower().endswith(('.jsonl', '.jsonl.zst')))
+    if (args.action == 'read' and len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file()
+            and str(args.root[0]).lower().endswith(('.md', '.bak'))):
+        raise ReaderError('unsupported_source: sessions 需要原生会话。记忆用 memory read --path，导出的 Markdown 可直接读文件')
     if args.action == 'read' and not args.session and not single_file:
         raise ReaderError('read_requires_session: 提供 --session 或用 --root 指定一个会话正文文件')
     warnings = []
@@ -783,11 +842,14 @@ def run(client, args):
             if args.snapshot and (s["variant"] in {"sqlite", "desktop"} or args.snapshot != fp):
                 raise ReaderError("snapshot_changed_or_unsupported: JSONL 已变化，或 SQLite 不支持跨请求冻结；重新定位后读取")
             # 先解析形状，再按工具、角色、时间、查询条件筛选，不能隐藏解析缺口。
-            for e in read_events(s, warnings, True):
+            seen = set()
+            for e in read_events(s, warnings):
                 examined += 1
-                if not args.include_tools and e["kind"] in {"tool_call", "tool_result", "agent_message", "system_message"}:
+                if e["kind"] not in kinds:
                     continue
                 if args.role and e["role"] != args.role:
+                    continue
+                if not render_event(e, seen):
                     continue
                 if args.since and e["timestamp"] and epoch(e["timestamp"]) < args.since:
                     continue
@@ -841,7 +903,7 @@ def run(client, args):
         content_status = "no_match"
     else:
         content_status = "filtered_out"
-    result = scrub(dict(schema="conversation-readers/v1", client=client, action=args.action,
+    result = scrub(dict(schema="conversation-readers/v1", object_type="session", client=client, action=args.action,
                 next_offset=args.offset + len(data) if has_more else None,
                 has_more=has_more, snapshot=snapshots,
                 coverage=dict(checked_sessions=len(sessions),
@@ -851,11 +913,12 @@ def run(client, args):
                               jsonl_metadata_scan="full_stream",
                               content_status=content_status, examined_events=examined,
                               completed_body_sessions=completed_sessions,
-                              tools_included=args.include_tools,
-                              view="visible_messages_and_selected_tools; hidden_reasoning_excluded",
+                              tools_included=any(kind in kinds for kind in TOOL_KINDS),
+                              event_kinds=list(kinds), role=args.role,
+                              view="session_metadata" if args.action == "list" else "selected_events",
                               sqlite_consistency="per_query_read_transaction; pagination_is_live"),
                 warnings=list(dict.fromkeys(warnings))))
-    # 正文已在 event() 中完整遮蔽；不再次处理切片，以免改变分页偏移。
+    # 正文已在切片前完整遮蔽，直接使用切片以保持偏移。
     result["items"] = scrub(data) if args.action == "list" else data
     if args.action == "list":
         result["warnings_outside_filter"] = warnings_outside_filter
@@ -882,8 +945,11 @@ def parser(client):
     p.add_argument("--limit", type=positive, default=40)
     p.add_argument("--max-sessions", type=positive, default=200)
     p.add_argument("--max-chars", type=positive, default=6000)
-    p.add_argument("--role", choices=["user", "assistant", "tool", "context"])
-    p.add_argument("--include-tools", action="store_true")
+    p.add_argument("--role", choices=["user", "assistant", "tool", "context"], help="按事件角色过滤")
+    content = p.add_mutually_exclusive_group()
+    content.add_argument("--kind", nargs="+", action="extend", choices=EVENT_KINDS,
+                         help="read/search 选取的事件类型，默认只读 message。可指定多种")
+    content.add_argument("--include-tools", action="store_true", help="兼容旧调用，纳入所有已支持的可见事件")
     p.add_argument("--include-subagents", action="store_true")
     p.add_argument("--snapshot", help="read 首次返回的 JSONL 指纹；变化时报错，不假装稳定分页")
     p.add_argument("--record", help="read 精确展开返回的 record_ref 或 source_ref")
@@ -929,7 +995,7 @@ def main(client, argv=None):
             raise ReaderError("text_offset_requires_record")
         output = run(client, args)
     except (ReaderError, OSError, sqlite3.Error, ValueError) as exc:
-        print(json.dumps({"error": redact(str(exc)), "client": client,
+        print(json.dumps({"error": redact(str(exc)), "object_type": "session", "client": client,
                           "warnings": scrub(getattr(exc, "warnings", []))}, ensure_ascii=False))
         return 2
     if args.format == "json":
@@ -940,7 +1006,11 @@ def main(client, argv=None):
             if args.action == "list":
                 print(f'- {item["session_ref"]} — {item.get("title") or "无原生标题"}')
             else:
-                print(f'## {item["role"]} · {item["timestamp"] or "时间未知"}\n\n{item["text"]}\n')
+                print(f'## {item["role"]} · {item["kind"]} · {item["timestamp"] or "时间未知"}\n')
+                details = {k: item[k] for k in ("tool_name", "call_id", "status", "phase") if item.get(k) is not None}
+                if details:
+                    print(json.dumps(details, ensure_ascii=False) + '\n')
+                print(item["text"] + '\n')
                 print(f'来源：`{item["record_ref"]}`；原件：`{item["source_ref"]}`；截断：{item["truncated"]}\n')
         print("\n读取边界：" + json.dumps({k: output[k] for k in ["next_offset", "has_more", "coverage", "warnings"]}, ensure_ascii=False))
     return 0
