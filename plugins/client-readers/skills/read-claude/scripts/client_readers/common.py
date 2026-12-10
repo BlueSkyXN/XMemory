@@ -10,11 +10,9 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
 MAX_LINE = 8 * 1024 * 1024
 TEXT_TYPES = {"text", "input_text", "output_text"}
@@ -164,9 +162,9 @@ def fingerprint(path):
 
 
 def database_files(path):
-    """主库和持久日志共同决定可读取的提交；SHM 索引由 SQLite 在副本上重建。"""
+    """记录原件代次及旁文件存在性，用于检测无日志单文件读取期间的切换。"""
     files = {}
-    for source in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal")):
+    for source in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal"), Path(str(path) + "-shm")):
         try:
             stat = source.stat()
         except FileNotFoundError:
@@ -178,29 +176,52 @@ def database_files(path):
 
 
 @contextmanager
-def open_database_snapshot(path):
-    for _ in range(3):
-        with TemporaryDirectory(prefix="client-readers-") as folder:
-            target = Path(folder) / path.name
+def read_transaction(uri):
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as con:
+        con.row_factory = sqlite3.Row
+        con.execute('PRAGMA query_only=ON')
+        con.execute('PRAGMA temp_store=MEMORY')
+        con.execute('BEGIN')
+        # 在交给调用者前取得原生读锁和一致视图，失败时结果尚未交付。
+        con.execute('PRAGMA schema_version').fetchone()
+        yield con
+
+
+@contextmanager
+def open_readonly_database(path):
+    from . import readonly_vfs
+    before = database_files(path)
+    wal, shm = (Path(str(path) + suffix) for suffix in ('-wal', '-shm'))
+    if wal in before and shm not in before:
+        raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 缺少已有的 -shm，请在客户端建立索引后重读')
+    uri = path.as_uri() + '?mode=ro'
+    verify_single_file = False
+    with ExitStack() as stack:
+        if os.name == 'nt' and wal in before:
+            # Windows 原生 VFS 的部分版本用 OPEN_ALWAYS 打开 SHM。在读事务期间保留
+            # 一个已存在文件的只读句柄，避免文件消失后被映射入口重新创建。
             try:
-                before = database_files(path)
-                for source in before:
-                    shutil.copyfile(source, target.parent / source.name)
-                if before != database_files(path):
-                    continue
-            except FileNotFoundError:
-                continue
+                stack.enter_context(shm.open('rb'))
             except OSError as exc:
-                raise sqlite3.OperationalError(f"无法读取数据库副本 {path}: {exc}") from exc
-            # 已固定且只有主库的副本可声明 immutable，兼容不能为只读连接初始化 WAL 的 SQLite。
-            options = "?mode=ro&immutable=1" if len(before) == 1 else "?mode=ro"
-            with closing(sqlite3.connect(target.as_uri() + options, uri=True, timeout=2)) as con:
-                con.row_factory = sqlite3.Row
-                con.execute("PRAGMA query_only=ON")
-                con.execute("BEGIN")
-                yield con
-            return
-    raise sqlite3.OperationalError(f"数据库或日志在复制期间变化或已移走，请重试: {path}")
+                raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 无法打开已有的 -shm') from exc
+        vfs = readonly_vfs.name(allow_wal=wal in before)
+        probe = readonly_vfs.wal_open_denied.set(False)
+        try:
+            con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs))
+        except sqlite3.OperationalError as exc:
+            # 已 checkpoint 的 WAL 模式主库首次 SELECT 仍会要求创建 WAL。仅在
+            # 原件始终为无日志的单文件时，允许 SQLite 直接读取已落盘的页。
+            if len(before) != 1 or not readonly_vfs.wal_open_denied.get():
+                raise
+            if database_files(path) != before:
+                raise sqlite3.OperationalError('source_changed_during_read: 数据库已变化，请重读') from exc
+            con = stack.enter_context(read_transaction(uri + '&immutable=1'))
+            verify_single_file = True
+        finally:
+            readonly_vfs.wal_open_denied.reset(probe)
+        yield con
+    if verify_single_file and database_files(path) != before:
+        raise sqlite3.OperationalError('source_changed_during_read: 数据库或事务日志已变化，请重读')
 
 
 _request_databases = ContextVar("client_reader_databases", default=None)
@@ -208,7 +229,7 @@ _request_databases = ContextVar("client_reader_databases", default=None)
 
 @contextmanager
 def database_request():
-    """同一检索命令可以逐个读取数百个会话，每个来源只复制、打开一次。"""
+    """同一检索命令可以逐个读取数百个会话，每个来源只打开一个读事务。"""
     with ExitStack() as stack:
         token = _request_databases.set((stack, {}))
         try:
@@ -222,12 +243,12 @@ def database(path):
     path = path.resolve()
     request = _request_databases.get()
     if request is None:
-        with open_database_snapshot(path) as con:
+        with open_readonly_database(path) as con:
             yield con
     else:
         stack, connections = request
         if path not in connections:
-            connections[path] = stack.enter_context(open_database_snapshot(path))
+            connections[path] = stack.enter_context(open_readonly_database(path))
         yield connections[path]
 
 

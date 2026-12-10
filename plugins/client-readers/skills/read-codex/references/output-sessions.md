@@ -2,6 +2,12 @@
 
 脚本使用 Python 3.9+ 标准库。只向 stdout 返回结果；不改客户端文件、不创建检索库、不联网、不触发模型、不写 XMemory。普通调用默认 JSON，需要可读导出时用 `--format markdown`；用户要求保存时再把 stdout 保存到明确的本地文件。
 
+## 按文件或会话定位
+
+已知单个正文文件可直接 `sessions read --root FILE`，从该文件的客户端格式确定会话身份。Codex 的 `.jsonl.zst` 从原件流式解压。按 ID 读取或检索时先核对匹配文件名的正文，失配才在扫描限额内展开其他文件。多个显式来源都参与核对。Qoder CN 默认来源中，裸 ID 命中 CLI 正文后即返回，完整的 `qodercn:desktop:<ID>` 直接定位桌面库。ZCode 的数据库会话使用 `--session` 指定 ID。
+
+`coverage.source_scope=specified_file` 指选定文件，`targeted_session` 指已定位的会话。要检查改名副本、其他来源中的相同 ID 或索引字段，使用 `--catalog-metadata` 或完整列表。Codex 列表先从 `session_index.jsonl` 补标题，缺项才查可用的线程数据库。定向读取正文无需标题索引。
+
 ## 返回信息
 
 0.2.0 调用改为 `read.py sessions list/read/search`。会话历史线格式 `schema=conversation-readers/v1` 与 session_ref 保持原样；保留旧 schema 字符串是兼容约定。共同信封增加 runtime，报告当前解释器与选用 zstd 后端。
@@ -43,7 +49,7 @@ JSONL 列表条目的 `metadata_scan: full_stream`、`metadata_complete` 和 `bo
 
 - JSONL 按打开时文件长度逐行核对元数据、原生身份和正文形状，不再采用头尾采样；中段标题和跨越旧采样窗口的长消息时间均参与检查。逐条处理，不缓存整段历史正文，也不将全历史正文输出给模型。单条超过 8 MiB、末尾不完整或读取期间变化时报告缺口；不完整元数据不用于按时间排除整个会话，正文查询按逐条时间筛选。`snapshot` 是原件指纹，后续 JSONL 分页可传 `--snapshot`；文件变化则重新定位，不假装分页稳定。
 - Codex `local_thread_store_compression` 会把冷 rollout 从 `.jsonl` 改写为 `.jsonl.zst`。同目录同主干两份同时存在时视作同一来源，优先明文，恢复后追加内容也可见；不同主干的相同 ID 仍不合并。`compressed_twin: <压缩文件>; 优先读取 <明文>` 只附在 list 当前页返回、或 read/search 实际读取的会话上。它是提示类前缀，计算 `metadata_complete`、`scan_complete`、`content_status` 和 list 的 `warnings_outside_filter` 时排除。解压依次使用已有 compression.zstd、backports.zstd、支持 `read_across_frames=True` 的 zstandard、PATH 上 zstd、常见安装前缀 zstd；全部缺失才报 zstd_missing 与未读数量，脚本不安装依赖。`byte` 偏移基于解压后字节流，重放需按序解压。`token_usage_record`、`world_state`、`inter_agent_communication_metadata` 为遥测/状态信封，按元数据处理。
-- SQLite 在私有临时目录复制主库与现有 WAL 或回滚日志，核对复制前后的文件状态后，以 `mode=ro` 和 `query_only` 打开副本。SQLite 在临时目录重建共享内存索引，已提交的 WAL 记录可见。源文件持续变化时会报告读取缺口。同一会话命令复用每个数据库的快照，命令结束后清理副本，下一次分页重新读取。
+- 数据库原地只读。SQLite 原生事务固定本次查询视图，现有 WAL 中的已提交记录可见。文件接口禁止创建或删除来源与日志，查询临时表使用内存。已 checkpoint 且没有旁文件的孤立主库可在读取前后核对文件代次后返回；若发生变化，丢弃结果。缺少 WAL 所需 SHM、遇到锁或运行时无法提供安全读事务时报读取缺口。一次会话命令对同库复用一个事务，跨页重新定位。
 - SQLite 消息、内容块和需要使用的嵌套结构逐项检查；异常记录带来源位置警告，能继续时保留其余正常内容。无法继续时返回包含 `error` 和 `warnings` 的 JSON。Qoder `parts` 按原数组顺序输出文字与工具；缺少相应投影时才使用顶层 `text`／`tools`，回退文字位于 parts 前，回退工具位于 parts 后，不声称恢复了未保存的交错顺序。
 - `coverage`、`warnings`、`has_more` 必须一起解释。来源不存在、格式不支持、尾部未完成、扫描上限、截断和未读工具结果都不是“历史上没有”。
 - 只支持格式说明中已核实的来源。Qoder CN 旧 IDE 的专有数据库与其他未适配客户端，不借相似路径冒充支持。

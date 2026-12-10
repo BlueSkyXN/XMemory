@@ -527,37 +527,36 @@ class ReaderTests(unittest.TestCase):
         path = self.qoder_db()
         with closing(sqlite3.connect(path)) as writer, writer:
             writer.execute("INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)", ("second", "第二项", "/work/demo", "1", "2"))
-        with mock.patch.object(common, "open_database_snapshot", wraps=common.open_database_snapshot) as opened:
+        with mock.patch.object(common, "open_readonly_database", wraps=common.open_readonly_database) as opened:
             for _ in range(2):
                 self.read("qodercn", path, "search", "--query", "未命中")
             self.assertEqual(opened.call_count, 2)
 
-    def test_wal_change_during_copy_retries_and_never_returns_stale_results(self):
-        from unittest import mock
-        from client_readers import common
+    def test_live_wal_read_transaction_remains_consistent_across_commits(self):
         path = self.qoder_db()
         with closing(sqlite3.connect(path)) as writer:
-            writer.execute("PRAGMA journal_mode=WAL")
-            copy = shutil.copyfile
-            inserted = []
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute("UPDATE chat_sessions SET title='first committed frame'")
+            writer.commit()
+            with reader.database(path) as con:
+                old = con.execute('SELECT count(*) FROM chat_sessions').fetchone()[0]
+                writer.execute('INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)',
+                               ('new', 'New session', '/fixture/new', '1', '2'))
+                writer.commit()
+                self.assertEqual(con.execute('SELECT count(*) FROM chat_sessions').fetchone()[0], old)
+            with reader.database(path) as con:
+                self.assertEqual(con.execute('SELECT count(*) FROM chat_sessions').fetchone()[0], old + 1)
 
-            def copy_then_write(source, target):
-                copy(source, target)
-                if source == path:
-                    number = len(inserted)
-                    writer.execute("INSERT INTO chat_session_messages VALUES(?,?,?,?,?)",
-                                   ("session-demo", str(number), number, '{}', number))
-                    writer.commit()
-                    inserted.append(number)
-
-            with mock.patch.object(common.shutil, "copyfile", side_effect=copy_then_write):
-                out = self.read("qodercn", path, "list")
-            self.assertFalse(out["coverage"]["scan_complete"])
-            self.assertTrue(any(w.startswith("source_error:") for w in out["warnings"]))
-            self.assertGreater(len(inserted), 1)
-            with common.database(path) as con:
-                count = con.execute("SELECT count(*) FROM chat_session_messages").fetchone()[0]
-            self.assertEqual(count, len(inserted))
+    def test_closed_wal_becoming_live_reports_a_gap(self):
+        path = self.qoder_db()
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute('PRAGMA journal_mode=WAL')
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'source_changed_during_read'):
+            with reader.database(path) as con:
+                con.execute('SELECT * FROM chat_sessions').fetchall()
+                with closing(sqlite3.connect(path)) as writer, writer:
+                    writer.execute('INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)',
+                                   ('new', 'New session', '/fixture/new', '1', '2'))
 
     def test_schema_mismatch_reported(self):
         p = self.root / "unknown.sqlite"
@@ -1194,6 +1193,10 @@ class ReaderTests(unittest.TestCase):
         listed = self.read("codex", self.root, "list")
         self.assertEqual(listed["items"][0]["session_id"], "codex-cold")
         self.assertTrue(listed["items"][0]["source"].endswith(".jsonl.zst"))
+        direct = self.read("codex", packed, "read")
+        self.assertEqual(direct["coverage"]["source_scope"], "specified_file")
+        self.assertEqual([e["text"] for e in direct["items"]], ["冷会话正文"])
+        self.assertFalse(plain.exists())
         items = self.read("codex", self.root, "read", "--session", "codex-cold")["items"]
         self.assertEqual(items[0]["text"], "冷会话正文")
         from unittest import mock
@@ -1338,7 +1341,7 @@ class AntigravityReaderTests(unittest.TestCase):
         self.assertEqual(len(self.read("read", "--session", self.CHILD)["items"]), 2)
         self.assertEqual(self.read("list", "--query", self.CHILD)["items"], [])
         directory = self.data / "brain" / self.CHILD
-        items = self.read("read", "--session", self.CHILD, root=directory)["items"]
+        items = self.read("read", "--session", self.CHILD, "--catalog-metadata", root=directory)["items"]
         self.assertEqual([e["session_ref"] for e in items], [f"antigravity:subagent:{self.CHILD}"] * 2)
 
     def test_unknown_steps_truncated_transcripts_and_foreign_sources_are_gaps(self):

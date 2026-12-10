@@ -2,7 +2,7 @@
 
 本适配器基于实际记录结构实现；版本升级后先验证字段，不能把未知格式视为空历史。
 
-~/.codex/sessions/ 与 ~/.codex/archived_sessions/ 的 rollout JSONL；可用时只读 state_*.sqlite 的 threads 表补标题。
+~/.codex/sessions/ 与 ~/.codex/archived_sessions/ 的 rollout JSONL；列表先从 session_index.jsonl 取标题，缺项可从当前 state_*.sqlite 的 threads 表补齐。
 
 response_item 的 user/assistant 消息和 function/custom tool 调用；event_msg 是重复投影，不重复显示。明确标记压缩摘要，不输出 reasoning 或 analysis。
 

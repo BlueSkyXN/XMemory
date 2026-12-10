@@ -9,4 +9,6 @@
 - 没有会话时可用 `--project PATH` 正向确认，依据为 `project_arg`；否则为 `orphan`。没有 memory 的会话目录碰撞仍会在 `projects` 标记。
 - `metadata.originSessionId` 与旧式顶层 `originSessionId` 都作为会话线索，不作为已核实身份。
 
+已知记忆文件或目录可用 `memory read --path`、`memory files --store` 直接读取。需要给编码目录核对 cwd 时使用编目。
+
 分页、索引、分段和运行环境见 [输出契约](output-memory.md)。本技能只对应 Claude Code，不读取 Claude 桌面应用。

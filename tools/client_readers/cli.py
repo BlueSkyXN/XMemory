@@ -25,9 +25,10 @@ def parser(client):
         if name == 'projects':
             command.add_argument('--since', type=sessions.date_arg)
         else:
-            command.add_argument('action', choices=('locate', 'list', 'read', 'search'))
+            command.add_argument('action', choices=('files', 'locate', 'list', 'read', 'search'))
             command.add_argument('--store')
             command.add_argument('--path')
+            command.add_argument('--catalog-metadata', action='store_true', help='read/search 时计算项目归属、索引和跨文件关系')
             command.add_argument('--role', choices=memory.ROLES, nargs='+', action='extend')
             command.add_argument('--outline', action='store_true')
             command.add_argument('--include-backups', action='store_true')
@@ -60,6 +61,8 @@ def main(client, argv=None):
             if args.command == 'projects':
                 output = projects.run(ctx, args)
             else:
+                if args.catalog_metadata and args.action not in ('read', 'search'):
+                    raise ReaderError('catalog_metadata_requires_read_or_search')
                 if args.store and args.project:
                     raise ReaderError('choose_store_or_project')
                 if args.action == 'list' and not (args.store or args.project):

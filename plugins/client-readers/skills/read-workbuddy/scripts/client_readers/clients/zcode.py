@@ -36,7 +36,7 @@ def sessions(ctx):
 
 def locate(ctx):
     owners, bases = {}, {}
-    for row in ctx.sessions:
+    for row in (() if ctx.file_only else ctx.sessions):
         for cwd in row['cwds']:
             name = key(cwd, row.get('workspace_id'))
             owners.setdefault(name, set()).add(cwd)
@@ -46,7 +46,7 @@ def locate(ctx):
         owners.setdefault(name, set()).add(cwd)
         bases.setdefault(name, 'project_arg')
     root = ctx.root / 'memories/projects'
-    paths = {p for p in root.iterdir() if p.is_dir()} if root.is_dir() else set()
+    paths = set(ctx.store_directories(root, '*'))
     paths.update(root / key(p) for p in ctx.projects if (root / key(p)).is_dir())
     result = [store(p / 'memory', 'zcode-project', 'project', owners.get(p.name, ()),
                     bases.get(p.name, 'none')) for p in sorted(paths)]

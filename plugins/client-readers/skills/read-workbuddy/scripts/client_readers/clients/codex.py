@@ -14,9 +14,46 @@ def sessions(ctx):
     return json_sessions(ctx, ctx.root / 'sessions', True) + json_sessions(ctx, ctx.root / 'archived_sessions', True)
 
 
-def project_activity_index(root):
+def state_database(root):
     versions = (path for path in root.glob('state_*.sqlite') if path.stem[6:].isdigit())
-    index = max(versions, key=lambda path: int(path.stem[6:]), default=None)
+    return max(versions, key=lambda path: int(path.stem[6:]), default=None)
+
+
+def add_titles(root, sessions, warnings):
+    by_id = {}
+    for item in sessions:
+        by_id.setdefault(item['session_id'], []).append(item)
+    if not by_id:
+        return
+    index = root / 'session_index.jsonl'
+    titles = {}
+    if index.is_file():
+        try:
+            for _, row in json_rows(index, warnings):
+                sid, title = row.get('id'), row.get('thread_name')
+                if isinstance(sid, str) and sid in by_id and isinstance(title, str):
+                    titles[sid] = title
+        except OSError:
+            warnings.append('title_index_unavailable: ' + str(index))
+    for sid, title in titles.items():
+        for item in by_id.pop(sid):
+            item.update(title=title, title_origin='native_index')
+    if by_id:
+        index = state_database(root)
+        if index is not None:
+            try:
+                with database(index) as con:
+                    for sid, items in by_id.items():
+                        row = con.execute('SELECT title FROM threads WHERE id=?', (sid,)).fetchone()
+                        if row:
+                            for item in items:
+                                item.update(title=row[0], title_origin='native_index')
+            except sqlite3.Error:
+                warnings.append('title_index_unavailable: ' + str(index))
+
+
+def project_activity_index(root):
+    index = state_database(root)
     if index is None:
         return {}
     try:
@@ -126,8 +163,9 @@ def locate(ctx):
         path = ctx.root / 'memories' / name
         if path.is_dir():
             result.append(store(path, 'codex-v1', 'global', status='unofficial', _unofficial=True))
-    for path in sorted((ctx.root / 'automations').glob('*')):
-        if not path.is_dir():
+    for path in ctx.store_directories(ctx.root / 'automations', '*'):
+        if ctx.file_only:
+            result.append(store(path, 'codex-automation', 'project', files=[path / 'memory.md']))
             continue
         config = {}
         warnings = []

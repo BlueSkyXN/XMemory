@@ -31,6 +31,8 @@
 
 会话 ID 取 `brain/` 下的目录名，`id_origin: brain_directory`。标题来自索引库，`title_origin: native_index`；索引缺失或没有该会话时报告缺口，标题、项目与父会话为 null。`transcript` 字段标明读取的是 `full` 还是 `truncated` 正文。
 
+按正文文件或裸 ID 读取时可跳过索引，返回 `antigravity:file:<ID>`。需要标题、父会话或工作区时，加 `--catalog-metadata` 并用裸 ID 或正文路径查询。
+
 索引中 `parent_conversation_id` 非空的会话是 swarm 成员或子代理，`variant: subagent`，`session_ref` 为 `antigravity:subagent:<ID>`，列表另给 `parent_session_id` 与 `agent_name`。默认只列顶层会话，加 `--include-subagents` 纳入；`--session` 点名子会话，或 `--root` 直接指定会话目录、正文文件时照常读取。`projects` 的会话计数同样只计顶层会话。
 
 `projects` 与 `--project` 使用索引库的 `workspace_uris`：只识别本机 `file://` URI，百分号编码的中文等路径先解码。扫描数据根或 `brain/` 时，同时核对索引和会话目录。索引记有步骤的会话缺少正文或整个目录时，`transcript_missing` 会指出缺口。索引明确记为零步的空会话可跳过。指定单个会话或正文时，只核对所选来源。

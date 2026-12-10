@@ -18,6 +18,7 @@ class Context:
         self.root = self.home / folder
         self.projects = list(dict.fromkeys(os.path.abspath(os.path.expanduser(p)) for p in projects))
         self.warnings = []
+        self.file_only = False
         self.session_warnings = {}
         self._directory_sessions = {}
         if not self.root.exists():
@@ -26,6 +27,20 @@ class Context:
         self.adapter = importlib.import_module('.' + client, __package__)
         if client == 'zcode' and os.environ.get('ZCODE_DATA_BASE_DIR'):
             self.warnings.append('data_root_override_available: ZCODE_DATA_BASE_DIR 已设置；默认根仍为 ~/.zcode/cli，请核对实际来源')
+
+    def store_directories(self, root, pattern):
+        """已知文件位于常规布局时，由路径直接算出候选目录。保留 store 别名。"""
+        target = getattr(self, 'memory_target', None) if self.file_only else None
+        if target is not None and target.is_relative_to(root.resolve()):
+            parts = target.relative_to(root.resolve()).parts
+            length = len(Path(pattern).parts)
+            if len(parts) < length:
+                return []
+            relative = Path(*parts[:length])
+            directory = root / relative
+            return [directory] if relative.match(pattern) and directory.is_dir() else []
+        return sorted(p for p in root.glob(pattern) if p.is_dir() and
+                      (target is None or target.is_relative_to(p.resolve())))
 
     @property
     def sessions(self):

@@ -1,4 +1,4 @@
-# Client Readers 0.3.1
+# Client Readers 0.4.0
 
 只读地读取 Codex、Claude Code、ZCode、Qoder CN、WorkBuddy 和 Antigravity CLI 留在本机的会话与原生记忆。每个客户端有一个技能及自包含 `scripts/read.py`，可独立用于历史查阅、工作接续或为 XMemory 提供来源。
 
@@ -28,25 +28,21 @@
 
 需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
 
-独立技能包为 `ClientReaders-0.3.1-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
+独立技能包为 `ClientReaders-0.4.0-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
 
 从 Conversation Readers 升级时，通过宿主移除旧 `conversation-readers` 插件并保留需要的数据，再安装本插件。独立技能安装需处理旧的五个 `read-*-conversations` 目录。同一客户端避免同时启用插件和同名独立技能。
 
 ## 最短读取路径
 
-```mermaid
-flowchart TD
-    D["doctor 检查运行环境"] --> P["projects 查看项目候选"]
-    P --> Q{"需要哪类材料？"}
-    Q -- "会话" --> SL["sessions list 定位会话"]
-    SL --> SR["sessions read 或 search"]
-    Q -- "原生记忆" --> ML["memory locate 定位 store"]
-    ML --> MF["memory list 查看角色与目录"]
-    MF --> MR["memory read 或 search"]
-    SR --> V["核对来源、分页、截断和告警"]
-    MR --> V
-    V --> A["交给 AI 回答或按授权整理"]
-```
+| 手头的信息 | 读取方式 |
+|---|---|
+| 已知原生记忆路径 | 直接读 Markdown，或 `memory read --path FILE` |
+| 需要记忆文件清单 | `memory files` 枚举已知目录，支持 `--store` 和角色筛选 |
+| 已知会话正文或 ID | `sessions read --root FILE` 或 `sessions read --session ID` |
+| 需要查项目归属、同源摘要或索引链接 | `memory locate/list`，或给 `memory read/search` 加 `--catalog-metadata` |
+| 需要发现会话或项目 | `sessions list/search` 或 `projects` |
+
+已知会话都按客户端格式读取。Codex 冷会话流式解压，ZCode 和 Qoder CN 桌面版的数据库正文直接查询原库。
 
 以下示例使用 Codex 脚本，其他客户端替换 Skill 目录即可。路径、会话引用和偏移均须来自实际结果。示例采用 Bash / Zsh；其他 shell 可直接把脚本绝对路径写在 `python3` 后。
 
@@ -89,9 +85,10 @@ python3 -B "$reader_script" sessions list --project "/absolute/path/to/Maple" --
 
 ## 读取原生记忆
 
-`store` 是读取器发现的一处原生记忆存储目录。先定位，再按返回的 store 或项目列出文件：
+`store` 是读取器发现的一处原生记忆存储目录。初始化可用文件清单分页。项目归属、索引和重复关系由编目命令提供。
 
 ```bash
+python3 -B "$reader_script" memory files --limit 40
 python3 -B "$reader_script" memory locate --limit 40
 python3 -B "$reader_script" memory list --store "/absolute/path/to/store" --outline
 python3 -B "$reader_script" memory list --project "/absolute/path/to/Maple" --role topic session_summary
@@ -125,7 +122,7 @@ python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --qu
 
 正文先遮蔽，再检索和切片，字符偏移基于遮蔽后的文本。会话 `--text-offset` 要与 `--record` 配合；记忆 `--section` 和 `--text-offset` 互斥。章节截断后按返回的 `next_text_offset` 继续，并将 `--max-chars` 限在 `section_end - next_text_offset` 内。
 
-`coverage.scan_complete` 结合扫描缺口和结果分页判断，长文本还需检查各条截断字段。SQLite 查询在私有临时副本上读取已提交数据，系统临时目录需要容纳本次查询的数据库及日志。下一次分页重新读取当时的数据。
+`coverage.scan_complete` 结合扫描缺口和结果分页判断，长文本还需检查各条截断字段。SQLite 在原件上读取已提交的数据。同一次会话查询复用读事务，下一页使用新的事务。主库和事务日志均不复制。
 
 | 输出 | schema |
 |---|---|

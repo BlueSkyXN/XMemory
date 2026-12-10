@@ -22,10 +22,12 @@ def sessions(ctx):
                 query = 'SELECT session_id,cwd,created_at,updated_at FROM chat_sessions'
                 if 'deleted_at' in names:
                     query += ' WHERE deleted_at IS NULL'
+                desktop_rows = []
                 for row in con.execute(query):
                     if isinstance(row['cwd'], str) and row['cwd']:
-                        result.append(dict(id=row['session_id'], source=str(db), cwds=[row['cwd']],
-                                           first=iso(row['created_at']), last=iso(row['updated_at'])))
+                        desktop_rows.append(dict(id=row['session_id'], source=str(db), cwds=[row['cwd']],
+                                                 first=iso(row['created_at']), last=iso(row['updated_at'])))
+            result.extend(desktop_rows)
         except (sqlite3.Error, ReaderError):
             ctx.session_warnings[str(db)] = ['session_metadata_unreadable: ' + str(db)]
     return result
@@ -43,6 +45,7 @@ def migration(ctx):
                         result[str(Path(target).resolve())] = dict(sha256=digest, imported_at=iso(stamp))
         except (sqlite3.Error, ReaderError, ValueError):
             ctx.warnings.append('migration_ledger_unreadable: ' + str(path))
+            return {}
     return result
 
 
@@ -55,21 +58,18 @@ def locate(ctx):
     desktop = ctx.root / 'memory'
     if desktop.is_dir():
         result.append(store(desktop, 'qodercn-desktop', 'user'))
-    actual = {cwd for row in ctx.sessions for cwd in row['cwds']}
-    for project in sorted((ctx.root / 'memories').glob('*/projects/*')):
-        if not project.is_dir():
-            continue
+    actual = set() if ctx.file_only else {cwd for row in ctx.sessions for cwd in row['cwds']}
+    for project in ctx.store_directories(ctx.root / 'memories', '*/projects/*'):
         known = {cwd for cwd in actual if legacy_encode(cwd) == project.name}
         provided = {cwd for cwd in ctx.projects if legacy_encode(cwd) == project.name}
-        for category in sorted(p for p in project.iterdir() if p.is_dir()):
+        for category in ctx.store_directories(project, '*'):
             result.append(store(category, 'qodercn-legacy', 'project', known | provided,
                                 'encoded_cwd' if known else ('project_arg' if provided else 'none'),
                                 category=category.name))
     # 历史 global 分类也保留可读位置；不把未映射目录归给项目。
-    for category in sorted((ctx.root / 'memories').glob('*/global/*')):
-        if category.is_dir():
-            result.append(store(category, 'qodercn-legacy', 'global', category=category.name))
-    ctx.migration = migration(ctx)
+    for category in ctx.store_directories(ctx.root / 'memories', '*/global/*'):
+        result.append(store(category, 'qodercn-legacy', 'global', category=category.name))
+    ctx.migration = {} if ctx.file_only else migration(ctx)
     return result
 
 

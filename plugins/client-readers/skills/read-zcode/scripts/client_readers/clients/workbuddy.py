@@ -11,22 +11,36 @@ def sessions(ctx):
 
 
 def locate(ctx):
-    actual = {cwd for row in ctx.sessions for cwd in row['cwds']}
+    target = getattr(ctx, 'memory_target', None)
+    user_store = target is not None and target.is_relative_to(ctx.root.resolve())
+    actual, supplied = set(), set(ctx.projects)
+    from_path = None
+    if not ctx.file_only:
+        actual = {cwd for row in ctx.sessions for cwd in row['cwds']}
+    elif target is not None and not user_store and not supplied:
+        workspace = next((p for p in (target, *target.parents)
+                          if p.name == 'memory' and p.parent.name == '.workbuddy'), None)
+        if workspace is not None:
+            from_path = str(workspace.parent.parent)
+            supplied.add(from_path)
+    elif target is None and not supplied:
+        ctx.warnings.append('workspace_project_required: 工作区记忆需指定 --project 或已知记忆目录')
     if getattr(ctx, 'command', None) != 'projects':
         ctx.warnings.extend(w for warnings in ctx.session_warnings.values() for w in warnings)
     result = []
-    for cwd in sorted(actual | set(ctx.projects)):
+    for cwd in sorted(actual | supplied):
         if (Path(cwd) / '.workbuddy').resolve() == ctx.root.resolve():
             continue
         path = Path(cwd) / '.workbuddy/memory'
         if path.is_dir() or path_exists(cwd) == 'unmounted':
+            basis = 'session_cwd' if cwd in actual else 'project_arg'
             result.append(store(path, 'workbuddy-workspace', 'project', [cwd],
-                                'session_cwd' if cwd in actual else 'project_arg'))
+                                'workspace_path' if cwd == from_path else basis))
     user = [ctx.root / 'MEMORY.md'] + sorted((ctx.root / 'memory').glob('*'))
     user = [p for p in user if p.is_file()]
     if user:
         result.append(store(ctx.root, 'workbuddy-user', 'user', files=user))
-    for path in sorted(ctx.root.glob('user-*')):
+    for path in ctx.store_directories(ctx.root, 'user-*'):
         if path.is_dir():
             files = [p for p in path.iterdir() if p.is_file() and (p.suffix == '.md' or p.name.endswith('.bak'))]
             result.append(store(path, 'workbuddy-persona', 'user', files=files))

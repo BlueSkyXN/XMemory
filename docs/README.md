@@ -1,6 +1,6 @@
 # 文档导航
 
-当前版本为 XMemory 1.8.3，Client Readers 0.3.1。
+本分支版本为 XMemory 1.9.0，Client Readers 0.4.0。
 
 - [安装与首次使用](../plugins/xmemory/docs/install.md)
 - [使用指南](../plugins/xmemory/docs/usage.md)
@@ -10,6 +10,7 @@
 - [可选只读检查](../plugins/xmemory/skills/xmemory/references/status.md)
 - [开发与构建](development.md)
 - [验证记录](validation.md)
+- [1.9 来源读取方案](v1.9/README.md)
 - [1.8 版本说明](v1.8/README.md)
 - [Client Readers](../plugins/client-readers/README.md)
 

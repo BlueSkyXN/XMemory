@@ -218,8 +218,10 @@ def json_summary(client, path, warnings):
 def sqlite_summaries(client, path, cap, warnings):
     with database(path) as con:
         if client == "zcode":
-            names = columns(con, "session", ["id", "title", "directory", "time_created", "time_updated"])
-            rows = con.execute('SELECT * FROM session ORDER BY time_updated DESC, id LIMIT ?', (cap + 1,)).fetchall()
+            required = ["id", "title", "directory", "time_created", "time_updated"]
+            names = columns(con, "session", required)
+            fields = ', '.join(required + [k for k in ("parent_id", "time_archived") if k in names])
+            rows = con.execute(f'SELECT {fields} FROM session ORDER BY time_updated DESC, id LIMIT ?', (cap + 1,))
             result = [summary(client, "sqlite", r["id"], path, title=r["title"], title_origin="native",
                               project=r["directory"], created_at=iso(r["time_created"]),
                               updated_at=iso(r["time_updated"]),
@@ -227,9 +229,11 @@ def sqlite_summaries(client, path, cap, warnings):
                               archived=bool(r["time_archived"]) if "time_archived" in names else None)
                       for r in rows]
         elif client == "qodercn":
-            names = columns(con, "chat_sessions", ["session_id", "title", "cwd", "created_at", "updated_at"])
+            required = ["session_id", "title", "cwd", "created_at", "updated_at"]
+            names = columns(con, "chat_sessions", required)
+            fields = ', '.join(required + [k for k in ("owner_session_id", "origin_session_id", "archived") if k in names])
             where = "WHERE deleted_at IS NULL" if "deleted_at" in names else ""
-            rows = con.execute(f'SELECT * FROM chat_sessions {where} ORDER BY updated_at DESC, session_id LIMIT ?', (cap + 1,)).fetchall()
+            rows = con.execute(f'SELECT {fields} FROM chat_sessions {where} ORDER BY updated_at DESC, session_id LIMIT ?', (cap + 1,))
             result = [summary(client, "desktop", r["session_id"], path, title=r["title"], title_origin="native",
                               project=r["cwd"], created_at=iso(r["created_at"]), updated_at=iso(r["updated_at"]),
                               parent_session_id=r["owner_session_id"] if "owner_session_id" in names else None,
@@ -271,18 +275,26 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         from .clients import antigravity
         return select(antigravity.catalogue(args, warnings, source_warnings), args)
     roots = [Path(p).expanduser().resolve() for p in args.root] if args.root else defaults(client)
+    targeted = (args.session and args.action in ('read', 'search') and not args.catalog_metadata
+                and not args.project and len(args.root or ()) <= 1)
+    if targeted and not args.root and client == 'qodercn':
+        if args.session.startswith('qodercn:desktop:'):
+            roots = [roots[1]]
+        elif args.session.startswith('qodercn:jsonl:'):
+            roots = [roots[0]]
     files, dbs, compressed = set(), set(), set()
+    missing = []
     for root in roots:
         if not root.exists():
-            warnings.append(f"source_unavailable: {root}")
+            missing.append(f"source_unavailable: {root}")
             continue
         if root.is_file():
             name = root.name.lower()
-            if name.endswith(".jsonl"):
+            if client != "zcode" and name.endswith(".jsonl"):
                 files.add(root)
-            elif name.endswith(".jsonl.zst"):
+            elif client != "zcode" and name.endswith(".jsonl.zst"):
                 compressed.add(root)
-            elif root.suffix in {".sqlite", ".db"}:
+            elif root.suffix in {".sqlite", ".db"} and client in {"zcode", "qodercn"}:
                 dbs.add(root)
             else:
                 warnings.append(f"unsupported_source: {root}")
@@ -290,6 +302,10 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
             known_db = {"zcode": "db.sqlite", "qodercn": "main.sqlite"}.get(client)
             if known_db and (root / known_db).is_file():
                 dbs.add(root / known_db)
+            if client == 'zcode':
+                if not (root / known_db).is_file():
+                    warnings.append(f'unsupported_source: {root}; 需指定 ZCode 会话库 db.sqlite')
+                continue
             for p in root.rglob("*.jsonl"):
                 if p.is_file() and not p.is_symlink() and (args.include_subagents or "subagents" not in p.parts):
                     files.add(p)
@@ -305,35 +321,44 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
                 compressed.remove(packed)
                 if compressed_twins is not None:
                     compressed_twins[str(plain)] = str(packed)
-    if compressed:
-        if runtime.backend():
-            files.update(compressed)
-        else:
-            warnings.append(f"zstd_missing: {len(compressed)} 个 .jsonl.zst 会话未读；" + runtime.REGISTRY['zstd']['missing'])
-    # 文件名只决定优先检查顺序，不能取代原生元数据或排除别名文件。
-    sid = args.session.split(":")[-1] if args.session else None
-
-    def name_hint(p):
-        stem = jsonl_stem(p)
-        return bool(sid and (stem == sid or stem.endswith("-" + sid)))
-
-    ordered = sorted(files, key=lambda p: (name_hint(p), p.stat().st_mtime_ns, str(p)), reverse=True)
-    if len(ordered) > args.max_sessions:
-        warnings.append("session_scan_limit: JSONL 仍有未检查的会话；缩小 --root 或增大 --max-sessions")
     result = []
-    for p in ordered[:args.max_sessions]:
-        local_warnings = []
-        try:
-            result.append(json_summary(client, p, local_warnings))
-        except (OSError, ValueError, ReaderError) as exc:
-            # 无法取得会话元数据的错误仍是全局缺口，不能当作筛选范围外而隐藏。
-            warnings.extend(local_warnings)
-            warnings.append(f"source_error: {p}: {exc}")
-        else:
-            if source_warnings is None:
-                warnings.extend(local_warnings)
+    sid = args.session.split(':')[-1] if args.session else None
+    paths = files | compressed
+    named = {p for p in paths if sid and (jsonl_stem(p) == sid or jsonl_stem(p).endswith('-' + sid))}
+
+    def scan_files(candidates, limit):
+        packed = candidates & compressed
+        if packed and not runtime.backend():
+            warnings.append(f'zstd_missing: {len(packed)} 个 .jsonl.zst 会话未读；' + runtime.REGISTRY['zstd']['missing'])
+            candidates = candidates - packed
+        ordered = sorted(candidates, key=lambda p: (p in named, p.stat().st_mtime_ns, str(p)), reverse=True)
+        if len(ordered) > limit:
+            warnings.append('session_scan_limit: JSONL 仍有未检查的会话；缩小来源或增大 --max-sessions')
+        for path in ordered[:limit]:
+            local = []
+            try:
+                result.append(json_summary(client, path, local))
+            except (OSError, ValueError, ReaderError) as exc:
+                warnings.extend(local)
+                warnings.append(f'source_error: {path}: {exc}')
             else:
-                source_warnings[str(p)] = local_warnings
+                if source_warnings is None:
+                    warnings.extend(local)
+                else:
+                    source_warnings[str(path)] = local
+        return min(limit, len(ordered))
+
+    if targeted and named:
+        checked = scan_files(named, args.max_sessions)
+        if not any(args.session in (s['session_id'], s['session_ref']) for s in result):
+            scan_files(paths - named, args.max_sessions - checked)
+    else:
+        scan_files(paths, args.max_sessions)
+    found_file = any(args.session in (s['session_id'], s['session_ref']) for s in result)
+    if targeted and not args.root and found_file:
+        dbs.clear()
+    else:
+        warnings.extend(missing)
     for p in sorted(dbs):
         try:
             if args.session:
@@ -342,19 +367,9 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
                 result.extend(sqlite_summaries(client, p, args.max_sessions, warnings))
         except (sqlite3.Error, ReaderError) as exc:
             warnings.append(f"source_error: {p}: {exc}")
-    # Codex 原生索引仅补充标题，不依赖它判断正文存在或读取原件之外的路径。
-    if client == "codex" and not args.root:
-        indexes = sorted((Path.home() / ".codex").glob("state_*.sqlite"), reverse=True)
-        if indexes:
-            try:
-                with database(indexes[0]) as con:
-                    columns(con, "threads", ["id", "title"])
-                    for s in result:
-                        row = con.execute("SELECT title FROM threads WHERE id=?", (s["session_id"],)).fetchone()
-                        if row:
-                            s.update(title=row[0], title_origin="native_index")
-            except (sqlite3.Error, ReaderError):
-                warnings.append("title_index_unavailable")
+    if client == 'codex' and not args.root and (args.action == 'list' or args.catalog_metadata):
+        from .clients import codex
+        codex.add_titles(Path.home() / '.codex', result, warnings)
     return select(result, args)
 
 
@@ -373,13 +388,14 @@ def sqlite_one(client, path, requested):
     with database(path) as con:
         if client == "zcode":
             columns(con, "session", ["id", "title", "directory", "time_created", "time_updated"])
-            r = con.execute("SELECT * FROM session WHERE id=?", (sid,)).fetchone()
+            r = con.execute("SELECT title, directory, time_created, time_updated FROM session WHERE id=?", (sid,)).fetchone()
             return [] if r is None else [summary(client, "sqlite", sid, path, title=r["title"],
                     project=r["directory"], created_at=iso(r["time_created"]), updated_at=iso(r["time_updated"]))]
         if client == "qodercn":
             names = columns(con, "chat_sessions", ["session_id", "title", "cwd", "created_at", "updated_at"])
-            r = con.execute("SELECT * FROM chat_sessions WHERE session_id=?", (sid,)).fetchone()
-            if r is None or ("deleted_at" in names and r["deleted_at"] is not None):
+            where = "session_id=? AND deleted_at IS NULL" if "deleted_at" in names else "session_id=?"
+            r = con.execute(f"SELECT title, cwd, created_at, updated_at FROM chat_sessions WHERE {where}", (sid,)).fetchone()
+            if r is None:
                 return []
             return [summary(client, "desktop", sid, path, title=r["title"], project=r["cwd"],
                             created_at=iso(r["created_at"]), updated_at=iso(r["updated_at"]))]
@@ -579,7 +595,7 @@ def sqlite_events(s, warnings, include_tools):
             pc = columns(con, "part", ["id", "message_id", "session_id", "data", "time_created"])
             order = 'COALESCE(sequence, time_created), time_created, id' if "sequence" in mc else 'time_created, id'
             po = 'COALESCE(sequence, time_created), time_created, id' if "sequence" in pc else 'time_created, id'
-            for row in con.execute(f'SELECT * FROM message WHERE session_id=? ORDER BY {order}', (sid,)):
+            for row in con.execute(f'SELECT id, data, time_created FROM message WHERE session_id=? ORDER BY {order}', (sid,)):
                 message_loc = f'message:{row["id"]}'
                 source_loc = f'{s["source"]}#{message_loc}'
                 m = json_object(row["data"], source_loc, warnings)
@@ -596,7 +612,7 @@ def sqlite_events(s, warnings, include_tools):
                     continue
                 if not valid_id(m, "parentID", source_loc, warnings):
                     continue
-                for part in con.execute(f'SELECT * FROM part WHERE session_id=? AND message_id=? ORDER BY {po}', (sid, row["id"])):
+                for part in con.execute(f'SELECT id, data FROM part WHERE session_id=? AND message_id=? ORDER BY {po}', (sid, row["id"])):
                     loc = f'{message_loc}/part:{part["id"]}'
                     source_part = f'{s["source"]}#{loc}'
                     b = json_object(part["data"], source_part, warnings)
@@ -628,7 +644,7 @@ def sqlite_events(s, warnings, include_tools):
                         warnings.append(f"unsupported_body: {source_part}; 未适配的内容块")
         elif s["client"] == "qodercn":
             columns(con, "chat_session_messages", ["session_id", "message_id", "sequence", "payload_json", "created_at"])
-            for row in con.execute('SELECT * FROM chat_session_messages WHERE session_id=? ORDER BY sequence, message_id', (sid,)):
+            for row in con.execute('SELECT message_id, payload_json, created_at FROM chat_session_messages WHERE session_id=? ORDER BY sequence, message_id', (sid,)):
                 loc = f'message:{row["message_id"]}'
                 source_loc = f'{s["source"]}#{loc}'
                 m = json_object(row["payload_json"], source_loc, warnings)
@@ -722,6 +738,10 @@ def normalize_session(client, value):
 @database_request()
 def run(client, args):
     args.session = normalize_session(client, args.session)
+    single_file = (len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file() and
+                   str(args.root[0]).lower().endswith(('.jsonl', '.jsonl.zst')))
+    if args.action == 'read' and not args.session and not single_file:
+        raise ReaderError('read_requires_session: 提供 --session 或用 --root 指定一个会话正文文件')
     warnings = []
     source_warnings = {} if args.action == "list" else None
     compressed_twins = {}
@@ -732,8 +752,8 @@ def run(client, args):
             raise ReaderError("session_not_found_in_checked_sources: 未找到可读取的单会话来源；用 --root 指定原件并检查 warnings", warnings)
         if len(sessions) != 1:
             raise ReaderError("ambiguous_session: 同一 ID 有多个来源；用 --root 与完整 session_ref 选择，不能自动合并迁移副本")
-    if args.action == "read" and not args.session:
-        raise ReaderError("read_requires_session: 先 list，再提供 --session")
+    if args.action == 'read' and not args.session and len(sessions) != 1:
+        raise ReaderError('session_not_found_in_checked_sources: 无法从指定文件确认唯一会话', warnings)
     if args.action == "search" and not args.query:
         raise ReaderError("search_requires_query")
     query = (args.query or "").casefold()
@@ -839,6 +859,11 @@ def run(client, args):
     result["items"] = scrub(data) if args.action == "list" else data
     if args.action == "list":
         result["warnings_outside_filter"] = warnings_outside_filter
+    if single_file:
+        result['coverage']['source_scope'] = 'specified_file'
+    elif (args.session and args.action in ('read', 'search') and not args.catalog_metadata
+          and not args.project and len(args.root or ()) <= 1):
+        result['coverage']['source_scope'] = 'targeted_session'
     result["runtime"] = runtime.describe()
     return result
 
@@ -847,6 +872,7 @@ def parser(client):
     p = argparse.ArgumentParser(description=f"{client} Skill 内部只读脚本；不会写原始记录或记忆库。")
     p.add_argument("action", choices=["list", "search", "read"])
     p.add_argument("--root", action="append", help="明确来源目录、JSONL 或已支持的 SQLite；可重复")
+    p.add_argument("--catalog-metadata", action="store_true", help="读取原生索引元数据，并检查其他文件中的同 ID 来源")
     p.add_argument("--session", help="原生 ID 或 list 返回的 session_ref")
     p.add_argument("--project", help="项目目录，按路径边界匹配")
     p.add_argument("--query", help="正文关键词；list 时仅匹配标题或 ID")
