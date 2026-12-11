@@ -12,9 +12,9 @@ from .clients import Context
 def parser(client):
     root = argparse.ArgumentParser(description=f"{client} 本机会话、原生记忆与项目总览（只读）")
     commands = root.add_subparsers(dest='command', required=True)
-    commands.add_parser('sessions', help='原会话 list / read / search；用 sessions --help 查看参数')
-    for name in ('projects', 'doctor', 'memory'):
-        command = commands.add_parser(name)
+    commands.add_parser('sessions', help='会话元数据、正文和选定事件，见 sessions --help')
+    for name, help_text in (('projects', '项目总览'), ('doctor', '读取环境'), ('memory', '客户端原生记忆文件')):
+        command = commands.add_parser(name, help=help_text)
         if name == 'doctor':
             command.add_argument('--candidates', action='store_true')
             continue
@@ -25,10 +25,11 @@ def parser(client):
         if name == 'projects':
             command.add_argument('--since', type=sessions.date_arg)
         else:
-            command.add_argument('action', choices=('locate', 'list', 'read', 'search'))
+            command.add_argument('action', choices=('files', 'locate', 'list', 'read', 'search'))
             command.add_argument('--store')
             command.add_argument('--path')
-            command.add_argument('--role', choices=memory.ROLES, nargs='+', action='extend')
+            command.add_argument('--catalog-metadata', action='store_true', help='read/search 时计算项目归属、索引和跨文件关系')
+            command.add_argument('--role', choices=memory.ROLES, nargs='+', action='extend', help='按记忆文件用途过滤')
             command.add_argument('--outline', action='store_true')
             command.add_argument('--include-backups', action='store_true')
             command.add_argument('--query')
@@ -60,6 +61,8 @@ def main(client, argv=None):
             if args.command == 'projects':
                 output = projects.run(ctx, args)
             else:
+                if args.catalog_metadata and args.action not in ('read', 'search'):
+                    raise ReaderError('catalog_metadata_requires_read_or_search')
                 if args.store and args.project:
                     raise ReaderError('choose_store_or_project')
                 if args.action == 'list' and not (args.store or args.project):
@@ -72,8 +75,10 @@ def main(client, argv=None):
                     raise ReaderError('text_expansion_requires_read')
                 output = memory.run(ctx, args)
     except (ReaderError, OSError, ValueError) as exc:
-        print(json.dumps({'error': redact(str(exc)), 'client': client,
-                          'warnings': scrub(ctx.warnings), 'runtime': runtime.describe()}, ensure_ascii=False))
+        error = {'error': redact(str(exc)), 'client': client, 'warnings': scrub(ctx.warnings), 'runtime': runtime.describe()}
+        if args.command == 'memory':
+            error['object_type'] = 'memory'
+        print(json.dumps(error, ensure_ascii=False))
         return 2
     if getattr(args, 'format', 'json') == 'json':
         print(json.dumps(output, ensure_ascii=False, indent=2))

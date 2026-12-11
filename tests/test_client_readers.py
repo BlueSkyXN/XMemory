@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -46,6 +47,166 @@ class ReaderTests(unittest.TestCase):
             c.execute("CREATE TABLE chat_session_messages(session_id TEXT, message_id TEXT, sequence INTEGER, payload_json TEXT, created_at INTEGER)")
             c.execute("INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)", (sid, "测试对话", "/work/demo", "2026-10-01", "2026-10-02"))
         return p
+
+
+    def test_scope_routes_objects_before_catalogue(self):
+        from client_readers import cli, memory
+        from client_readers.clients import Context
+        source = self.write('native.jsonl', [self.claude()])
+        args = cli.parser('zcode').parse_args(['memory', 'read', '--path', str(source), '--catalog-metadata'])
+        with mock.patch.object(memory, 'catalogue', side_effect=AssertionError('scanned other object')), \
+                self.assertRaisesRegex(reader.ReaderError, 'unsupported_memory_file'):
+            memory.run(Context('zcode', home=self.root), args)
+        topic = self.root / '.claude/projects/maple/memory/topic.md'
+        topic.parent.mkdir(parents=True)
+        topic.write_text('fixture', encoding='utf-8')
+        args = cli.parser('claude').parse_args(['memory', 'read', '--path', str(topic)])
+        self.assertEqual(memory.run(Context('claude', home=self.root), args)['object_type'], 'memory')
+        with mock.patch.object(reader, 'catalogue', side_effect=AssertionError('opened unrelated source')), \
+                self.assertRaisesRegex(reader.ReaderError, 'unsupported_source'):
+            self.read('claude', topic, 'read')
+
+    def test_codex_conversation_body_uses_source_annotations_and_phase(self):
+        def item(role, texts, **native):
+            return dict(type='response_item', payload=dict(type='message', role=role,
+                        content=[dict(type='text', text=text) for text in texts], **native))
+        env = '<environment_context>一个例子</environment_context>'
+        source = self.write('rollout.jsonl', [
+            dict(type='session_meta', payload=dict(id='mixed')),
+            item('user', [env, '用户原话', env], internal_chat_message_metadata_passthrough={
+                'content_item_kinds': ['environments.environment_context', 'user.text', 'user.text']}),
+            item('user', ['# AGENTS.md instructions\n\n<INSTRUCTIONS>运行说明</INSTRUCTIONS>']),
+            item('assistant', ['正在处理'], phase='commentary'),
+            item('assistant', ['完成答复'], phase='final_answer'),
+            dict(type='compacted', payload=dict(message='续接摘要')),
+            dict(type='response_item', payload=dict(type='function_call', name='verify', arguments='{}', call_id='c')),
+            dict(type='response_item', payload=dict(type='function_call_output', output='工具凭据', call_id='c')),
+            item('assistant', ['不应公开'], channel='analysis')])
+        with mock.patch.object(reader, 'tool_text', side_effect=AssertionError('rendered excluded tool payload')):
+            body = self.read('codex', source, 'read')
+            only_answers = self.read('codex', source, 'read', '--role', 'assistant')
+            negative = self.read('codex', source, 'search', '--query', '工具凭据')
+        self.assertEqual(body['object_type'], 'session')
+        self.assertEqual(body['coverage']['event_kinds'], ['message'])
+        self.assertEqual([e['text'] for e in body['items']], ['用户原话', env, '完成答复'])
+        self.assertEqual([(e['text'], e['phase']) for e in only_answers['items']], [('完成答复', 'final_answer')])
+        self.assertEqual(negative['items'], [])
+        kinds = ['commentary', 'summary', 'tool_call', 'tool_result']
+        expanded = self.read('codex', source, 'read', '--kind', *kinds)
+        self.assertEqual([e['kind'] for e in expanded['items']], kinds)
+        selected = self.read('codex', source, 'read', '--kind', 'system_message')
+        self.assertEqual([e['role'] for e in selected['items']], ['context', 'context'])
+        self.assertNotIn('不应公开', str(self.read('codex', source, 'read', '--include-tools')['items']))
+        result = self.read('codex', source, 'search', '--kind', 'tool_result', '--query', '工具')
+        self.assertEqual([(e['role'], e['text']) for e in result['items']], [('tool', '工具凭据')])
+        args = ['sessions', 'read', '--root', str(source), '--kind', 'tool_call', 'tool_result', '--format', 'markdown']
+        run = subprocess.run([sys.executable, '-B', str(ROOT / 'plugins/client-readers/skills/read-codex/scripts/read.py'), *args],
+                             capture_output=True, text=True, encoding='utf-8', check=True)
+        self.assertIn('assistant · tool_call', run.stdout)
+        self.assertIn('tool · tool_result', run.stdout)
+
+    def test_claude_and_qoder_separate_carrier_role_from_content(self):
+        rows = [dict(self.claude(text='This session is being continued by the user.'), uuid='literal'),
+                dict(self.claude(text='压缩摘要'), uuid='digest', isCompactSummary=True),
+                dict(self.claude(text='后台提醒'), uuid='notice', origin={'kind': 'task-notification'}),
+                dict(type='assistant', sessionId='session-demo', uuid='model', message={'content': [
+                    {'type': 'text', 'text': '回答'}, {'type': 'tool_use', 'id': 'c', 'name': 'check', 'input': {}}]}),
+                dict(type='user', sessionId='session-demo', uuid='tool', message={'role': 'user', 'content': [
+                    {'type': 'tool_result', 'tool_use_id': 'c', 'content': '检查通过'}]})]
+        for client in ('claude', 'qodercn'):
+            with self.subTest(client=client):
+                p = self.write(client + '.jsonl', rows)
+                self.assertEqual([e['text'] for e in self.read(client, p, 'read', '--role', 'user')['items']],
+                                 ['This session is being continued by the user.'])
+                self.assertEqual([e['text'] for e in self.read(client, p, 'read', '--role', 'assistant')['items']], ['回答'])
+                contexts = self.read(client, p, 'read', '--kind', 'summary', 'system_message')['items']
+                self.assertEqual([(e['kind'], e['role']) for e in contexts], [('summary', 'context'), ('system_message', 'context')])
+                tool = self.read(client, p, 'read', '--role', 'tool')['items']
+                self.assertEqual([(e['kind'], e['text']) for e in tool], [('tool_result', '检查通过')])
+
+    def test_codex_typed_provenance_and_invalid_positional_data(self):
+        def row(text, meta):
+            return {'type': 'response_item', 'payload': {
+                'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}],
+                'internal_chat_message_metadata_passthrough': meta}}
+        literal = '<skill>用户引用示例</skill>'
+        p = self.write('origins.jsonl', [
+            {'type': 'session_meta', 'payload': {'id': 'origins'}},
+            row(literal, {'content_item_metadata': [{'provenance': {'type': 'user'}}]}),
+            row('来自宿主', {'content_item_metadata': [{'provenance': {'type': 'harness'}}]}),
+            row('归属未知', {'content_item_kinds': ['user.text', 'agents_md.instructions']}),
+        ])
+        out = self.read('codex', p, 'read', '--role', 'user')
+        self.assertEqual([e['text'] for e in out['items']], [literal])
+        self.assertFalse(out['coverage']['scan_complete'])
+        self.assertTrue(any('content_item_kinds' in w for w in out['warnings']))
+        other = self.read('codex', p, 'read', '--kind', 'system_message')
+        self.assertEqual([e['text'] for e in other['items']], ['来自宿主'])
+
+    def test_zcode_uses_semantics_for_text_and_preserves_hidden_rows(self):
+        p = self.root / 'db.sqlite'
+        with closing(sqlite3.connect(p)) as con, con:
+            con.execute('CREATE TABLE session(id, title, directory, time_created, time_updated)')
+            con.execute('CREATE TABLE message(id, session_id, time_created, data)')
+            con.execute('CREATE TABLE part(id, message_id, session_id, time_created, data)')
+            con.execute("INSERT INTO session VALUES ('s', 'Maple', '/fixture', 1, 2)")
+            cases = [
+                ('请求', dict(role='user', semantics={'origin': 'real_user', 'kind': 'user_prompt'})),
+                ('回答', dict(role='assistant', semantics={'origin': 'agent_runtime', 'kind': 'assistant_response'})),
+                ('运行通知', dict(role='user', semantics={'origin': 'agent_runtime', 'kind': 'background_notification'})),
+                ('压缩记录', dict(role='assistant', summary=True)),
+                ('隐藏记录', dict(role='user', semantics={'uiVisibility': 'hidden'})),
+                ('模型专用', dict(role='user', visibility='model-only')),
+            ]
+            for n, (text, message) in enumerate(cases):
+                con.execute('INSERT INTO message VALUES (?, ?, ?, ?)', (n, 's', n, json.dumps(message)))
+                con.execute('INSERT INTO part VALUES (?, ?, ?, ?, ?)', (n, n, 's', n, json.dumps(dict(type='text', text=text))))
+        self.assertEqual([e['text'] for e in self.read('zcode', p, 'read', '--session', 's')['items']], ['请求', '回答'])
+        extra = self.read('zcode', p, 'read', '--session', 's', '--kind', 'system_message', 'summary')['items']
+        self.assertEqual([(e['role'], e['text']) for e in extra], [('context', '运行通知'), ('context', '压缩记录')])
+        self.assertFalse(any(e['text'] in ('隐藏记录', '模型专用') for e in
+                             self.read('zcode', p, 'read', '--session', 's', '--include-tools')['items']))
+
+    def test_local_command_output_in_a_user_envelope_is_not_user_speech(self):
+        command = '<command-name>/check</command-name>\n<command-message>check</command-message>\n<command-args></command-args>'
+        output = '<local-command-stdout>local result</local-command-stdout>'
+        p = self.write('shell.jsonl', [dict(self.claude(text=command), uuid='cmd'),
+                                      dict(self.claude(text=output), uuid='result'),
+                                      dict(self.claude(text=output), uuid='quoted', origin={'kind': 'human'})])
+        self.assertEqual([e['text'] for e in self.read('claude', p, 'read', '--role', 'user')['items']], [output])
+        events = self.read('claude', p, 'read', '--kind', 'user_command', 'tool_result')['items']
+        self.assertEqual([(e['role'], e['kind'], e['text']) for e in events],
+                         [('user', 'user_command', command), ('tool', 'tool_result', 'local result')])
+        wrapper = '<user_shell_command>\n<command>\ncheck\n</command>\n<result>\nok\n</result>\n</user_shell_command>'
+        p = self.write('shell-codex.jsonl', [dict(type='session_meta', payload={'id': 'test'}),
+                       dict(type='response_item', payload=dict(type='message', role='user', content=[
+                           dict(type='input_text', text=wrapper), dict(type='input_text', text=wrapper)],
+                           internal_chat_message_metadata_passthrough={'content_item_kinds': ['shell.user_command', 'user.text']}))])
+        self.assertEqual([e['text'] for e in self.read('codex', p, 'read')['items']], [wrapper])
+        records = self.read('codex', p, 'read', '--kind', 'user_command', 'tool_result')['items']
+        self.assertEqual([(e['role'], e['text']) for e in records], [('user', 'check'), ('tool', 'ok')])
+        result = self.read('codex', p, 'read', '--kind', 'tool_result', '--record', records[1]['record_ref'])
+        self.assertEqual([e['text'] for e in result['items']], ['ok'])
+
+    def test_kind_filter_applies_to_paging_search_and_record_replay(self):
+        rows = [self.claude(text='needle: user')]
+        for n in range(2):
+            rows.append({'type': 'user', 'sessionId': 'session-demo', 'uuid': f'r{n}', 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': f'c{n}', 'content': f'needle result {n}'}]}})
+        p = self.write('mixed.jsonl', rows)
+        page = self.read('claude', p, 'search', '--query', 'needle', '--kind', 'tool_result', '--limit', '1')
+        next_page = self.read('claude', p, 'search', '--query', 'needle', '--kind', 'tool_result',
+                              '--limit', '1', '--offset', str(page['next_offset']))
+        self.assertEqual([page['items'][0]['call_id'], next_page['items'][0]['call_id']], ['c0', 'c1'])
+        self.assertFalse(next_page['has_more'])
+        ref = next_page['items'][0]['record_ref']
+        self.assertEqual(self.read('claude', p, 'read', '--kind', 'message', '--record', ref)['items'], [])
+        selected = self.read('claude', p, 'read', '--kind', 'tool_result', '--record', ref, '--text-offset', '7')
+        self.assertEqual(selected['items'][0]['text'], 'result 1')
+        self.assertEqual(selected['coverage']['event_kinds'], ['tool_result'])
+        with mock.patch.object(reader, 'catalogue', side_effect=AssertionError('opened before validation')):
+            with self.assertRaisesRegex(reader.ReaderError, 'event_filter_requires_read_or_search'):
+                self.read('claude', p, 'list', '--kind', 'tool_result')
 
     def test_reader_scripts_run_independently(self):
         self.assertEqual(sync(), [])
@@ -329,6 +490,8 @@ class ReaderTests(unittest.TestCase):
         items = self.read("workbuddy", p, "read", "--session", "wb", "--include-tools")["items"]
         self.assertEqual([x["kind"] for x in items], ["message", "tool_call", "tool_result"])
         self.assertEqual(items[-1]["call_id"], items[-2]["call_id"])
+        self.assertEqual([e['text'] for e in self.read('workbuddy', p, 'read', '--role', 'user')['items']], ['检查部署'])
+        self.assertEqual([e['kind'] for e in self.read('workbuddy', p, 'read', '--kind', 'tool_call')['items']], ['tool_call'])
 
     def test_iso_times_parse_the_same_on_python_39(self):
         # 3.9/3.10 的 fromisoformat 不认 Z、非 3/6 位小数秒和 +0000；规整后与 3.11 结果一致
@@ -438,6 +601,10 @@ class ReaderTests(unittest.TestCase):
         before = p.read_bytes()
         items = self.read("qodercn", p, "read", "--session", "session-demo", "--include-tools")["items"]
         self.assertEqual([x["text"] for x in items], ["same", "{}", "ok"])
+        body = self.read('qodercn', p, 'read', '--session', 'session-demo', '--role', 'assistant')['items']
+        self.assertEqual([(e['kind'], e['text']) for e in body], [('message', 'same')])
+        call = self.read('qodercn', p, 'read', '--session', 'session-demo', '--kind', 'tool_result')['items']
+        self.assertEqual([(e['role'], e['text']) for e in call], [('tool', 'ok')])
         self.assertEqual(p.read_bytes(), before)
         with reader.database(p) as c:
             with self.assertRaises(sqlite3.OperationalError):
@@ -527,37 +694,36 @@ class ReaderTests(unittest.TestCase):
         path = self.qoder_db()
         with closing(sqlite3.connect(path)) as writer, writer:
             writer.execute("INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)", ("second", "第二项", "/work/demo", "1", "2"))
-        with mock.patch.object(common, "open_database_snapshot", wraps=common.open_database_snapshot) as opened:
+        with mock.patch.object(common, "open_readonly_database", wraps=common.open_readonly_database) as opened:
             for _ in range(2):
                 self.read("qodercn", path, "search", "--query", "未命中")
             self.assertEqual(opened.call_count, 2)
 
-    def test_wal_change_during_copy_retries_and_never_returns_stale_results(self):
-        from unittest import mock
-        from client_readers import common
+    def test_live_wal_read_transaction_remains_consistent_across_commits(self):
         path = self.qoder_db()
         with closing(sqlite3.connect(path)) as writer:
-            writer.execute("PRAGMA journal_mode=WAL")
-            copy = shutil.copyfile
-            inserted = []
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute("UPDATE chat_sessions SET title='first committed frame'")
+            writer.commit()
+            with reader.database(path) as con:
+                old = con.execute('SELECT count(*) FROM chat_sessions').fetchone()[0]
+                writer.execute('INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)',
+                               ('new', 'New session', '/fixture/new', '1', '2'))
+                writer.commit()
+                self.assertEqual(con.execute('SELECT count(*) FROM chat_sessions').fetchone()[0], old)
+            with reader.database(path) as con:
+                self.assertEqual(con.execute('SELECT count(*) FROM chat_sessions').fetchone()[0], old + 1)
 
-            def copy_then_write(source, target):
-                copy(source, target)
-                if source == path:
-                    number = len(inserted)
-                    writer.execute("INSERT INTO chat_session_messages VALUES(?,?,?,?,?)",
-                                   ("session-demo", str(number), number, '{}', number))
-                    writer.commit()
-                    inserted.append(number)
-
-            with mock.patch.object(common.shutil, "copyfile", side_effect=copy_then_write):
-                out = self.read("qodercn", path, "list")
-            self.assertFalse(out["coverage"]["scan_complete"])
-            self.assertTrue(any(w.startswith("source_error:") for w in out["warnings"]))
-            self.assertGreater(len(inserted), 1)
-            with common.database(path) as con:
-                count = con.execute("SELECT count(*) FROM chat_session_messages").fetchone()[0]
-            self.assertEqual(count, len(inserted))
+    def test_closed_wal_becoming_live_reports_a_gap(self):
+        path = self.qoder_db()
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute('PRAGMA journal_mode=WAL')
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'source_changed_during_read'):
+            with reader.database(path) as con:
+                con.execute('SELECT * FROM chat_sessions').fetchall()
+                with closing(sqlite3.connect(path)) as writer, writer:
+                    writer.execute('INSERT INTO chat_sessions VALUES(?,?,?,?,?,NULL)',
+                                   ('new', 'New session', '/fixture/new', '1', '2'))
 
     def test_schema_mismatch_reported(self):
         p = self.root / "unknown.sqlite"
@@ -1194,6 +1360,10 @@ class ReaderTests(unittest.TestCase):
         listed = self.read("codex", self.root, "list")
         self.assertEqual(listed["items"][0]["session_id"], "codex-cold")
         self.assertTrue(listed["items"][0]["source"].endswith(".jsonl.zst"))
+        direct = self.read("codex", packed, "read")
+        self.assertEqual(direct["coverage"]["source_scope"], "specified_file")
+        self.assertEqual([e["text"] for e in direct["items"]], ["冷会话正文"])
+        self.assertFalse(plain.exists())
         items = self.read("codex", self.root, "read", "--session", "codex-cold")["items"]
         self.assertEqual(items[0]["text"], "冷会话正文")
         from unittest import mock
@@ -1310,8 +1480,10 @@ class AntigravityReaderTests(unittest.TestCase):
     def test_read_maps_steps_and_keeps_tool_layer_optional(self):
         out = self.read("read", "--session", self.TOP)
         self.assertEqual([(e["role"], e["kind"], e["text"]) for e in out["items"]], [
-            ("user", "message", "检查部署状态"), ("user", "attachment", self.ATTACHMENT),
-            ("context", "summary", "# Resuming from a compaction\n前情摘要"), ("assistant", "message", "尚未部署")])
+            ("user", "message", "检查部署状态"), ("assistant", "message", "尚未部署")])
+        context = self.read("read", "--session", self.TOP, "--kind", "attachment", "summary")["items"]
+        self.assertEqual([(e["kind"], e["text"]) for e in context], [
+            ("attachment", self.ATTACHMENT), ("summary", "# Resuming from a compaction\n前情摘要")])
         self.assertTrue(out["coverage"]["scan_complete"])
         self.assertEqual(out["coverage"]["content_status"], "matches")
         items = self.read("read", "--session", self.TOP, "--include-tools")["items"]
@@ -1334,11 +1506,11 @@ class AntigravityReaderTests(unittest.TestCase):
     def test_session_reference_forms_and_subagent_scope(self):
         for value in (self.TOP, f"antigravity:jsonl:{self.TOP}", f"conversation://{self.TOP}"):
             with self.subTest(value=value):
-                self.assertEqual(len(self.read("read", "--session", value)["items"]), 4)
+                self.assertEqual(len(self.read("read", "--session", value)["items"]), 2)
         self.assertEqual(len(self.read("read", "--session", self.CHILD)["items"]), 2)
         self.assertEqual(self.read("list", "--query", self.CHILD)["items"], [])
         directory = self.data / "brain" / self.CHILD
-        items = self.read("read", "--session", self.CHILD, root=directory)["items"]
+        items = self.read("read", "--session", self.CHILD, "--catalog-metadata", root=directory)["items"]
         self.assertEqual([e["session_ref"] for e in items], [f"antigravity:subagent:{self.CHILD}"] * 2)
 
     def test_unknown_steps_truncated_transcripts_and_foreign_sources_are_gaps(self):

@@ -1,6 +1,6 @@
 # Client Readers 验证记录
 
-当前版本为 **0.3.1**。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[当前发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [读取器指南](../README.md)
+本分支为 **0.4.0**。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.3.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [读取器指南](../README.md)
 
 ## 验证范围速查
 

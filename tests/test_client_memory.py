@@ -463,7 +463,7 @@ metadata:
         self.assertEqual(tail['warnings'], [])
         self.assertEqual(tail['warnings_outside_filter'], 2)
         self.assertTrue(tail['coverage']['scan_complete'])
-        for args in [('read', '--path', clean), ('search', '--query', 'Clean')]:
+        for args in [('read', '--catalog-metadata', '--path', clean), ('search', '--query', 'Clean')]:
             output = self.run_memory('claude', *args)
             self.assertEqual(output['warnings'], [])
             self.assertEqual(output['warnings_outside_filter'], 2)
@@ -499,11 +499,11 @@ metadata:
         folder = self.session('claude')
         index = self.put(folder / 'MEMORY.md', '[missing](gone.md)')
         topic = self.put(folder / 'topic.md', 'Clean')
-        read = self.run_memory('claude', 'read', '--path', topic)
+        read = self.run_memory('claude', 'read', '--catalog-metadata', '--path', topic)
         self.assertEqual(read['warnings'], [])
         self.assertEqual(read['warnings_outside_filter'], 1)
         self.assertTrue(read['coverage']['scan_complete'])
-        self.assertTrue(self.run_memory('claude', 'read', '--path', index)['warnings'][0].startswith('missing_index_target:'))
+        self.assertTrue(self.run_memory('claude', 'read', '--catalog-metadata', '--path', index)['warnings'][0].startswith('missing_index_target:'))
 
     def test_read_failure_remains_a_visible_gap(self):
         path = self.put(self.session('claude') / 'topic.md', 'Clean')
@@ -515,7 +515,7 @@ metadata:
                     raise OSError('synthetic changed permissions')
             return real_read(target)
         with mock.patch.object(Path, 'read_bytes', fail_second):
-            output = self.run_memory('claude', 'read', '--path', path)
+            output = self.run_memory('claude', 'read', '--catalog-metadata', '--path', path)
         self.assertFalse(output['coverage']['scan_complete'])
         self.assertEqual(output['warnings'], ['memory_read_error: ' + str(path)])
         self.assertNotIn('text', output['items'][0])
@@ -535,7 +535,7 @@ metadata:
     def test_codex_automation_config_warning_is_store_local(self):
         path = self.put('.codex/automations/bad/memory.md', 'History')
         other = self.put('.codex/memories_v2/memory_summary.md', 'Clean')
-        output = self.run_memory('codex', 'read', '--path', other)
+        output = self.run_memory('codex', 'read', '--catalog-metadata', '--path', other)
         self.assertEqual(output['warnings'], [])
         self.assertEqual(output['warnings_outside_filter'], 1)
         self.assertTrue(output['coverage']['scan_complete'])
@@ -615,7 +615,7 @@ class ReleaseFixTests(MemoryFixture):
             result = catalogue(*args, **kwargs)
             path.write_bytes(raw)
             return result
-        for args in [('read', '--path', path), ('search', '--query', '更新')]:
+        for args in [('read', '--catalog-metadata', '--path', path), ('search', '--catalog-metadata', '--query', '更新')]:
             path.write_text('Initial', encoding='utf-8')
             with self.subTest(action=args[0]), mock.patch.object(memory, 'catalogue', side_effect=change_after_catalogue):
                 output = self.run_memory('claude', *args)
@@ -637,7 +637,7 @@ class ReleaseFixTests(MemoryFixture):
                 changed.write_text(text, encoding='utf-8')
                 return result
             with self.subTest(text=text), mock.patch.object(memory, 'catalogue', side_effect=change_after_catalogue):
-                output = self.run_memory('claude', 'search', '--query', 'matching', '--limit', limit)
+                output = self.run_memory('claude', 'search', '--catalog-metadata', '--query', 'matching', '--limit', limit)
             self.assertEqual([e['rel'] for e in output['items']], ['a.md'])
             self.assertEqual(output['warnings'], [])
             self.assertEqual(output['warnings_outside_filter'], 1)
@@ -886,7 +886,7 @@ class MemorySecondFixTests(MemoryFixture):
         folder = self.session('claude')
         path = self.put(folder / 'topic.md', 'Memory')
         source = self.corrupt_session(folder)
-        for args in [('locate',), ('list', '--store', path.parent), ('read', '--path', path)]:
+        for args in [('locate',), ('list', '--store', path.parent), ('read', '--catalog-metadata', '--path', path)]:
             output = self.run_memory('claude', *args)
             self.assertEqual(len(output['warnings']), 1)
             self.assertIn(str(source), output['warnings'][0])
@@ -897,7 +897,7 @@ class MemorySecondFixTests(MemoryFixture):
         path = self.put(self.session('claude') / 'topic.md', 'Same content')
         other = self.put(self.session('claude', self.project.parent / 'Other') / 'topic.md', 'Same content')
         original = claude.json_sessions
-        for args in [('read', '--path', path), ('list', '--store', path.parent)]:
+        for args in [('read', '--catalog-metadata', '--path', path), ('list', '--store', path.parent)]:
             with mock.patch.object(claude, 'json_sessions', wraps=original) as scan, \
                  mock.patch.object(Context, 'sessions', new_callable=mock.PropertyMock,
                                    side_effect=AssertionError('Claude memory must not access ctx.sessions')):
@@ -929,12 +929,13 @@ class MemorySecondFixTests(MemoryFixture):
         for simulated in ([False, True] if variant.is_dir() else [True]):
             for action, flag, original, alternate in cases:
                 with self.subTest(action=action, simulated=simulated):
-                    expected = self.run_memory('claude', action, flag, original)
+                    metadata = ['--catalog-metadata'] if action == 'read' else []
+                    expected = self.run_memory('claude', action, flag, original, *metadata)
                     self.assertEqual(expected['items'][0]['project'],
                                      {'path': str(self.project), 'basis': 'encoded_cwd'})
                     with (mock.patch.object(Path, 'stat', variant_stat) if simulated else nullcontext()), \
                          mock.patch.object(claude, 'json_sessions', wraps=claude.json_sessions) as scan:
-                        actual = self.run_memory('claude', action, flag, alternate)
+                        actual = self.run_memory('claude', action, flag, alternate, *metadata)
                     self.assertEqual(actual, expected)
                     self.assertEqual([call.args[1] for call in scan.call_args_list], [folder.parent])
 
@@ -956,11 +957,11 @@ class MemorySecondFixTests(MemoryFixture):
         cli_out = self.run_memory('qodercn', 'list', '--store', path.parent)
         self.assertEqual(len(cli_out['warnings']), 1)
         self.assertIn(str(cli_bad), cli_out['warnings'][0])
-        desk_out = self.run_memory('qodercn', 'read', '--path', desktop)
+        desk_out = self.run_memory('qodercn', 'read', '--catalog-metadata', '--path', desktop)
         self.assertEqual(desk_out['warnings'], [])
         self.assertEqual(desk_out['warnings_outside_filter'], 1)
         other_bad = self.corrupt_session(self.session('qodercn', self.project.parent / 'Other'))
-        desk_out = self.run_memory('qodercn', 'read', '--path', desktop)
+        desk_out = self.run_memory('qodercn', 'read', '--catalog-metadata', '--path', desktop)
         self.assertEqual(len(desk_out['warnings']), 1)
         self.assertIn(str(other_bad), desk_out['warnings'][0])
         self.assertFalse(desk_out['coverage']['scan_complete'])
@@ -968,7 +969,7 @@ class MemorySecondFixTests(MemoryFixture):
         db.parent.mkdir(parents=True)
         with closing(sqlite3.connect(db)) as con, con:
             con.execute('CREATE TABLE unsupported(id TEXT)')
-        desk_out = self.run_memory('qodercn', 'read', '--path', desktop)
+        desk_out = self.run_memory('qodercn', 'read', '--catalog-metadata', '--path', desktop)
         self.assertTrue(any('session_metadata_unreadable: ' + str(db) == w for w in desk_out['warnings']))
 
     def test_workbuddy_memory_warnings_remain_global_projects_are_scoped(self):
@@ -1021,7 +1022,7 @@ class MemorySecondFixTests(MemoryFixture):
                     if len(reads) == 2:
                         raise OSError('synthetic changed permissions')
                 return real_read(path)
-            args = ['--query', 'Needle'] if action == 'search' else ['--path', failed]
+            args = ['--catalog-metadata', '--query', 'Needle'] if action == 'search' else ['--catalog-metadata', '--path', failed]
             with mock.patch.object(Path, 'read_bytes', fail_second):
                 output = self.run_memory('claude', action, *args)
             self.assertEqual([e['path'] for e in output['items']], [str(good if action == 'search' else failed)])

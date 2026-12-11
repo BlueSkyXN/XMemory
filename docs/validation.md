@@ -2,7 +2,13 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-当前版本为 XMemory 1.8.3 / Client Readers 0.3.1。[发行附件](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [PR #26 及跨平台检查](https://github.com/BlueSkyXN/XMemory/pull/26)
+本分支为 XMemory 1.9.0 / Client Readers 0.4.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+`tests/test_file_first.py` 用合成的五端记忆目录检查清单、目标正文和已选目录检索。SQLite 回归检查实际打开的主库路径、活 WAL 的提交与隔离、源文件内容和时间戳、关闭 WAL 模式库的零旁文件，以及并发变化时丢弃读数。
+
+解压技能包后，在隔离的 Codex、Claude Code 和 ZCode 目录中分别列一次清单。六个 Markdown 各读取一次，数据库和临时副本打开次数均为零。ZCode 会话库位置放入逻辑大小 4 GB 的合成稀疏文件作为探针。随后将同源材料合为一篇笔记，回读确认项目范围与待办，隔离库的 status 通过。另用有效的合成 SQLite 主库与 WAL 检查真实 SQL 读取。
+
+会话对象回归在六端混合记录中分别核对用户正文、助手回答和工具事件。Codex 逐块来源标记、助手阶段、Claude 风格的压缩摘要、ZCode 的运行时通知另有定向用例。角色和类型同时约束检索、分页及按记录展开。
 
 ## 1.8.3 / Client Readers 0.3.1 近期活动、缺失正文与 SQLite 只读修复（2026-12-01，本地验证）
 

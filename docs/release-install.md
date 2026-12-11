@@ -1,12 +1,12 @@
-# XMemory 1.8.3 安装说明
+# XMemory 1.9.0 安装说明
 
-XMemory 1.8.3 包含三个记忆技能，随附 Client Readers 0.3.1。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3)
+XMemory 1.9.0 包含三个记忆技能，随附 Client Readers 0.4.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.8.3.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.8.3-skills.zip | 三个技能入口、共享资源目录、可选只读脚本与许可证 |
-| ClientReaders-0.3.1-skills.zip | 可按客户端选择的六个读取技能 |
+| XMemory-1.9.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.9.0-skills.zip | 三个技能入口、共享资源目录、可选只读脚本与许可证 |
+| ClientReaders-0.4.0-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 

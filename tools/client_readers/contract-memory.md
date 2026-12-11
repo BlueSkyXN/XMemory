@@ -6,10 +6,11 @@ Python 3.9+；只读本机，不联网、不调用模型、不写客户端、缓
 
 ```text
 read.py projects [--since DATE] [--project PATH ...]
+read.py memory files [--store PATH] [--role ROLE ...]
 read.py memory locate [--project PATH ...]
 read.py memory list (--store PATH | --project PATH) [--role ROLE ...] [--outline]
-read.py memory read --path FILE [--section N | --text-offset N] [--max-chars N]
-read.py memory search --query TEXT [--store PATH | --project PATH] [--role ROLE ...]
+read.py memory read --path FILE [--section N | --text-offset N] [--max-chars N] [--catalog-metadata]
+read.py memory search --query TEXT [--store PATH | --project PATH] [--role ROLE ...] [--catalog-metadata]
 read.py doctor [--candidates]
 ```
 
@@ -19,9 +20,17 @@ read.py doctor [--candidates]
 
 默认 JSON，可用 `--format markdown`。列表、检索和总览默认每页 40 项，`--limit` 上限 200；按 `next_offset` 继续，不把单页当全量。`--role` 可重复或列多个值。`--since` 是会话最近时间的下界，不据记忆文件旧 mtime 删除候选。
 
+## 文件清单与编目范围
+
+`memory files` 仅枚举当前已知目录的记忆文件，返回 `path`、`store`、`role`、`size`，支持分页。仅在显式 `--include-backups` 时列备份。WorkBuddy 的外部工作区可传 `--project` 或具体记忆目录；未给工作区时只列用户目录并提示补充范围。按其他客户端的项目归属筛选用 `memory list --project`。
+
+`memory read --path FILE` 只打开目标正文。`memory search --store DIR --query TEXT` 只在选定目录按角色逐份读取。省略 store 的检索会枚举已知目录。上述读取返回 `metadata_scope=file`，保留文件自身的 SHA256、frontmatter、原生会话线索及其自带的归属。此范围的 `indexed`、`migrated` 为 null，`duplicate_of`、`same_session_as` 为空数组，尚未计算跨文件关系。读取时文件被替换或变更会报告 `source_changed_during_read` 并丢弃该次正文。
+
+需要跨文件关联、项目归属或迁移记录时，使用 `locate/list`，或在 `read/search` 加 `--catalog-metadata`。显式项目归属筛选也可触发编目。下表的会话扫描与范围外告警描述编目模式。
+
 ## 共同信封
 
-记忆 `schema=client-readers/memory-v1`，总览 `schema=client-readers/projects-v1`，自检 `schema=client-readers/doctor-v1`。
+原生记忆返回 `object_type=memory`，文件的 `role` 是用途（如 `index`、`topic`、`session_summary`）。某篇摘要仍是记忆文件，追溯说话人时按其原生会话引用进入 `sessions`。记忆 `schema=client-readers/memory-v1`，总览 `schema=client-readers/projects-v1`，自检 `schema=client-readers/doctor-v1`。
 
 `client`、`data_root` 给出客户端与实际数据根。`warnings` 由全局告警与本页局部告警组成：`locate` 包含本页 store 及其下属文件的告警；`list/read/search` 只包含本页文件的告警。`warnings_outside_filter` 是其余已扫描局部告警的条数，包含因筛选或分页未返回的告警，按告警文字去重，不计提示。`projects` 将可归属的局部告警附在对应项目页，其余计入范围外数量。
 
@@ -36,7 +45,7 @@ read.py doctor [--candidates]
 | ZCode | 沿用 SQLite 元数据读取 | 原有数据库读取告警保持全局 |
 | Antigravity CLI | 没有原生记忆 store，locate 不读会话；projects 读索引库与正文首行 | 索引库告警为全局，正文与工作区路径告警挂到对应项目行 |
 
-Claude 的记忆命令按编码目录在当前调用内复用扫描结果，不访问全量会话缓存。指定单文件或 store 时，其他 store 仍枚举文件并计算 SHA256，以保留 `duplicate_of`，但不计算其项目归属、不进入输出。`projects` 仍扫描全部会话；来源告警挂到该文件涉及 cwd 的项目行，没有产出任何 cwd 的来源告警保留为全局缺口。
+Claude 编目按编码目录在当前调用内复用扫描结果，不访问全量会话缓存。编目指定单文件或 store 时，其他 store 仍枚举文件并计算 SHA256，以保留 `duplicate_of`，但不计算其项目归属、不进入输出。`projects` 仍扫描全部会话；来源告警挂到该文件涉及 cwd 的项目行，没有产出任何 cwd 的来源告警保留为全局缺口。
 
 `read` 的文件在正文读取期间失败时，保留文件元数据和告警，不返回 `text`；`search` 遇到同类失败时不返回该文件，改为一条全局 `memory_read_error: <path>`，使 `scan_complete=false`，且不重复计入 `warnings_outside_filter`。
 
@@ -57,7 +66,7 @@ ZCode 与 Antigravity CLI 的输出另含 `known_non_memory`，列出本机存�
 - `layout`：`zcode-project`、`claude-project`、`codex-v1`、`codex-v2`、`codex-automation`、`workbuddy-workspace`、`workbuddy-user`、`workbuddy-persona`、`qodercn-cli-project`、`qodercn-desktop`、`qodercn-legacy`。
 - `scope`：`project`、`global`、`user`。
 - `status`：`ok`（有文件）、`empty`（唯一归属或全局位置无文件）、`orphan`（项目归属未知）、`ambiguous`（撞名）、`unmounted`（所在外置卷未挂载）、`unofficial`（非官方或停用位置）、`unsupported`（未知布局）。项目目录本身缺失不等于外置卷未挂载。
-- `basis`：`zcode_path_hash`、`zcode_identity_hash`、`encoded_cwd`、`session_cwd`、`automation_cwds`、`project_arg`、`none`。没有唯一归属时 `project=null`，不伪造依据。
+- `basis`：`zcode_path_hash`、`zcode_identity_hash`、`encoded_cwd`、`session_cwd`、`automation_cwds`、`project_arg`、`workspace_path`（WorkBuddy 已知目录）、`none`。没有唯一归属时 `project=null`，不伪造依据。
 
 Codex V1/V2 正规 store 另有 `last_written`。仅 `memory locate` 计算 `recent_injection`，按最近 7 天主会话头部统计 `user`、`automation`，带 `days` 与 `checked_main_sessions`；无可查主会话时为 null。Codex 的 `memory list/read/search` 不读取会话。不以文件更新时间推定注入版本、双写开关或所有会话行为。
 

@@ -11,6 +11,6 @@ description: "查找和只读读取 Antigravity CLI（agy）留在本机的会�
 
 先读 [会话来源](./references/sessions.md)，需要时再看 [原生记忆说明](./references/memory.md)；参数与完整读法以 `--help`、[会话输出](./references/output-sessions.md)、[记忆与项目输出](./references/output-memory.md) 为准。已有会话 ID 或 `conversation://<ID>` 链接时直接定位。swarm 成员等子会话默认不列出，需要时加 `--include-subagents`。
 
-会话先读可见消息，核对执行结果才加 `--include-tools`。检查 warnings、coverage、has_more、truncated，按返回偏移继续；来源或筛选变化后重新分页。保留完整身份、时间、路径与证据边界，助手自述的完成情况以对应工具结果为准。
+已知会话正文文件可直接 `sessions read --root FILE`。会话默认读用户与助手正文，单看一方用 `--role user` 或 `--role assistant`。核对执行用 `--kind tool_call tool_result`，要连同正文则加上 `message`。检查 warnings、coverage、has_more、truncated，按返回偏移继续；来源或筛选变化后重新分页。保留完整身份、时间、路径与证据边界，助手自述的完成情况以对应工具结果为准。
 
 脚本只向 stdout 输出；保存材料、采集为记忆或修改客户端必须另有用户请求。本技能不自动调用写入流程。

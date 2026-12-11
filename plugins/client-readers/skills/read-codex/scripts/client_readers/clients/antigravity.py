@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ..common import ReaderError, columns, database, epoch, iso, json_rows, tool_text
+from ..common import ReaderError, columns, database, epoch, iso, json_rows
 from ..sessions import event, project_matches, summary
 
 INDEX = 'conversation_summaries.db'
@@ -51,7 +51,7 @@ def workspace_paths(raw, locator, warnings):
     return result
 
 
-def index_rows(root, warnings):
+def index_rows(root, warnings, session_id=None):
     path = root / INDEX
     if not path.is_file():
         warnings.append(f'index_unavailable: {path}; 标题、项目与父会话未知')
@@ -59,10 +59,14 @@ def index_rows(root, warnings):
     for attempt in range(3):
         try:
             with database(path) as con:
-                columns(con, 'conversation_summaries', ['conversation_id', 'title', 'workspace_uris',
-                                                        'last_modified_time', 'parent_conversation_id'])
+                required = ['conversation_id', 'title', 'workspace_uris', 'last_modified_time', 'parent_conversation_id']
+                names = columns(con, 'conversation_summaries', required)
+                fields = required + [key for key in ('agent_name', 'step_count') if key in names]
+                query = 'SELECT ' + ','.join(fields) + ' FROM conversation_summaries'
+                if session_id is not None:
+                    query += ' WHERE conversation_id=?'
                 result = {}
-                for row in con.execute('SELECT * FROM conversation_summaries'):
+                for row in con.execute(query, (session_id,) if session_id is not None else ()):
                     sid = row['conversation_id']
                     if isinstance(sid, str) and UUID.fullmatch(sid):
                         result[sid] = dict(row)
@@ -148,12 +152,13 @@ def record_kind(row):
     return 'body'
 
 
-def session_summary(directory, path, meta, warnings):
+def session_summary(directory, path, meta, warnings, file_only=False):
     sid = directory.name
     meta_warnings = []
     projects = workspace_paths(meta.get('workspace_uris'), f'{INDEX}#{sid}', meta_warnings) if meta else []
     meta = meta or {}
-    result = summary('antigravity', 'subagent' if meta.get('parent_conversation_id') else 'jsonl', sid, path,
+    variant = 'file' if file_only else ('subagent' if meta.get('parent_conversation_id') else 'jsonl')
+    result = summary('antigravity', variant, sid, path,
                      title=meta.get('title') or None, title_origin='native_index' if meta.get('title') else None,
                      project=projects[0] if projects else None, projects=projects,
                      parent_session_id=meta.get('parent_conversation_id') or None,
@@ -176,7 +181,8 @@ def session_summary(directory, path, meta, warnings):
                 result['updated_at'] = iso(stamp)
     warnings.extend(meta_warnings)
     result['updated_at'] = result['updated_at'] or iso(meta.get('last_modified_time')) or iso(path.stat().st_mtime)
-    result['metadata_complete'] = bool(meta) and not meta_warnings
+    result['metadata_scope'] = 'file' if file_only else 'catalog'
+    result['metadata_complete'] = (file_only or bool(meta)) and not meta_warnings
     result['metadata_scan'] = 'full_stream'
     result['body_records'] = counts['body']
     result['body_format'] = ('partial' if counts['body'] else 'unsupported') if counts['unsupported'] else (
@@ -194,11 +200,16 @@ def catalogue(args, warnings, source_warnings=None):
             warnings.append(f'source_unavailable: {root}')
             continue
         base, directories = resolve(root, warnings)
-        if base is not None and base not in indexes:
-            indexes[base] = index_rows(base, warnings)
-        elif base is None and directories:
+        file_only = (args.action in ('read', 'search') and not args.catalog_metadata and not args.project and
+                     (not args.session or ':' not in args.session or args.session.startswith('antigravity:file:')) and
+                     (directories is not None or (sid and UUID.fullmatch(sid))))
+        if file_only and directories is None:
+            directories = [(base / 'brain' / sid, None, True)]
+        if not file_only and base is not None and base not in indexes:
+            indexes[base] = index_rows(base, warnings, sid)
+        elif not file_only and base is None and directories:
             warnings.append(f'index_unavailable: {root}; 不在 Antigravity 数据根内，标题、项目与父会话未知')
-        meta = indexes.get(base) if base is not None else None
+        meta = indexes.get(base) if base is not None and not file_only else None
         if directories is None:
             directories = indexed_directories(base, meta)
         for directory, path, explicit in directories:
@@ -211,6 +222,8 @@ def catalogue(args, warnings, source_warnings=None):
             local = []
             path = path or transcript(directory, row, local)
             if path is None:
+                if file_only and directory.is_dir():
+                    local.append(f'transcript_missing: {directory}')
                 if local and args.project:
                     project_warnings = []
                     owners = workspace_paths(row.get('workspace_uris'), f'{INDEX}#{directory.name}', project_warnings)
@@ -222,16 +235,16 @@ def catalogue(args, warnings, source_warnings=None):
                 warnings.extend(local)
                 continue
             stamp = epoch(row.get('last_modified_time')) if row else 0
-            candidates[path] = (stamp or path.stat().st_mtime, str(path), directory, path, row, meta is not None)
+            candidates[path] = (stamp or path.stat().st_mtime, str(path), directory, path, row, meta is not None, file_only)
     if len(candidates) > args.max_sessions:
         warnings.append('session_scan_limit: Antigravity 仍有未检查的会话；缩小 --root 或增大 --max-sessions')
     result = []
-    for _, _, directory, path, row, indexed in sorted(candidates.values(), reverse=True)[:args.max_sessions]:
+    for _, _, directory, path, row, indexed, file_only in sorted(candidates.values(), reverse=True)[:args.max_sessions]:
         local = []
         if indexed and row is None:
             local.append(f'index_entry_missing: {directory.name}; 标题、项目与父会话未知')
         try:
-            item = session_summary(directory, path, row, local)
+            item = session_summary(directory, path, row, local, file_only)
         except (OSError, ValueError, ReaderError) as exc:
             warnings.extend(local)
             warnings.append(f'source_error: {path}: {exc}')
@@ -244,7 +257,7 @@ def catalogue(args, warnings, source_warnings=None):
     return result
 
 
-def events(s, warnings, include_tools=True):
+def events(s, warnings):
     source = s['source']
     for offset, row in json_rows(Path(source), warnings):
         loc = f'byte:{offset}'
@@ -270,11 +283,11 @@ def events(s, warnings, include_tools=True):
             if content:
                 yield event(s, loc, 'assistant', content, **base)
             for i, call in enumerate(row.get('tool_calls') or []):
-                yield event(s, f'{loc}/block:{i}', 'assistant', tool_text(call.get('args')),
+                yield event(s, f'{loc}/block:{i}', 'assistant', call.get('args'),
                             kind='tool_call', name=call['name'], **base)
         elif key == TOOL_RESULT:
             # 工具结果按步骤顺序跟随调用，原件不保存 call_id，不补造关联。
-            item = event(s, loc, 'tool', tool_text(content), kind='tool_result', **base)
+            item = event(s, loc, 'tool', content, kind='tool_result', **base)
             item['status'] = row.get('status')
             if media:
                 item['attachments'] = len(media)

@@ -6,6 +6,31 @@ from . import json_sessions
 from ..memory import inode, store
 
 
+# 旧 CLI 把本地命令和输出保存为无 origin 的单个字符串，带完整的协议标签。
+_LOCAL_OUTPUT = re.compile(r'<(local-command-stdout|local-command-stderr)>(.*)</\1>', re.DOTALL)
+_COMMAND_NAME = r'<command-name>[^<]*</command-name>'
+_COMMAND_MESSAGE = r'<command-message>[^<]*</command-message>'
+_LOCAL_COMMAND = re.compile(rf'(?:{_COMMAND_NAME}\s*{_COMMAND_MESSAGE}|{_COMMAND_MESSAGE}\s*{_COMMAND_NAME})'
+                            r'\s*<command-args>.*</command-args>', re.DOTALL)
+
+
+def message_content(row, role, content):
+    if row.get('isCompactSummary') is True:
+        return 'context', 'summary', content
+    if role == 'user':
+        origin = row.get('origin')
+        if isinstance(origin, dict) and origin.get('kind') is not None:
+            if origin['kind'] != 'human':
+                return 'context', 'system_message', content
+        elif isinstance(content, str):
+            output = _LOCAL_OUTPUT.fullmatch(content.strip())
+            if output:
+                return 'tool', 'tool_result', output[2]
+            if _LOCAL_COMMAND.fullmatch(content.strip()):
+                return 'user', 'user_command', content
+    return role, 'message', content
+
+
 def encode(path):
     return re.sub(r'[^A-Za-z0-9]', '-', path)
 
@@ -30,9 +55,9 @@ def project_stores(ctx, layout):
     root = ctx.root / 'projects'
     for_projects = getattr(ctx, 'command', None) == 'projects'
     scoped = ctx.client == 'claude' and not for_projects
-    directories = {} if scoped else owners_by_directory(ctx)
+    directories = {} if scoped or ctx.file_only else owners_by_directory(ctx)
     target = getattr(ctx, 'memory_target', None) if scoped else None
-    paths = sorted(p for p in root.glob('*/memory') if p.is_dir())
+    paths = ctx.store_directories(root, '*/memory')
     result = []
     for path in paths:
         name = path.parent.name
@@ -40,7 +65,7 @@ def project_stores(ctx, layout):
         if not selected:
             key = inode(path)
             selected = key is not None and any(inode(parent) == key for parent in (target, *target.parents))
-        if scoped and selected:
+        if scoped and selected and not ctx.file_only:
             directory = str(path.parent)
             if directory not in ctx._directory_sessions:
                 ctx._directory_sessions[directory] = json_sessions(ctx, path.parent)

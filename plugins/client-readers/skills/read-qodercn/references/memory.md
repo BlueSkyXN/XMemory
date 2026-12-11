@@ -14,7 +14,7 @@
 
 旧分类的块式 `keywords` 列表、普通标量续写和任意键下一层映射按 [frontmatter 子集](output-memory.md) 读取；超出子集的键不输出值，条目的 `frontmatter_partial` 列出键名。每个旧分类仍是一个 store，`locate.summary` 先汇总所选 store 的布局与状态，再用分页逐项查看。
 
-只读 `~/Library/Application Support/com.qodercn.app.stable/memoryMigration.sqlite`。命中 `memory_import_target_files` 的文件给出 `migrated={imported_at,unchanged}`，unchanged 比较当前内容 hash。旧版 store 给最新文件时间；不同名称的迁移前后文件不能据名称判断独立性。
+查询完整迁移元数据时只读 `~/Library/Application Support/com.qodercn.app.stable/memoryMigration.sqlite`。命中 `memory_import_target_files` 的文件给出 `migrated={imported_at,unchanged}`，unchanged 比较当前内容 hash。旧版 store 给最新文件时间；不同名称的迁移前后文件不能据名称判断独立性。
 
 `memory_migration_ledger` 的 imported/skipped/filtered 行数与目标文件数不是同一统计口径；不能按行数推定一对一迁移。读取器只标目标表可核实的信息，不解释未确认的迁移状态语义。
 

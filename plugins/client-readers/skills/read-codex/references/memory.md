@@ -14,7 +14,7 @@
 | `~/.codex/automations/<id>/memory.md` | `automation`；同目录 automation.toml 的 cwds 给项目，多个 cwd 保留候选；名称和调度作为元数据 |
 | V1 `automations/`、`local/` | 单列 `unofficial` store，Markdown 为 `process_log` |
 
-两版都列出。V2 按设计没有 MEMORY.md、raw_memories.md、skills，不报缺失。同 thread_id 的摘要互标 `same_session_as`，不因 V2 或较新保存时间判胜；完全相同内容另标 `duplicate_of`。`.git/` 与 `.DS_Store` 跳过。
+文件清单同时列出两版。需要项目归属、自动化配置或跨文件关系时使用编目。V2 按设计没有 MEMORY.md、raw_memories.md、skills，不报缺失。同 thread_id 的摘要互标 `same_session_as`，不因 V2 或较新保存时间判胜；完全相同内容另标 `duplicate_of`。`.git/` 与 `.DS_Store` 跳过。
 
 正规 V1/V2 store 的 `last_written` 是最新文件时间。仅 `memory locate` 计算 `recent_injection`：扫最近 7 天主会话头部，按用户/自动化分列实际出现的库根，无会话为 null；头部注入后的普通用户提及不计数，摘要正文提及另一套目录也不作为注入证据。它不证明双写开关。`memory list/read/search` 不扫描会话；多 cwd 自动化文件按全部候选路径参与项目筛选。
 

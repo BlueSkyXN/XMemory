@@ -19,10 +19,10 @@
 | source / type | 输出 |
 |---|---|
 | `USER_EXPLICIT` / `USER_INPUT` | 用户消息；`media` 为附件占位 |
-| `MODEL` / `PLANNER_RESPONSE` | `content` 为助手消息；`tool_calls` 在 `--include-tools` 时输出为 `tool_call`；`thinking` 为隐藏推理，不输出 |
-| `MODEL` / `GENERIC` | 工具结果，`--include-tools` 时输出为 `tool_result`，附原生 `status`（`DONE`、`RUNNING`、`ERROR` 等）；截图等媒体只记 `attachments` 数量 |
+| `MODEL` / `PLANNER_RESPONSE` | `content` 为助手消息；`tool_calls` 可按 `--kind tool_call` 选取；`thinking` 为隐藏推理，不输出 |
+| `MODEL` / `GENERIC` | 工具结果，按 `--kind tool_result` 选取，附原生 `status`（`DONE`、`RUNNING`、`ERROR` 等）；截图等媒体只记 `attachments` 数量 |
 | `SYSTEM` / `CHECKPOINT` | 压缩后的续接摘要，`kind: summary`、`role: context` |
-| `SYSTEM` 或 `SYSTEM_SDK` / `SYSTEM_MESSAGE` | 系统注入的提醒、看板与成员消息，`--include-tools` 时输出为 `kind: system_message`、`role: context` |
+| `SYSTEM` 或 `SYSTEM_SDK` / `SYSTEM_MESSAGE` | 系统注入的提醒、看板与成员消息，按 `--kind system_message` 选取，角色为 `context` |
 | `SYSTEM` / `ERROR_MESSAGE` | API 重试与失败通知，按元数据跳过 |
 
 工具调用和结果按步骤顺序排列，原件不保存调用 ID，`call_id` 为 null，不补造配对。其他 source/type 组合或字段类型不符时报告 `unsupported_body`。
@@ -30,6 +30,8 @@
 ## 会话、子会话与项目
 
 会话 ID 取 `brain/` 下的目录名，`id_origin: brain_directory`。标题来自索引库，`title_origin: native_index`；索引缺失或没有该会话时报告缺口，标题、项目与父会话为 null。`transcript` 字段标明读取的是 `full` 还是 `truncated` 正文。
+
+按正文文件或裸 ID 读取时可跳过索引，返回 `antigravity:file:<ID>`。需要标题、父会话或工作区时，加 `--catalog-metadata` 并用裸 ID 或正文路径查询。
 
 索引中 `parent_conversation_id` 非空的会话是 swarm 成员或子代理，`variant: subagent`，`session_ref` 为 `antigravity:subagent:<ID>`，列表另给 `parent_session_id` 与 `agent_name`。默认只列顶层会话，加 `--include-subagents` 纳入；`--session` 点名子会话，或 `--root` 直接指定会话目录、正文文件时照常读取。`projects` 的会话计数同样只计顶层会话。
 

@@ -17,6 +17,22 @@ def key(directory, identity=None):
     return ('project' if identity else slug) + '-' + hashlib.sha256(source.encode()).hexdigest()[:16]
 
 
+def content_kind(message, semantics):
+    role = message['role']
+    kind = semantics.get('kind')
+    if kind == 'compact_summary' or (role == 'assistant' and message.get('summary') is True):
+        return 'summary'
+    if role == 'user':
+        anchor = message.get('anchor')
+        origin = anchor.get('origin') if isinstance(anchor, dict) else None
+        if (kind not in (None, 'user_prompt', 'slash_command')
+                or semantics.get('origin') in ('agent_runtime', 'system')
+                or origin in ('backgroundResult', 'goalContinuation', 'mailbox', 'synthetic')
+                or (message.get('synthetic') is True and semantics.get('origin') != 'real_user' and origin != 'realUser')):
+            return 'system_message'
+    return 'message'
+
+
 def sessions(ctx):
     path = ctx.root / 'db/db.sqlite'
     if not path.is_file():
@@ -36,7 +52,7 @@ def sessions(ctx):
 
 def locate(ctx):
     owners, bases = {}, {}
-    for row in ctx.sessions:
+    for row in (() if ctx.file_only else ctx.sessions):
         for cwd in row['cwds']:
             name = key(cwd, row.get('workspace_id'))
             owners.setdefault(name, set()).add(cwd)
@@ -46,7 +62,7 @@ def locate(ctx):
         owners.setdefault(name, set()).add(cwd)
         bases.setdefault(name, 'project_arg')
     root = ctx.root / 'memories/projects'
-    paths = {p for p in root.iterdir() if p.is_dir()} if root.is_dir() else set()
+    paths = set(ctx.store_directories(root, '*'))
     paths.update(root / key(p) for p in ctx.projects if (root / key(p)).is_dir())
     result = [store(p / 'memory', 'zcode-project', 'project', owners.get(p.name, ()),
                     bases.get(p.name, 'none')) for p in sorted(paths)]

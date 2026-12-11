@@ -17,7 +17,7 @@ LAYOUTS = ('zcode-project', 'claude-project', 'codex-v1', 'codex-v2', 'codex-aut
            'qodercn-desktop', 'qodercn-legacy')
 STATUSES = ('ok', 'empty', 'orphan', 'ambiguous', 'unmounted', 'unofficial', 'unsupported')
 BASES = ('zcode_path_hash', 'zcode_identity_hash', 'encoded_cwd', 'session_cwd',
-         'automation_cwds', 'project_arg', 'none')
+         'automation_cwds', 'project_arg', 'workspace_path', 'none')
 ROLES = ('index', 'topic', 'consolidated', 'session_summary', 'raw_extract', 'daily',
          'note', 'profile', 'persona', 'skill', 'automation', 'process_log', 'instructions',
          'activity', 'backup', 'unknown')
@@ -241,6 +241,57 @@ def links(text, root, index):
     return {str(p.resolve()) for p in targets if p.resolve().is_relative_to(root.resolve())}
 
 
+def file_version(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class FileChanged(OSError):
+    pass
+
+
+def read_file_bytes(entry):
+    path = Path(entry['path'])
+    with path.open('rb') as stream:
+        if (file_version(os.fstat(stream.fileno())) != entry['_version'] or
+                not path.resolve().is_relative_to(Path(entry['_store']).resolve())):
+            raise FileChanged()
+        data = stream.read()
+        if (file_version(os.fstat(stream.fileno())) != entry['_version'] or
+                file_version(path.stat()) != entry['_version']):
+            raise FileChanged()
+    return data
+
+
+def file_entry(ctx, item, path):
+    stat = path.stat()
+    return dict(path=str(path), rel=path.relative_to(item['path']).as_posix(),
+                role=ctx.adapter.role(item, path), size=stat.st_size, mtime=iso(stat.st_mtime),
+                sha256=None, frontmatter={}, frontmatter_partial=[], native_session=None,
+                project=item['project'], indexed=None, duplicate_of=[], same_session_as=[], migrated=None,
+                _store=item['path'], _version=file_version(stat), _candidates=item['candidates'],
+                _warnings=list(item.get('_session_warnings', [])))
+
+
+def describe_file(ctx, item, entry, raw, include_outline):
+    entry['sha256'] = hashlib.sha256(raw).hexdigest()
+    text = ''
+    if Path(entry['path']).suffix.lower() == '.md' or entry['role'] == 'backup':
+        text = raw.decode('utf-8')
+        meta = entry['frontmatter'] = frontmatter(text, entry['_warnings'], entry['path'], entry['frontmatter_partial'])
+        nested = meta.get('metadata')
+        native = nested.get('originSessionId') if isinstance(nested, dict) else None
+        field = 'metadata.originSessionId'
+        if not native:
+            native, field = meta.get('originSessionId'), 'originSessionId'
+        if isinstance(native, str) and native:
+            entry['native_session'] = dict(client=ctx.client, id=native, **{'from': field})
+    if hasattr(ctx.adapter, 'annotate'):
+        ctx.adapter.annotate(ctx, item, entry, text)
+    if include_outline:
+        entry['outline'] = outline(redact(text))
+    return text
+
+
 def catalogue(ctx, include_outline=False, include_backups=False):
     stores = deduplicate_stores(ctx.adapter.locate(ctx))
     entries, hashes, sessions = [], defaultdict(list), defaultdict(list)
@@ -250,38 +301,16 @@ def catalogue(ctx, include_outline=False, include_backups=False):
         paths = list(store_paths(item, item['_warnings']))
         for path in paths:
             try:
-                stat = path.stat()
-                role = ctx.adapter.role(item, path)
-                text, digest, metadata = '', None, {}
-                warnings, partial = list(item.get('_session_warnings', [])), []
-                if role != 'backup' or include_backups:
-                    raw = path.read_bytes()
-                    digest = hashlib.sha256(raw).hexdigest()
-                    if path.suffix.lower() == '.md' or role == 'backup':
-                        text = raw.decode('utf-8')
-                        metadata = frontmatter(text, warnings, path, partial)
-                entry = dict(path=str(path), rel=path.relative_to(item['path']).as_posix(), role=role,
-                             size=stat.st_size, mtime=iso(stat.st_mtime), sha256=digest,
-                             frontmatter=metadata, frontmatter_partial=partial,
-                             native_session=None, project=item['project'],
-                             indexed=None, duplicate_of=[], same_session_as=[], migrated=None,
-                             _store=item['path'], _candidates=item['candidates'], _warnings=warnings)
-                native = metadata.get('metadata', {}).get('originSessionId') if isinstance(metadata.get('metadata'), dict) else None
-                field = 'metadata.originSessionId'
-                if not native:
-                    native, field = metadata.get('originSessionId'), 'originSessionId'
-                if isinstance(native, str) and native:
-                    entry['native_session'] = dict(client=ctx.client, id=native, **{'from': field})
-                if hasattr(ctx.adapter, 'annotate'):
-                    ctx.adapter.annotate(ctx, item, entry, text)
-                if include_outline:
-                    entry['outline'] = outline(redact(text))
-                if role == 'index':
+                entry = file_entry(ctx, item, path)
+                text = ''
+                if path.suffix.lower() == '.md' or (entry['role'] == 'backup' and include_backups):
+                    text = describe_file(ctx, item, entry, path.read_bytes(), include_outline)
+                if entry['role'] == 'index':
                     targets = links(text, Path(item['path']), path)
                     indexes.append((entry, targets))
                     indexed.update(targets)
-                if digest:
-                    hashes[digest].append(entry)
+                if entry['sha256']:
+                    hashes[entry['sha256']].append(entry)
                 if entry['native_session']:
                     native = entry['native_session']
                     sessions[(native['client'], native['id'])].append(entry)
@@ -345,6 +374,10 @@ def envelope(ctx, action, items, offset=0, limit=40, schema='memory'):
                 coverage=dict(scan_complete=not any(not is_notice(w) for w in warnings) and not more, total_items=len(items)),
                 has_more=more, next_offset=offset + len(page) if more else None,
                 items=[scrub(public(item)) for item in page])
+    if schema == 'memory':
+        result['object_type'] = 'memory'
+    if ctx.file_only:
+        result['metadata_scope'] = 'file'
     if action == 'locate':
         summary = {}
         for item in items:
@@ -356,11 +389,90 @@ def envelope(ctx, action, items, offset=0, limit=40, schema='memory'):
     return result
 
 
+def path_in_store(item, requested):
+    """仅校验已知 store 中选定的文件，不打开同目录正文。"""
+    root = Path(item['path'])
+    resolved = root.resolve()
+    if requested.is_relative_to(resolved):
+        rel = requested.relative_to(resolved)
+    else:
+        # APFS 大小写别名/同一已知目录的其他拼法；从已认证的目录重建相对路径。
+        root_id = inode(resolved)
+        alias = next((p for p in requested.parents if root_id and inode(p) == root_id), None)
+        if alias is None:
+            return None
+        rel = requested.relative_to(alias)
+    if not rel.parts:
+        return None
+    if '.git' in rel.parts or '.DS_Store' in rel.parts or rel.parts[0] in item.get('_exclude', ()):
+        return None
+    path = root / rel
+    allowed = item['_files']
+    if allowed is not None and not any(p.resolve() == path.resolve() for p in allowed):
+        return None
+    return path if path.is_file() else None
+
+
+def read_files(ctx, args):
+    stores = deduplicate_stores(ctx.adapter.locate(ctx))
+    ctx._memory_warnings = set()
+    if args.store:
+        root = Path(args.store).expanduser().resolve()
+        stores = [s for s in stores if Path(s['path']).resolve() == root]
+        if not stores:
+            raise ReaderError('not_in_store: 未知的客户端存储位置')
+    if args.action == 'read':
+        for item in stores:
+            path = path_in_store(item, ctx.memory_target)
+            if path is None:
+                continue
+            entry = file_entry(ctx, item, path)
+            if entry['role'] != 'backup' and path.suffix.lower() != '.md':
+                raise ReaderError('unsupported_memory_file')
+            if entry['role'] == 'backup' and not args.include_backups:
+                raise ReaderError('backup_skipped: 显式 --include-backups 才读取正文')
+            if not selected_project(item, ctx.projects) or (args.role and entry['role'] not in args.role):
+                continue
+            entry['_file_store'] = item
+            return render_files(ctx, args, [entry])
+        raise ReaderError('not_in_store: 文件不在本客户端已知 store 中')
+    entries = []
+    for item in stores:
+        if not selected_project(item, ctx.projects):
+            continue
+        for path in store_paths(item, ctx.warnings):
+            role = ctx.adapter.role(item, path)
+            if role == 'unknown' or (args.role and role not in args.role):
+                continue
+            if not (path.suffix.lower() == '.md' or (args.include_backups and role == 'backup')):
+                continue
+            try:
+                if args.action == 'search':
+                    entry = file_entry(ctx, item, path)
+                    entry['_file_store'] = item
+                    entries.append(entry)
+                else:
+                    entries.append(dict(path=str(path), store=item['path'], role=role, size=path.stat().st_size))
+            except OSError as exc:
+                ctx.warnings.append('memory_read_error: ' + str(path) + '; ' + type(exc).__name__)
+    if args.action == 'search':
+        return render_files(ctx, args, entries)
+    return envelope(ctx, args.action, entries, args.offset, args.limit)
+
+
 def run(ctx, args):
     ctx.command = 'memory'
+    ctx.file_only = (args.action == 'files' or (args.action in ('read', 'search') and not args.catalog_metadata
+                     and (not ctx.projects or ctx.client == 'workbuddy')))
+    if ctx.file_only and ctx.projects and ctx.client != 'workbuddy':
+        raise ReaderError('project_metadata_required: 按项目归属使用 memory list --project，定向读取可加 --catalog-metadata')
     ctx.include_recent_injection = args.action == 'locate'
     target = args.path if args.action == 'read' else args.store
-    ctx.memory_target = Path(target).expanduser().resolve() if ctx.client == 'claude' and target else None
+    ctx.memory_target = Path(target).expanduser().resolve() if target else None
+    if args.action == 'read' and ctx.memory_target.suffix.lower() not in ('.md', '.bak'):
+        raise ReaderError('unsupported_memory_file: memory 读取原生记忆文件。会话原件用 sessions read')
+    if ctx.file_only:
+        return read_files(ctx, args)
     stores, files = catalogue(ctx, args.outline, args.include_backups)
     selected_stores = [s for s in stores if not s.get('_ownership_skipped')]
     if args.store:
@@ -382,15 +494,19 @@ def run(ctx, args):
         return envelope(ctx, args.action, selected, args.offset, args.limit)
     if args.action == 'read':
         requested = Path(args.path).expanduser().resolve()
-        matches = [e for e in files if Path(e['path']).resolve() == requested]
+        matches = [e for e in selected if Path(e['path']).resolve() == requested]
         if not matches and inode(requested) is not None:
-            matches = [e for e in files if inode(e['path']) == inode(requested) and
+            matches = [e for e in selected if inode(e['path']) == inode(requested) and
                        project_contains(str(requested), str(Path(e['_store']).resolve()))]
         if not matches:
             raise ReaderError('not_in_store: 文件不在本客户端已知 store 中')
         selected = matches[:1]
         if selected[0]['role'] == 'backup' and not args.include_backups:
             raise ReaderError('backup_skipped: 显式 --include-backups 才读取正文')
+    return render_files(ctx, args, selected)
+
+
+def render_files(ctx, args, selected):
     results = []
     for entry in selected:
         if entry['role'] == 'backup' and not args.include_backups:
@@ -400,10 +516,20 @@ def run(ctx, args):
                 raise ReaderError('unsupported_memory_file')
             continue
         try:
-            raw = Path(entry['path']).read_bytes()
-            text = redact(raw.decode('utf-8'))
-        except (OSError, UnicodeError):
-            warning = 'memory_read_error: ' + entry['path']
+            if ctx.file_only:
+                raw = read_file_bytes(entry)
+                text = redact(describe_file(ctx, entry['_file_store'], entry, raw, args.outline))
+            else:
+                raw = Path(entry['path']).read_bytes()
+                text = redact(raw.decode('utf-8'))
+                digest = hashlib.sha256(raw).hexdigest()
+                if digest != entry['sha256']:
+                    entry['_warnings'].append('source_changed_during_read: ' + entry['path'])
+                entry['sha256'] = digest
+            ctx._memory_warnings.update(entry['_warnings'])
+        except (OSError, UnicodeError) as exc:
+            reason = 'source_changed_during_read' if isinstance(exc, FileChanged) else 'memory_read_error'
+            warning = reason + ': ' + entry['path']
             if args.action == 'search':
                 ctx.warnings.append(warning)
             else:
@@ -411,12 +537,6 @@ def run(ctx, args):
                 ctx._memory_warnings.add(warning)
                 results.append(dict(entry))
             continue
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != entry['sha256']:
-            warning = 'source_changed_during_read: ' + entry['path']
-            entry['_warnings'].append(warning)
-            ctx._memory_warnings.add(warning)
-        entry['sha256'] = digest
         start, end = args.text_offset, len(text)
         if args.action == 'search':
             pos = match_start(text, args.query.casefold())

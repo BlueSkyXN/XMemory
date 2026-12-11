@@ -4,7 +4,7 @@
 
 ~/.qoder-cn/projects/ 的 JSONL；macOS 桌面端 ~/Library/Application Support/com.qodercn.app.stable/main.sqlite。
 
-桌面端读取 chat_sessions 与 chat_session_messages；优先读取 parts，避免 text/tools 双份投影重复。JSONL 和桌面库中的同 ID 分别列出，不自动合并迁移副本。旧 Qoder CN IDE 专有数据库尚未适配。
+桌面端读取 chat_sessions 与 chat_session_messages；优先读取 parts，避免 text/tools 双份投影重复。按裸 ID 命中 CLI 原件即读取该文件。用 `qodercn:desktop:<ID>` 指定桌面记录；编目时 JSONL 和桌面库中的同 ID 分别列出，不自动合并迁移副本。旧 Qoder CN IDE 专有数据库尚未适配。
 
 支持 `list`、`search`、`read`。`--root` 可指定单个 JSONL、项目目录、main.sqlite 文件或直接包含 main.sqlite 的目录；默认来源不存在时明确报告。可迁移到其他系统，但不同系统的路径需由用户明确指定，本版未宣称完成所有操作系统和客户端版本验收。
 
