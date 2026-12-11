@@ -499,6 +499,8 @@ def run(ctx, args):
                                               (bool(ctx.projects) and ctx.client != 'workbuddy'))
     ctx.include_recent_injection = args.action == 'locate'
     ctx.memory_targets = _normalized_paths(args.path) if args.action == 'read' else []
+    if getattr(args, 'format', 'json') == 'jsonl' and len(ctx.memory_targets) != 1:
+        raise ReaderError('single_path_required: JSONL 正文流使用 memory read --path 指定一个文件')
     if args.action == 'read':
         if len(ctx.memory_targets) > 1 and (args.section is not None or args.text_offset):
             raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
@@ -554,6 +556,7 @@ def render_files(ctx, args, selected):
     total = len(selected) if reading else None
     page = selected[args.offset:args.offset + args.limit] if reading else selected
     results = []
+    text = ''
     for entry in page:
         if entry['role'] == 'backup' and not args.include_backups:
             continue
@@ -608,4 +611,22 @@ def render_files(ctx, args, selected):
     for item, original in zip(output['items'], results if reading else results[args.offset:args.offset + args.limit]):
         if 'text' in original:
             item['text'] = original['text']
+    if getattr(args, 'format', 'json') == 'jsonl':
+        return text_pages(output, text, args.max_chars)
     return output
+
+
+def text_pages(first, text, width):
+    """从同一次校验、脱敏后的单文件读取中逐页输出，沿用第一页的来源与章节边界。"""
+    yield first
+    if not first['items']:
+        return
+    item = first['items'][0]
+    start = item.get('next_text_offset')
+    while start is not None:
+        end = item['section_end']
+        stop = min(start + width, end)
+        following = stop if stop < end else None
+        page = dict(item, text=text[start:stop], text_offset=start, next_text_offset=following, truncated=True)
+        yield dict(first, items=[page])
+        start = following

@@ -5,7 +5,7 @@
 | 请求 | 0.4.0 读取范围 |
 |---|---|
 | 枚举原生记忆与目录归属 | `memory files` 读取目录项和文件属性；加 `--resolve-project` 仅计算目录级工作区归属（如 ZCode 去重查询工作区），不打开任何 Markdown 正文 |
-| 读取一份或批量读取记忆 | `memory read --path FILE [FILE ...]` 一次校验指定路径，只打开当页 Markdown 并脱敏，或按已选目录和角色检索。明确要求跨文件查重或索引链接时才全量编目 |
+| 读取一份或批量读取记忆 | `memory read --path FILE [FILE ...]` 一次校验指定路径，只打开当页 Markdown 并脱敏，或按已选目录和角色检索。连续读一篇长文可加 `--format jsonl`，在一次读取中输出各页。明确要求跨文件查重或索引链接时才全量编目 |
 | 按统一语言发现与抽取会话 | `sessions list` 从原生索引、会话表或文件元数据定位工作区、ID、标题、创建和最近活动时间。按 `--time-basis dialogue` 核对最近问答，按 `--catalog-metadata` 查正文内的改名、工作区切换和日期；`read/search` 提供 `--view dialogue/user/assistant/process/full` 五种语义抽取 |
 | 确认同源摘要、索引或迁移 | `memory locate/list`、`--catalog-metadata` 或 `projects` 保留关联与告警。目录名不能证明归属时保留候选 |
 
@@ -19,7 +19,7 @@ XMemory 按[来源表](../../plugins/xmemory/skills/xmemory/references/sources.m
 
 完整 ZCode 会话和 Qoder CN 桌面会话需要原生数据库。使用 `mode=ro`、`query_only` 和同一命令内复用的读事务。SQLite 即使以 `mode=ro` 打开主库也可能尝试创建 WAL，或复用同进程写者的可写 SHM 映射。读取器通过 Python 标准库 ctypes 使用 SQLite 公共 VFS 接口，把打开 WAL、共享内存映射与删除操作限制为只读，原生 VFS 继续处理锁。临时排序在内存完成。
 
-非空活跃 WAL 依赖已有共享内存索引；索引缺失或所用 SQLite 无法提供所需只读接口时，返回缺口。对于已完成 checkpoint 的孤立 WAL 模式主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在普通只读事务要求新建日志时用 `immutable=1` 读取，并在返回结果前核对主库代次和旁文件集合，出现变化要求重读。整个流程只访问原件，不在来源或临时目录建立数据库副本。
+活库使用已有共享内存索引。离线归档若有同一时点的主库和非空 WAL，且没有 `-shm`，读取器先校验 WAL 头，由 SQLite 在内存恢复已提交记录。读取前后核对文件代次与旁文件集合，来源变化时丢弃结果并要求重读。遇到不完整日志头或不支持的只读接口时报告缺口。对于已完成 checkpoint 的孤立 WAL 模式主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在普通只读事务要求新建日志时用 `immutable=1` 读取，并在返回结果前核对主库代次和旁文件集合，出现变化要求重读。整个流程只访问原件，不在来源或临时目录建立数据库副本。
 
 ## 升级时的调用变化
 

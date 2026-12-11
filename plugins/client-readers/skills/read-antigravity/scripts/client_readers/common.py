@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 
@@ -163,7 +164,7 @@ def fingerprint(path):
 
 
 def database_files(path):
-    """记录原件代次及旁文件存在性，用于检测无日志单文件读取期间的切换。"""
+    """记录主库和旁文件的代次，识别读取期间的替换、恢复或写入。"""
     files = {}
     for source in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal"), Path(str(path) + "-shm")):
         try:
@@ -176,15 +177,46 @@ def database_files(path):
     return files
 
 
+def require_same_files(path, before):
+    try:
+        unchanged = database_files(path) == before
+    except FileNotFoundError:
+        unchanged = False
+    if not unchanged:
+        raise sqlite3.OperationalError('source_changed_during_read: 数据库或事务日志已变化，请重读')
+
+
+def check_detached_wal_header(wal):
+    # SQLite 把无效 WAL 头当作空日志。对于单独提供的日志应报告缺口，避免返回陈旧主库。
+    with wal.open('rb') as stream:
+        header = stream.read(32)
+    if len(header) == 32:
+        magic, version, page_size, _, _, _, check1, check2 = struct.unpack('>8I', header)
+        valid_size = 512 <= page_size <= 65536 and (page_size & (page_size - 1)) == 0
+        if magic in (0x377f0682, 0x377f0683) and version == 3007000 and valid_size:
+            pairs = struct.iter_unpack('<II' if magic == 0x377f0682 else '>II', header[:24])
+            s1 = s2 = 0
+            for first, second in pairs:
+                s1 = (s1 + first + s2) & 0xffffffff
+                s2 = (s2 + second + s1) & 0xffffffff
+            if (s1, s2) == (check1, check2):
+                return
+    raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 离线 WAL 文件头不完整或校验失败')
+
+
 @contextmanager
-def read_transaction(uri):
+def read_transaction(uri, *, detached_wal=False):
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as con:
         con.row_factory = sqlite3.Row
         con.execute('PRAGMA query_only=ON')
         con.execute('PRAGMA temp_store=MEMORY')
+        if detached_wal:
+            con.execute('PRAGMA mmap_size=0')
         con.execute('BEGIN')
         # 在交给调用者前取得原生读锁和一致视图，失败时结果尚未交付。
         con.execute('PRAGMA schema_version').fetchone()
+        if detached_wal and con.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
+            raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 主库未使用 WAL 模式')
         yield con
 
 
@@ -194,37 +226,39 @@ def open_readonly_database(path):
     before = database_files(path)
     wal, shm = (Path(str(path) + suffix) for suffix in ('-wal', '-shm'))
     empty_wal = wal in before and shm not in before and before[wal][2] == 0
-    if wal in before and shm not in before and not empty_wal:
-        raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 缺少已有的 -shm，请在客户端建立索引后重读')
+    detached_wal = wal in before and shm not in before and not empty_wal
+    if detached_wal:
+        check_detached_wal_header(wal)
     uri = path.as_uri() + '?mode=ro'
-    verify_single_file = False
+    verify_source = detached_wal
     active_wal = wal in before and not empty_wal
     with ExitStack() as stack:
-        if os.name == 'nt' and active_wal:
+        if os.name == 'nt' and active_wal and not detached_wal:
             # Windows 原生 VFS 的部分版本用 OPEN_ALWAYS 打开 SHM。在读事务期间保留
             # 一个已存在文件的只读句柄，避免文件消失后被映射入口重新创建。
             try:
                 stack.enter_context(shm.open('rb'))
             except OSError as exc:
                 raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 无法打开已有的 -shm') from exc
-        vfs = readonly_vfs.name(allow_wal=active_wal)
+        vfs = readonly_vfs.name(allow_wal=active_wal, detached_wal=detached_wal)
         probe = readonly_vfs.wal_open_denied.set(False)
         try:
-            con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs))
-        except sqlite3.OperationalError as exc:
+            con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs, detached_wal=detached_wal))
+        except sqlite3.OperationalError:
             # 已 checkpoint 的 WAL 模式主库（或 PERSIST_WAL 正常退出留下的 0 字节 -wal）
             # 首次 SELECT 仍会要求创建 WAL。仅在无未落盘日志时直接读取主库并校验前后代次。
             if not ((len(before) == 1 or (len(before) == 2 and empty_wal)) and readonly_vfs.wal_open_denied.get()):
                 raise
-            if database_files(path) != before:
-                raise sqlite3.OperationalError('source_changed_during_read: 数据库已变化，请重读') from exc
+            require_same_files(path, before)
             con = stack.enter_context(read_transaction(uri + '&immutable=1'))
-            verify_single_file = True
+            verify_source = True
         finally:
             readonly_vfs.wal_open_denied.reset(probe)
+        if verify_source:
+            require_same_files(path, before)
         yield con
-    if verify_single_file and database_files(path) != before:
-        raise sqlite3.OperationalError('source_changed_during_read: 数据库或事务日志已变化，请重读')
+    if verify_source:
+        require_same_files(path, before)
 
 
 _request_databases = ContextVar("client_reader_databases", default=None)

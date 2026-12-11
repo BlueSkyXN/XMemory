@@ -10,6 +10,7 @@ read.py memory files [--store PATH | --project PATH ...] [--resolve-project] [--
 read.py memory locate [--project PATH ...]
 read.py memory list (--store PATH | --project PATH) [--role ROLE ...] [--outline]
 read.py memory read --path FILE [FILE ...] [--section N | --text-offset N] [--max-chars N] [--catalog-metadata]
+read.py memory read --path FILE --format jsonl [--section N | --text-offset N] [--max-chars N]
 read.py memory search --query TEXT [--store PATH | --project PATH] [--role ROLE ...] [--catalog-metadata]
 read.py doctor [--candidates]
 ```
@@ -27,6 +28,8 @@ read.py doctor [--candidates]
 `memory read --path FILE [FILE ...]` 按输入顺序校验全部路径的 store 边界与角色，然后只打开当页的 Markdown。已知路径的 `coverage.total_items` 计入整批，续页携带相同路径与返回的 `next_offset`。按项目读取 Codex 会话摘要时，在文件所在页核对头部 cwd。`--section` 与 `--text-offset` 仅用于单文件分段展开。`memory search --store DIR --query TEXT` 在选定目录按角色逐份检查正文，按实际命中分页。`memory search --project` 对按目录归属的客户端先限定工作区，再读符合条件的 Markdown。Codex 的全局摘要按文件头部归属项目，按项目检索仍需编目。Claude Code 多路径读取只核对这些文件所在目录的会话归属。省略 store 的检索会枚举已知目录。纯文件读取返回 `metadata_scope=file`，解析目录归属时为 `store`。两者都保留文件自身的 SHA256、frontmatter、原生会话线索及其自带的归属。此范围的 `indexed`、`migrated` 为 null，`duplicate_of`、`same_session_as` 为空数组，尚未计算跨文件关系。读取时文件被替换或变更会报告 `source_changed_during_read` 并丢弃该次正文。
 
 需要跨文件查重、索引链接关系、Codex 文件级项目归属或迁移记录时，使用 `locate/list`，或在 `read/search` 加 `--catalog-metadata`。下表的会话扫描与范围外告警描述编目模式。
+
+连续读取单个长文件用 `memory read --path FILE --format jsonl`。每行是一个 JSON 页，`--max-chars` 控制每页字符数。一次调用对同一份原件计算 SHA256、解析元数据并脱敏，随后按需输出各页。指定 `--section` 时在章节结尾停止，指定 `--text-offset` 时从该位置输出到文件结尾。下游可读够即关闭管道。单独启动一次数字偏移查询会重新校验当时的完整文件。
 
 ## 共同信封
 

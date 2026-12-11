@@ -139,7 +139,7 @@ class FileFirstTests(MemoryFixture):
                     con.execute('UPDATE sample SET n=0')
 
 
-    def test_wal_without_existing_index_reports_gap_before_sql(self):
+    def test_invalid_detached_wal_reports_gap_before_sql(self):
         from client_readers.common import database
         path = self.put('offline.sqlite', 'fixture')
         self.put('offline.sqlite-wal', 'fixture')
@@ -147,6 +147,117 @@ class FileFirstTests(MemoryFixture):
             with self.assertRaisesRegex(sqlite3.OperationalError, 'sqlite_wal_index_unavailable'), database(path):
                 self.fail('incomplete source returned a connection')
         self.assertFalse(Path(str(path) + '-shm').exists())
+
+    def test_read_detached_committed_wal_without_creating_files(self):
+        from client_readers.common import database
+        live = self.home / 'live.sqlite'
+        archive = self.home / 'archive.sqlite'
+        wal = Path(str(archive) + '-wal')
+        with closing(sqlite3.connect(live)) as writer:
+            writer.execute('PRAGMA page_size=1024')
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute('PRAGMA wal_autocheckpoint=0')
+            writer.execute('CREATE TABLE sample (n, body)')
+            writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            writer.execute('INSERT INTO sample VALUES (42, NULL)')
+            writer.commit()
+            live_wal = Path(str(live) + '-wal')
+            committed_size = live_wal.stat().st_size
+            writer.execute('PRAGMA cache_size=6')
+            writer.execute('PRAGMA cache_spill=6')
+            writer.executemany('INSERT INTO sample VALUES (?, zeroblob(4096))', [(n,) for n in range(60)])
+            self.assertGreater(live_wal.stat().st_size, committed_size)
+            archive.write_bytes(live.read_bytes())
+            wal.write_bytes(live_wal.read_bytes())
+            writer.rollback()
+        before = self.snapshot()
+        with mock.patch('tempfile.mkdtemp', side_effect=AssertionError('created a temp directory')), \
+                mock.patch('shutil.copyfile', side_effect=AssertionError('copied database')), database(archive) as con:
+            self.assertEqual([row[0] for row in con.execute('SELECT n FROM sample')], [42])
+            self.assertFalse(Path(str(archive) + '-shm').exists())
+        self.assertEqual(before, self.snapshot())
+        with wal.open('r+b') as stream:
+            # 保留完整头部的长度和 magic，破坏头校验和。
+            stream.seek(31)
+            original = stream.read(1)
+            stream.seek(31)
+            stream.write(bytes([original[0] ^ 1]))
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'sqlite_wal_index_unavailable'), database(archive):
+            self.fail('corrupt WAL header was accepted')
+        with wal.open('r+b') as stream:
+            stream.seek(31)
+            stream.write(original)
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'source_changed_during_read'):
+            with database(archive) as con:
+                con.execute('SELECT n FROM sample').fetchall()
+                with closing(sqlite3.connect(archive)) as later, later:
+                    later.execute('INSERT INTO sample VALUES (99, NULL)')
+
+    def test_sqlite_list_filters_title_and_activity_before_scan_budget(self):
+        for client in ('zcode', 'qodercn'):
+            with self.subTest(client=client):
+                path = self.home / ('db.sqlite' if client == 'zcode' else 'main.sqlite')
+                with closing(sqlite3.connect(path)) as writer, writer:
+                    table, ident, project, created, updated = (
+                        ('session', 'id', 'directory', 'time_created', 'time_updated') if client == 'zcode' else
+                        ('chat_sessions', 'session_id', 'cwd', 'created_at', 'updated_at'))
+                    writer.execute(f'CREATE TABLE {table} ({ident} TEXT, title TEXT, {project} TEXT, {created}, {updated})')
+                    writer.executemany(f'INSERT INTO {table} VALUES (?,?,?,?,?)', [
+                        ('archived', 'Straße_100%', '/work/Maple', '2025-01-02T08:00:00+08:00', 1735776000000),
+                        ('unknown', 'Other', '/work/Maple', None, None),
+                        *[(f'new-{i}', 'Recent', '/work/Maple', 1735776001 + i, (1735776001 + i) * 1000)
+                          for i in range(205)]])
+
+                def listing(*options):
+                    args = sessions.parser(client).parse_args(['list', '--root', str(path), *options])
+                    return sessions.run(client, args)
+
+                for query in ('STRASSE_100%', 'archived'):
+                    result = listing('--query', query)
+                    self.assertEqual([item['session_id'] for item in result['items']], ['archived'])
+                    self.assertTrue(result['coverage']['scan_complete'])
+                self.assertEqual(listing('--query', '%arbitrary%')['items'], [])
+                result = listing('--since', '2025-01-02', '--until', '2025-01-02')
+                self.assertEqual([item['session_id'] for item in result['items']], ['archived', 'unknown'])
+                self.assertEqual(result['items'][1]['time_filter_status'], 'unknown')
+                self.assertFalse(any('session_scan_limit' in w for w in result['warnings']))
+                limited = listing('--until', '2025-01-02', '--max-sessions', '1')
+                self.assertEqual([item['session_id'] for item in limited['items']], ['archived'])
+                self.assertTrue(any('session_scan_limit' in w for w in limited['warnings']))
+
+    def test_memory_jsonl_pages_use_one_read_and_one_redacted_snapshot(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from client_readers import cli
+        content = '# One\r\n' + '甲ß🙂 password="synthetic\nfixture" done\r\n' * 100 + '# Two\nEnd\n'
+        target = self.put('.zcode/cli/memories/projects/project-abcdef/memory/notes.md', content)
+        stream = StringIO()
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(memory, 'read_file_bytes', wraps=memory.read_file_bytes) as reads, \
+                mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('opened SQLite')), redirect_stdout(stream):
+            code = cli.main('zcode', ['memory', 'read', '--path', str(target), '--section', '0',
+                                      '--max-chars', '17', '--format', 'jsonl'])
+        self.assertEqual(code, 0)
+        self.assertEqual(reads.call_count, 1)
+        pages = [json.loads(line)['items'][0] for line in stream.getvalue().splitlines()]
+        self.assertGreater(len(pages), 2)
+        self.assertEqual(''.join(page['text'] for page in pages), memory.redact(content).split('# Two')[0])
+        self.assertEqual(len({page['sha256'] for page in pages}), 1)
+        self.assertEqual([page['next_text_offset'] for page in pages], [page['text_offset'] for page in pages[1:]] + [None])
+
+    def test_memory_jsonl_resume_keeps_original_content_and_scope(self):
+        folder = '.zcode/cli/memories/projects/project-abcdef/memory/'
+        target = self.put(folder + 'one.md', '开头甲乙丙丁戊己庚')
+        other = self.put(folder + 'other.md', 'unrelated')
+        pages = self.run_memory('zcode', 'read', '--path', target, '--format', 'jsonl',
+                                '--text-offset', 2, '--max-chars', 3)
+        first = next(pages)['items'][0]
+        target.write_text('changed after the first page')
+        later = [page['items'][0] for page in pages]
+        self.assertEqual([item['text'] for item in [first, *later]], ['甲乙丙', '丁戊己', '庚'])
+        self.assertTrue(all(item['sha256'] == first['sha256'] for item in later))
+        with self.assertRaisesRegex(memory.ReaderError, 'single_path_required'):
+            self.run_memory('zcode', 'read', '--format', 'jsonl', '--path', target, other)
 
     def test_empty_persist_wal_without_shm_reads_cleanly_and_detects_race(self):
         from client_readers.common import database

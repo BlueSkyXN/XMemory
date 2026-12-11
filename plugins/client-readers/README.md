@@ -105,6 +105,7 @@ python3 -B "$reader_script" memory list --project "/absolute/path/to/Maple" --ro
 ```bash
 python3 -B "$reader_script" memory read --path "/absolute/path/to/store/MEMORY.md" "/absolute/path/to/store/topic.md" --max-chars 6000
 python3 -B "$reader_script" memory read --path "/absolute/path/to/store/topic.md" --section 0
+python3 -B "$reader_script" memory read --path "/absolute/path/to/store/topic.md" --format jsonl --max-chars 6000
 python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --query "回滚"
 ```
 
@@ -118,17 +119,17 @@ python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --qu
 |---|---|---|
 | 列表、检索或总览还有下一页 | `has_more`、`next_offset` | 原条件不变，将返回值传给 `--offset` |
 | 会话某条正文被截断 | `truncated`、`record_ref`、`next_text_offset` | 用 `sessions read --record` 定位，再以 `--text-offset` 展开；沿用相同的事件类型和角色 |
-| 记忆正文尚未读完 | `next_text_offset` | 同一 `--path` 改用 `--text-offset`；限定章节时还需遵守 `section_end` |
+| 记忆正文尚未读完 | `next_text_offset` | 连续阅读用单次 `--format jsonl` 逐行取页。单独跳转用同一 `--path` 和 `--text-offset` |
 | JSONL 活文件变化 | 首次 `snapshot` 映射、变化错误 | 后续 read 传该会话对应的 `--snapshot`；发生变化后重新定位 |
 | 记忆文件读取中变化 | `sha256`、`source_changed_during_read` | 重新列出并核对版本，避免拼接不同版本的正文 |
 | 结果中存在读取缺口 | `coverage`、`warnings` | 按具体来源、格式或上限处理，保留未读范围 |
 | 已扫描告警未在本页返回 | `warnings_outside_filter` | 结合筛选和分页定位范围外告警 |
 
-默认每页 40 项、最多 200 项；正文默认每块 6,000 字符、单次最多 100,000。`sessions --max-sessions` 默认最多检查 200 个候选会话，达到上限报告 `session_scan_limit`；优先缩小 `--root` 范围。
+列表默认每页 40 项，最多 200 项。正文每页默认 6,000 字符，最多 100,000 字符。`sessions --max-sessions` 默认最多检查 200 个候选会话，达到上限报告 `session_scan_limit`，可用 `--root` 缩小范围。
 
 正文先遮蔽，再检索和切片，字符偏移基于遮蔽后的文本。会话 `--text-offset` 要与 `--record` 配合；记忆 `--section` 和 `--text-offset` 互斥。章节截断后按返回的 `next_text_offset` 继续，并将 `--max-chars` 限在 `section_end - next_text_offset` 内。
 
-`coverage.scan_complete` 结合扫描缺口和结果分页判断，长文本还需检查各条截断字段。SQLite 在原件上读取已提交的数据。同一次会话查询复用读事务，下一页使用新的事务。主库和事务日志均不复制。
+`coverage.scan_complete` 结合扫描缺口和结果分页判断，长文本还需检查各条截断字段。ZCode 和 Qoder CN 桌面会话按标题或活动时间查询时，先筛选会话表，再对候选应用 `--max-sessions`。SQLite 在原件上读取已提交的数据。离线归档有同一时点的主库及非空 WAL 时，可在内存恢复缺失的共享索引。同一次会话查询复用读事务，下一页使用新的事务。主库和事务日志均不复制。
 
 | 输出 | schema |
 |---|---|

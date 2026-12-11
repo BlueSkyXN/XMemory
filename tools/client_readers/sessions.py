@@ -346,9 +346,25 @@ def sqlite_summaries(client, path, args, warnings):
             field = f"replace({cwd}, '/', char(92))" if os.name == 'nt' else cwd
             where.append(f'({field} = ? COLLATE BINARY OR instr({field}, ?) = 1)')
             params.extend((wanted, wanted + os.sep))
+        order = f'{updated} DESC, {sid}'
+        if args.action == 'list' and args.query:
+            # SQLite 的内建 lower 只折叠 ASCII。与 JSONL 的标题和 ID 查找使用同一 Unicode 语义。
+            con.create_function('reader_casefold', 1, lambda value: '' if value is None else str(value).casefold())
+            where.append(f'(instr(reader_casefold(title), ?) > 0 OR instr(reader_casefold({sid}), ?) > 0)')
+            params.extend([args.query.casefold()] * 2)
+        if args.action == 'list' and args.time_basis == 'activity' and (args.since is not None or args.until is not None):
+            con.create_function('reader_epoch', 1, lambda value: epoch(value, None))
+            known = []
+            for column, op, bound in ((updated, '>=', args.since), (created, '<=', args.until)):
+                if bound is not None:
+                    # 时间缺失的候选仍交给 select() 标明覆盖缺口。
+                    where.append(f'coalesce(reader_epoch({column}) {op} ?, 1)')
+                    params.append(bound)
+                    known.append(f'reader_epoch({column}) IS NOT NULL')
+            order = f'({" AND ".join(known)}) DESC, reader_epoch({updated}) DESC, {sid} DESC'
         condition = ' WHERE ' + ' AND '.join(where) if where else ''
         rows = con.execute(f'SELECT {", ".join(fields)} FROM {table}{condition} '
-                           f'ORDER BY {updated} DESC, {sid} LIMIT ?', (*params, args.max_sessions + 1))
+                           f'ORDER BY {order} LIMIT ?', (*params, args.max_sessions + 1))
         result = []
         for row in rows:
             if len(result) == args.max_sessions:
