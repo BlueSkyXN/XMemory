@@ -8,19 +8,19 @@
 |---|---|
 | `projects` | 项目候选、会话数、记忆数、路径别名与父子关系 |
 | `sessions list/read/search` | 定位会话，读取正文或按关键词检索 |
-| `memory locate/list/read/search` | 定位原生记忆，按角色与归属读取文件 |
+| `memory files/locate/list/read/search` | 定位原生记忆，按角色与归属读取文件 |
 | `doctor` | 检查数据根、当前 Python 与已有 zstd 后端 |
 
-| 客户端 | Skill | 会话来源 | 原生记忆位置 |
-|---|---|---|---|
-| Codex | [read-codex](skills/read-codex/SKILL.md) | rollout JSONL / JSONL.zst，原生状态索引辅助标题 | `~/.codex/memories/`、`memories_v2/`、`automations/<id>/memory.md` |
-| Claude Code | [read-claude](skills/read-claude/SKILL.md) | 项目 JSONL、可选子代理记录 | `~/.claude/projects/<编码目录>/memory/` |
-| ZCode | [read-zcode](skills/read-zcode/SKILL.md) | SQLite session / message / part | `~/.zcode/cli/memories/projects/<slug>-<hash16>/memory/` |
-| Qoder CN | [read-qodercn](skills/read-qodercn/SKILL.md) | 项目 JSONL、桌面 main.sqlite | `~/.qoder-cn/projects/<编码>/memory/`、`memory/`、`memories/<用户ID>/projects/<编码>/<分类>/` 及旧 global 分类 |
-| WorkBuddy | [read-workbuddy](skills/read-workbuddy/SKILL.md) | 项目 JSONL 的 message 与工具事件 | `<cwd>/.workbuddy/memory/`、`~/.workbuddy/MEMORY.md`、`memory/`、`user-*/` |
-| Antigravity CLI | [read-antigravity](skills/read-antigravity/SKILL.md) | `~/.gemini/antigravity-cli/` 的会话索引库与 `brain/<ID>/` 正文 JSONL | 无原生记忆存储 |
+| 客户端和读取技能 | 原生记忆 Markdown | 会话正文及辅助来源 |
+|---|---|---|
+| Codex ([read-codex](skills/read-codex/SKILL.md)) | `~/.codex/memories/`、`~/.codex/memories_v2/` 中的 `memory_summary.md`、`rollout_summaries/*.md` 等。V1 另有 `MEMORY.md`、`raw_memories.md`。自动化记忆在 `~/.codex/automations/<id>/memory.md` | `~/.codex/sessions/`、`~/.codex/archived_sessions/` 下的 rollout JSONL 或 `.jsonl.zst`。标题日志为 `~/.codex/session_index.jsonl`，`~/.codex/state_*.sqlite` 的 `threads` 可补充线程元数据 |
+| Claude Code ([read-claude](skills/read-claude/SKILL.md)) | `~/.claude/projects/<编码项目>/memory/MEMORY.md` 及同目录主题 Markdown | `~/.claude/projects/` 下的会话 JSONL。原生 `sessionId` 和记录中的 `cwd` 可定位会话与工作区 |
+| ZCode ([read-zcode](skills/read-zcode/SKILL.md)) | `~/.zcode/cli/memories/projects/<项目键>/memory/MEMORY.md` 及同目录主题 Markdown | `~/.zcode/cli/db/db.sqlite` 的 `session` 保存会话元数据，`message` 和 `part` 保存已适配的完整对话。界面的 `.zcode-session` 是引用，`~/.zcode/cli/rollout/model-io-*.jsonl` 是模型调用过程 |
+| Qoder CN ([read-qodercn](skills/read-qodercn/SKILL.md)) | `~/.qoder-cn/projects/<编码项目>/memory/`、`~/.qoder-cn/memory/`、`~/.qoder-cn/memories/<用户ID>/projects/<编码>/<分类>/` 和 `~/.qoder-cn/memories/<用户ID>/global/<分类>/` | CLI 使用 `~/.qoder-cn/projects/` 下的 JSONL。macOS 桌面版在 `~/Library/Application Support/com.qodercn.app.stable/main.sqlite` 保存会话表与消息表 |
+| WorkBuddy ([read-workbuddy](skills/read-workbuddy/SKILL.md)) | `<工作区>/.workbuddy/memory/`、`~/.workbuddy/MEMORY.md`、`~/.workbuddy/memory/` 和 `~/.workbuddy/user-*/` 下的记忆文件 | `~/.workbuddy/projects/` 下的 JSONL 保存会话消息及工具事件 |
+| Antigravity CLI ([read-antigravity](skills/read-antigravity/SKILL.md)) | 当前适配布局中未发现原生记忆目录 | `~/.gemini/antigravity-cli/conversation_summaries.db` 保存标题与工作区，`~/.gemini/antigravity-cli/brain/<ID>/.system_generated/logs/transcript_full.jsonl` 保存正文。仅有 `transcript.jsonl` 时报告截断。walkthrough 和截图按过程产物取用 |
 
-路径简写相对同一行的客户端根。各 Skill 内的 `references/sessions.md` 与 `references/memory.md` 列出实际布局和归属规则。Qoder CN 旧 IDE 专有数据库、Antigravity 2.0 桌面端与 IDE 的数据未适配。
+各 Skill 内的 `references/sessions.md` 与 `references/memory.md` 列出实际布局和归属规则。Qoder CN 旧 IDE 专有数据库、Antigravity 2.0 桌面端与 IDE 的数据未适配。
 
 `memory`、`projects`、`doctor` 使用当前用户主目录下的默认客户端数据根，没有 `--root`，也不读取 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`。异地会话原件用 `sessions --root PATH` 选择；WorkBuddy 工作区记忆可按会话 cwd 或 `--project` 发现。
 
@@ -36,11 +36,11 @@
 
 | 手头的信息 | 读取方式 |
 |---|---|
-| 已知原生记忆路径 | 直接读 Markdown，或 `memory read --path FILE` |
-| 需要记忆文件清单 | `memory files` 枚举已知目录，支持 `--store` 和角色筛选 |
+| 已知原生记忆路径 | 直接读 Markdown，或 `memory read --path FILE [FILE ...]` 批量读取并遮蔽 |
+| 需要记忆文件清单及目录归属 | `memory files` 枚举已知目录；加 `--resolve-project` 仅解析目录级工作区归属，不读正文 |
 | 已知会话正文或 ID | `sessions read --root FILE` 或 `sessions read --session ID` |
-| 需要查项目归属、同源摘要或索引链接 | `memory locate/list`，或给 `memory read/search` 加 `--catalog-metadata` |
-| 需要发现会话或项目 | `sessions list/search` 或 `projects` |
+| 需要查跨文件查重、同源摘要或索引链接 | `memory locate/list`，或给 `memory read/search` 加 `--catalog-metadata` |
+| 需要发现近期问答会话或项目 | `sessions list --time-basis dialogue`、`sessions search` 或 `projects` |
 
 已知会话都按客户端格式读取。Codex 冷会话流式解压，ZCode 和 Qoder CN 桌面版的数据库正文直接查询原库。
 
@@ -61,22 +61,23 @@ python3 -B "$reader_script" projects --limit 40
 
 ```bash
 python3 -B "$reader_script" sessions list --project "/absolute/path/to/Maple" --limit 40
+python3 -B "$reader_script" sessions list --project "/absolute/path/to/Maple" --time-basis dialogue --limit 40
 python3 -B "$reader_script" sessions list --query "导出"
 python3 -B "$reader_script" sessions list --root "/absolute/path/to/rollout.jsonl"
 ```
 
-`list --query` 匹配标题或 ID，正文检索使用 `search`。把 `SESSION_REF` 替换为列表返回的完整 `session_ref`：
+`list` 统一返回工作区（`project`/`projects`）、会话 ID 与引用（`session_id`/`session_ref`）、原生标题（`title`）、创建时间（`created_at`/`created_basis`）、最近活动时间（`updated_at`）与最近问答时间（`last_message_at`）。普通活动列表优先使用索引、会话表或文件属性，缺索引时只核对所需文件的首行。`--time-basis dialogue` 核对正文后按最近一次人类发言或 AI 回复排序与筛选。需要正文内的改名、跨工作区或完整元数据时加 `--catalog-metadata`。`list --query` 匹配标题或 ID，正文检索使用 `search`。把 `SESSION_REF` 替换为列表返回的完整 `session_ref`：
 
 ```bash
-python3 -B "$reader_script" sessions read --session "SESSION_REF" --limit 40
-python3 -B "$reader_script" sessions search --session "SESSION_REF" --query "回滚"
-python3 -B "$reader_script" sessions read --session "SESSION_REF" --role user
-python3 -B "$reader_script" sessions read --session "SESSION_REF" --role assistant
-python3 -B "$reader_script" sessions read --session "SESSION_REF" --kind message tool_call tool_result --format markdown
+python3 -B "$reader_script" sessions read --session "SESSION_REF" --view dialogue --limit 40
+python3 -B "$reader_script" sessions read --session "SESSION_REF" --view user
+python3 -B "$reader_script" sessions read --session "SESSION_REF" --view assistant
+python3 -B "$reader_script" sessions read --session "SESSION_REF" --view process --format markdown
+python3 -B "$reader_script" sessions read --session "SESSION_REF" --view full
 python3 -B "$reader_script" sessions search --session "SESSION_REF" --kind tool_result --query "通过"
 ```
 
-会话默认返回用户消息与 AI 回答正文。用 `--role` 选作者，用 `--kind` 选内容，可单独展开可识别的进度、摘要、附件、代理消息或系统通知。旧 `--include-tools` 会打开全部已支持的可见事件。原生记忆使用 `memory` 子命令，其中的 `--role` 选文件用途。
+会话优先使用 `--view` 选择统一语义视图：`dialogue`（问答正文）、`user`（人类发言与手动命令）、`assistant`（AI 回复）、`process`（进度说明、工具请求与返回、代理消息）、`full`（完整可见记录）。缺少原生阶段的助手文本保留在 `assistant` 和 `dialogue`。同一步调用工具时标记 `with_tool_call=true`。`process` 取有原生标记的进度、工具和代理事件。为兼容旧命令，未传视图和筛选时只取 `message`，显式 `dialogue` 还包含手动命令。可通过 `--role` 与 `--kind` 组合精确筛选。旧 `--include-tools` 保留兼容行为。原生记忆使用 `memory` 子命令，其中的 `--role` 选文件用途。
 
 异地来源的后续调用继续携带同样的 `--root`。目录型子代理来源可用 `--include-subagents` 纳入。
 
@@ -99,10 +100,10 @@ python3 -B "$reader_script" memory list --store "/absolute/path/to/store" --outl
 python3 -B "$reader_script" memory list --project "/absolute/path/to/Maple" --role topic session_summary
 ```
 
-`--store` 与 `--project` 互斥。`memory list` 至少指定其中一个；`memory read` 使用已知 store 内的实际文件路径：
+`--store` 与 `--project` 互斥。`memory list` 至少指定其中一个；`memory read` 支持同批多个路径，校验全部路径后仅打开当页正文。
 
 ```bash
-python3 -B "$reader_script" memory read --path "/absolute/path/to/store/topic.md" --max-chars 6000
+python3 -B "$reader_script" memory read --path "/absolute/path/to/store/MEMORY.md" "/absolute/path/to/store/topic.md" --max-chars 6000
 python3 -B "$reader_script" memory read --path "/absolute/path/to/store/topic.md" --section 0
 python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --query "回滚"
 ```

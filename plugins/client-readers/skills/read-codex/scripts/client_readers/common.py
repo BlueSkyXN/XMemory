@@ -142,9 +142,9 @@ def parse_iso(value):
     return datetime.fromisoformat(text)
 
 
-def epoch(value):
+def epoch(value, default=0):
     if value is None:
-        return 0
+        return default
     if isinstance(value, (int, float)):
         return value / 1000 if value > 100000000000 else value
     try:
@@ -152,8 +152,8 @@ def epoch(value):
         if d.tzinfo is None:
             d = d.replace(tzinfo=timezone.utc)
         return d.timestamp()
-    except (ValueError, OverflowError):
-        return 0
+    except (ValueError, OverflowError, OSError):
+        return default
 
 
 def fingerprint(path):
@@ -192,26 +192,28 @@ def open_readonly_database(path):
     from . import readonly_vfs
     before = database_files(path)
     wal, shm = (Path(str(path) + suffix) for suffix in ('-wal', '-shm'))
-    if wal in before and shm not in before:
+    empty_wal = wal in before and shm not in before and before[wal][2] == 0
+    if wal in before and shm not in before and not empty_wal:
         raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 缺少已有的 -shm，请在客户端建立索引后重读')
     uri = path.as_uri() + '?mode=ro'
     verify_single_file = False
+    active_wal = wal in before and not empty_wal
     with ExitStack() as stack:
-        if os.name == 'nt' and wal in before:
+        if os.name == 'nt' and active_wal:
             # Windows 原生 VFS 的部分版本用 OPEN_ALWAYS 打开 SHM。在读事务期间保留
             # 一个已存在文件的只读句柄，避免文件消失后被映射入口重新创建。
             try:
                 stack.enter_context(shm.open('rb'))
             except OSError as exc:
                 raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 无法打开已有的 -shm') from exc
-        vfs = readonly_vfs.name(allow_wal=wal in before)
+        vfs = readonly_vfs.name(allow_wal=active_wal)
         probe = readonly_vfs.wal_open_denied.set(False)
         try:
             con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs))
         except sqlite3.OperationalError as exc:
-            # 已 checkpoint 的 WAL 模式主库首次 SELECT 仍会要求创建 WAL。仅在
-            # 原件始终为无日志的单文件时，允许 SQLite 直接读取已落盘的页。
-            if len(before) != 1 or not readonly_vfs.wal_open_denied.get():
+            # 已 checkpoint 的 WAL 模式主库（或 PERSIST_WAL 正常退出留下的 0 字节 -wal）
+            # 首次 SELECT 仍会要求创建 WAL。仅在无未落盘日志时直接读取主库并校验前后代次。
+            if not ((len(before) == 1 or (len(before) == 2 and empty_wal)) and readonly_vfs.wal_open_denied.get()):
                 raise
             if database_files(path) != before:
                 raise sqlite3.OperationalError('source_changed_during_read: 数据库已变化，请重读') from exc

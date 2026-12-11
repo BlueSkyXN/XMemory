@@ -19,6 +19,7 @@ class Context:
         self.projects = list(dict.fromkeys(os.path.abspath(os.path.expanduser(p)) for p in projects))
         self.warnings = []
         self.file_only = False
+        self.resolve_project = False
         self.session_warnings = {}
         self._directory_sessions = {}
         if not self.root.exists():

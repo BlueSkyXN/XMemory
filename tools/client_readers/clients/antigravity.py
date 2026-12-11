@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from ..common import ReaderError, columns, database, epoch, iso, json_rows
-from ..sessions import event, project_matches, summary
+from ..sessions import event, fast_activity_list, project_matches, record_dialogue_time, summary
 
 INDEX = 'conversation_summaries.db'
 FULL, TRUNCATED = 'transcript_full.jsonl', 'transcript.jsonl'
@@ -152,7 +152,7 @@ def record_kind(row):
     return 'body'
 
 
-def session_summary(directory, path, meta, warnings, file_only=False):
+def session_summary(directory, path, meta, warnings, file_only=False, *, activity_only=False):
     sid = directory.name
     meta_warnings = []
     projects = workspace_paths(meta.get('workspace_uris'), f'{INDEX}#{sid}', meta_warnings) if meta else []
@@ -163,10 +163,22 @@ def session_summary(directory, path, meta, warnings, file_only=False):
                      project=projects[0] if projects else None, projects=projects,
                      parent_session_id=meta.get('parent_conversation_id') or None,
                      agent_name=meta.get('agent_name') or None,
-                     created_at=None, updated_at=None, archived=None, id_origin='brain_directory',
+                     created_at=None, created_basis=None, updated_at=None, last_message_at=None,
+                     archived=None, id_origin='brain_directory',
                      transcript='full' if path.name == FULL else 'truncated')
     if path.name != FULL:
         warnings.append(f'truncated_transcript: {path}; 缺少 {FULL}，部分正文可能被截断')
+    result['metadata_scope'] = 'file' if file_only else 'catalog'
+    result['metadata_complete'] = (file_only or bool(meta)) and not meta_warnings
+    if activity_only:
+        stamp = meta.get('last_modified_time')
+        indexed = epoch(stamp, None) is not None
+        result.update(metadata_scan='native_index' if meta else 'directory', body_format='not_checked',
+                      updated_at=iso(stamp) if indexed else iso(path.stat().st_mtime),
+                      updated_basis='native' if indexed else 'file_mtime', dialogue_time_status='not_checked')
+        warnings.extend(meta_warnings)
+        return result
+    result['dialogue_time_status'] = 'no_dialogue'
     counts = {'body': 0, 'metadata': 0, 'unsupported': 0}
     for offset, row in json_rows(path, meta_warnings):
         kind = record_kind(row)
@@ -174,14 +186,23 @@ def session_summary(directory, path, meta, warnings, file_only=False):
         if kind == 'unsupported':
             warnings.append(f'unsupported_body: {path}#byte:{offset}; 不符合 antigravity 正文格式')
         stamp = row.get('created_at')
-        if isinstance(stamp, str) and epoch(stamp):
+        if (kind == 'body' and (row.get('source'), row.get('type')) in (USER, PLANNER) and row.get('content')):
+            record_dialogue_time(result, stamp)
+        if isinstance(stamp, str) and epoch(stamp, None) is not None:
             if result['created_at'] is None or epoch(stamp) < epoch(result['created_at']):
                 result['created_at'] = iso(stamp)
+                result['created_basis'] = 'earliest_visible_record'
             if epoch(stamp) >= epoch(result['updated_at']):
                 result['updated_at'] = iso(stamp)
+    if meta_warnings or counts['unsupported'] or path.name != FULL:
+        result.update(dialogue_time_status='unknown', last_message_at=None)
     warnings.extend(meta_warnings)
-    result['updated_at'] = result['updated_at'] or iso(meta.get('last_modified_time')) or iso(path.stat().st_mtime)
-    result['metadata_scope'] = 'file' if file_only else 'catalog'
+    indexed_stamp = meta.get('last_modified_time')
+    result['updated_basis'] = 'record_time'
+    if epoch(indexed_stamp, None) is not None and (result['updated_at'] is None or epoch(indexed_stamp) >= epoch(result['updated_at'])):
+        result.update(updated_at=iso(indexed_stamp), updated_basis='native')
+    if result['updated_at'] is None:
+        result.update(updated_at=iso(path.stat().st_mtime), updated_basis='file_mtime')
     result['metadata_complete'] = (file_only or bool(meta)) and not meta_warnings
     result['metadata_scan'] = 'full_stream'
     result['body_records'] = counts['body']
@@ -226,7 +247,7 @@ def catalogue(args, warnings, source_warnings=None):
                     local.append(f'transcript_missing: {directory}')
                 if local and args.project:
                     project_warnings = []
-                    owners = workspace_paths(row.get('workspace_uris'), f'{INDEX}#{directory.name}', project_warnings)
+                    owners = workspace_paths((row or {}).get('workspace_uris'), f'{INDEX}#{directory.name}', project_warnings)
                     if owners and not project_warnings and not any(project_matches(p, args.project) for p in owners):
                         if source_warnings is not None:
                             source_warnings[str(directory)] = local
@@ -234,6 +255,11 @@ def catalogue(args, warnings, source_warnings=None):
                     local.extend(project_warnings)
                 warnings.extend(local)
                 continue
+            if args.project and row:
+                project_warnings = []
+                owners = workspace_paths(row.get('workspace_uris'), f'{INDEX}#{directory.name}', project_warnings)
+                if not project_warnings and owners and not any(project_matches(p, args.project) for p in owners):
+                    continue
             stamp = epoch(row.get('last_modified_time')) if row else 0
             candidates[path] = (stamp or path.stat().st_mtime, str(path), directory, path, row, meta is not None, file_only)
     if len(candidates) > args.max_sessions:
@@ -244,7 +270,7 @@ def catalogue(args, warnings, source_warnings=None):
         if indexed and row is None:
             local.append(f'index_entry_missing: {directory.name}; 标题、项目与父会话未知')
         try:
-            item = session_summary(directory, path, row, local, file_only)
+            item = session_summary(directory, path, row, local, file_only, activity_only=fast_activity_list(args))
         except (OSError, ValueError, ReaderError) as exc:
             warnings.extend(local)
             warnings.append(f'source_error: {path}: {exc}')
@@ -280,9 +306,10 @@ def events(s, warnings):
             for i, _ in enumerate(media):
                 yield event(s, f'{loc}/block:{i}', 'user', ATTACHMENT, kind='attachment', **base)
         elif key == PLANNER:
+            calls = row.get('tool_calls') or []
             if content:
-                yield event(s, loc, 'assistant', content, **base)
-            for i, call in enumerate(row.get('tool_calls') or []):
+                yield event(s, loc, 'assistant', content, with_tool_call=bool(calls), **base)
+            for i, call in enumerate(calls):
                 yield event(s, f'{loc}/block:{i}', 'assistant', call.get('args'),
                             kind='tool_call', name=call['name'], **base)
         elif key == TOOL_RESULT:

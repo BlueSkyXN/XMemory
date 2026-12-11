@@ -361,9 +361,13 @@ def project_contains(path, wanted):
     return target is not None and any(inode(parent) == target for parent in (actual, *actual.parents))
 
 
-def envelope(ctx, action, items, offset=0, limit=40, schema='memory'):
-    page = items[offset:offset + limit]
-    more = offset + len(page) < len(items)
+def envelope(ctx, action, items, offset=0, limit=40, schema='memory', *, total_items=None):
+    if total_items is None:
+        total_items = len(items)
+        page = items[offset:offset + limit]
+    else:
+        page = items
+    more = offset + len(page) < total_items
     local = {warning for item in page for warning in item.get('_warnings', []) +
              (item.get('_file_warnings', []) if action == 'locate' else [])}
     warnings = list(dict.fromkeys([*ctx.warnings, *sorted(local)]))
@@ -371,13 +375,13 @@ def envelope(ctx, action, items, offset=0, limit=40, schema='memory'):
     result = dict(schema='client-readers/' + schema + '-v1', client=ctx.client, action=action,
                 data_root=str(ctx.root), warnings=warnings,
                 warnings_outside_filter=sum(not is_notice(w) for w in outside), runtime=runtime.describe(),
-                coverage=dict(scan_complete=not any(not is_notice(w) for w in warnings) and not more, total_items=len(items)),
+                coverage=dict(scan_complete=not any(not is_notice(w) for w in warnings) and not more, total_items=total_items),
                 has_more=more, next_offset=offset + len(page) if more else None,
                 items=[scrub(public(item)) for item in page])
     if schema == 'memory':
         result['object_type'] = 'memory'
     if ctx.file_only:
-        result['metadata_scope'] = 'file'
+        result['metadata_scope'] = 'store' if getattr(ctx, 'resolve_project', False) else 'file'
     if action == 'locate':
         summary = {}
         for item in items:
@@ -414,33 +418,46 @@ def path_in_store(item, requested):
 
 
 def read_files(ctx, args):
-    stores = deduplicate_stores(ctx.adapter.locate(ctx))
-    ctx._memory_warnings = set()
+    stores = [s for s in deduplicate_stores(ctx.adapter.locate(ctx)) if not s.get('_ownership_skipped')]
+    ctx._memory_warnings = {w for s in stores for w in s.get('_warnings', [])}
     if args.store:
         root = Path(args.store).expanduser().resolve()
-        stores = [s for s in stores if Path(s['path']).resolve() == root]
+        stores = [s for s in stores if Path(s['path']).resolve() == root or
+                  (inode(root) is not None and inode(s['path']) == inode(root))]
         if not stores:
             raise ReaderError('not_in_store: 未知的客户端存储位置')
     if args.action == 'read':
-        for item in stores:
-            path = path_in_store(item, ctx.memory_target)
-            if path is None:
-                continue
-            entry = file_entry(ctx, item, path)
-            if entry['role'] != 'backup' and path.suffix.lower() != '.md':
-                raise ReaderError('unsupported_memory_file')
-            if entry['role'] == 'backup' and not args.include_backups:
-                raise ReaderError('backup_skipped: 显式 --include-backups 才读取正文')
-            if not selected_project(item, ctx.projects) or (args.role and entry['role'] not in args.role):
-                continue
-            entry['_file_store'] = item
-            return render_files(ctx, args, [entry])
-        raise ReaderError('not_in_store: 文件不在本客户端已知 store 中')
+        matched_entries = []
+        for target in ctx.memory_targets:
+            found = None
+            for item in stores:
+                path = path_in_store(item, target)
+                if path is None:
+                    continue
+                entry = file_entry(ctx, item, path)
+                if entry['role'] == 'unknown' or (entry['role'] != 'backup' and path.suffix.lower() != '.md'):
+                    raise ReaderError('unsupported_memory_file')
+                if entry['role'] == 'backup' and not args.include_backups:
+                    raise ReaderError('backup_skipped: 显式 --include-backups 才读取正文')
+                # Codex 的会话摘要在文件头声明 cwd，需在该页打开后校验。
+                file_project = ctx.client == 'codex' and entry['role'] == 'session_summary' and ctx.projects
+                if (not file_project and not selected_project(item, ctx.projects)) or (args.role and entry['role'] not in args.role):
+                    continue
+                entry['_file_store'] = item
+                found = entry
+                break
+            if found is None:
+                raise ReaderError('not_in_store: 文件不在本客户端已知 store 中')
+            matched_entries.append(found)
+            ctx._memory_warnings.update(found['_warnings'])
+        return render_files(ctx, args, matched_entries)
     entries = []
     for item in stores:
         if not selected_project(item, ctx.projects):
             continue
-        for path in store_paths(item, ctx.warnings):
+        store_warnings = list(item.get('_warnings', []))
+        before_count = len(entries)
+        for path in store_paths(item, store_warnings):
             role = ctx.adapter.role(item, path)
             if role == 'unknown' or (args.role and role not in args.role):
                 continue
@@ -452,25 +469,46 @@ def read_files(ctx, args):
                     entry['_file_store'] = item
                     entries.append(entry)
                 else:
-                    entries.append(dict(path=str(path), store=item['path'], role=role, size=path.stat().st_size))
+                    stat = path.stat()
+                    entries.append(dict(path=str(path), store=item['path'], role=role,
+                                        size=stat.st_size, mtime=iso(stat.st_mtime),
+                                        project=item['project'], candidates=item['candidates'],
+                                        store_status=item['status'], _warnings=store_warnings))
             except OSError as exc:
                 ctx.warnings.append('memory_read_error: ' + str(path) + '; ' + type(exc).__name__)
+        ctx._memory_warnings.update(store_warnings)
+        if len(entries) == before_count and store_warnings:
+            ctx.warnings.extend(store_warnings)
     if args.action == 'search':
         return render_files(ctx, args, entries)
     return envelope(ctx, args.action, entries, args.offset, args.limit)
 
 
+def _normalized_paths(raw):
+    values = [raw] if isinstance(raw, str) else list(raw or ())
+    return [Path(p).expanduser().resolve() for p in values]
+
+
 def run(ctx, args):
     ctx.command = 'memory'
-    ctx.file_only = (args.action == 'files' or (args.action in ('read', 'search') and not args.catalog_metadata
-                     and (not ctx.projects or ctx.client == 'workbuddy')))
-    if ctx.file_only and ctx.projects and ctx.client != 'workbuddy':
-        raise ReaderError('project_metadata_required: 按项目归属使用 memory list --project，定向读取可加 --catalog-metadata')
+    ctx.file_only = (args.action == 'files' or (not args.catalog_metadata and
+                     (args.action == 'read' or (args.action == 'search' and (not ctx.projects or ctx.client == 'workbuddy')))))
+    if args.action == 'files' and ctx.projects and ctx.client == 'codex':
+        raise ReaderError('project_metadata_required: Codex 全局记忆按文件头部归属项目，请用 memory list --project')
+    ctx.resolve_project = ctx.file_only and (bool(getattr(args, 'resolve_project', False)) or
+                                              (bool(ctx.projects) and ctx.client != 'workbuddy'))
     ctx.include_recent_injection = args.action == 'locate'
-    target = args.path if args.action == 'read' else args.store
-    ctx.memory_target = Path(target).expanduser().resolve() if target else None
-    if args.action == 'read' and ctx.memory_target.suffix.lower() not in ('.md', '.bak'):
-        raise ReaderError('unsupported_memory_file: memory 读取原生记忆文件。会话原件用 sessions read')
+    ctx.memory_targets = _normalized_paths(args.path) if args.action == 'read' else []
+    if args.action == 'read':
+        if len(ctx.memory_targets) > 1 and (args.section is not None or args.text_offset):
+            raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
+        for target in ctx.memory_targets:
+            if target.suffix.lower() not in ('.md', '.bak'):
+                raise ReaderError('unsupported_memory_file: memory 读取原生记忆文件。会话原件用 sessions read')
+        ctx.memory_target = (ctx.memory_targets[0] if len(ctx.memory_targets) == 1
+                             else (Path(args.store).expanduser().resolve() if args.store else None))
+    else:
+        ctx.memory_target = Path(args.store).expanduser().resolve() if args.store else None
     if ctx.file_only:
         return read_files(ctx, args)
     stores, files = catalogue(ctx, args.outline, args.include_backups)
@@ -493,22 +531,30 @@ def run(ctx, args):
     if args.action == 'list':
         return envelope(ctx, args.action, selected, args.offset, args.limit)
     if args.action == 'read':
-        requested = Path(args.path).expanduser().resolve()
-        matches = [e for e in selected if Path(e['path']).resolve() == requested]
-        if not matches and inode(requested) is not None:
-            matches = [e for e in selected if inode(e['path']) == inode(requested) and
-                       project_contains(str(requested), str(Path(e['_store']).resolve()))]
-        if not matches:
-            raise ReaderError('not_in_store: 文件不在本客户端已知 store 中')
-        selected = matches[:1]
-        if selected[0]['role'] == 'backup' and not args.include_backups:
-            raise ReaderError('backup_skipped: 显式 --include-backups 才读取正文')
+        matched_entries = []
+        for requested in ctx.memory_targets:
+            matches = [e for e in selected if Path(e['path']).resolve() == requested]
+            if not matches and inode(requested) is not None:
+                matches = [e for e in selected if inode(e['path']) == inode(requested) and
+                           project_contains(str(requested), str(Path(e['_store']).resolve()))]
+            if not matches:
+                raise ReaderError('not_in_store: 文件不在本客户端已知 store 中')
+            if matches[0]['role'] == 'unknown':
+                raise ReaderError('unsupported_memory_file')
+            if matches[0]['role'] == 'backup' and not args.include_backups:
+                raise ReaderError('backup_skipped: 显式 --include-backups 才读取正文')
+            matched_entries.append(matches[0])
+        selected = matched_entries
     return render_files(ctx, args, selected)
 
 
 def render_files(ctx, args, selected):
+    # 已知路径的范围和顺序已经确定。搜索需要检查正文，以实际命中数分页。
+    reading = args.action == 'read'
+    total = len(selected) if reading else None
+    page = selected[args.offset:args.offset + args.limit] if reading else selected
     results = []
-    for entry in selected:
+    for entry in page:
         if entry['role'] == 'backup' and not args.include_backups:
             continue
         if entry['role'] == 'unknown':
@@ -519,6 +565,8 @@ def render_files(ctx, args, selected):
             if ctx.file_only:
                 raw = read_file_bytes(entry)
                 text = redact(describe_file(ctx, entry['_file_store'], entry, raw, args.outline))
+                if reading and ctx.projects and ctx.client == 'codex' and not selected_project(entry, ctx.projects):
+                    raise ReaderError('not_in_store: 记忆文件未归属所选项目')
             else:
                 raw = Path(entry['path']).read_bytes()
                 text = redact(raw.decode('utf-8'))
@@ -555,9 +603,9 @@ def render_files(ctx, args, selected):
                       text_chars=len(text), truncated=start > 0 or stop < len(text),
                       next_text_offset=stop if stop < end else None, section_end=end)
         results.append(result)
-    output = envelope(ctx, args.action, results, args.offset, args.limit)
+    output = envelope(ctx, args.action, results, args.offset, args.limit, total_items=total)
     # 完整文本已遮蔽；切片不再遮蔽，避免分页改变长度。
-    for item, original in zip(output['items'], results[args.offset:args.offset + args.limit]):
+    for item, original in zip(output['items'], results if reading else results[args.offset:args.offset + args.limit]):
         if 'text' in original:
             item['text'] = original['text']
     return output

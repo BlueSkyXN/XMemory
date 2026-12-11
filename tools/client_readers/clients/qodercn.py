@@ -58,7 +58,8 @@ def locate(ctx):
     desktop = ctx.root / 'memory'
     if desktop.is_dir():
         result.append(store(desktop, 'qodercn-desktop', 'user'))
-    actual = set() if ctx.file_only else {cwd for row in ctx.sessions for cwd in row['cwds']}
+    need_owners = not ctx.file_only or ctx.resolve_project
+    actual = set() if not need_owners else {cwd for row in ctx.sessions for cwd in row['cwds']}
     for project in ctx.store_directories(ctx.root / 'memories', '*/projects/*'):
         known = {cwd for cwd in actual if legacy_encode(cwd) == project.name}
         provided = {cwd for cwd in ctx.projects if legacy_encode(cwd) == project.name}

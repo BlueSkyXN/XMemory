@@ -117,7 +117,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(twin['coverage']['metadata_complete'])
         self.assertTrue(twin['coverage']['scan_complete'])
         self.assertEqual(twin['coverage']['content_status'], 'matches')
-        listed = self.read('list', '--query', 'other-session')
+        listed = self.read('list', '--catalog-metadata', '--query', 'other-session')
         self.assertEqual(listed['warnings'], [])
         self.assertEqual(listed['warnings_outside_filter'], 0)
         self.assertTrue(listed['coverage']['scan_complete'])
@@ -125,11 +125,11 @@ class RuntimeTests(unittest.TestCase):
     def test_compressed_twin_notice_follows_list_page_and_actual_search_reads(self):
         other = self.root / 'other.jsonl'
         other.write_bytes(PLAIN.replace(b'fixture-zstd', b'zz-first'))
-        first = self.read('list', '--limit', '1')
+        first = self.read('list', '--catalog-metadata', '--limit', '1')
         self.assertEqual(first['items'][0]['session_id'], 'zz-first')
         self.assertEqual(first['warnings'], [])
         self.assertEqual(first['warnings_outside_filter'], 0)
-        last = self.read('list', '--limit', '1', '--offset', '1')
+        last = self.read('list', '--catalog-metadata', '--limit', '1', '--offset', '1')
         self.assertEqual(len(last['warnings']), 1)
         self.assertTrue(last['coverage']['scan_complete'])
         searched = self.read('search', '--query', 'synthetic', '--limit', '1')

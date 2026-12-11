@@ -27,7 +27,9 @@ def parser(client):
         else:
             command.add_argument('action', choices=('files', 'locate', 'list', 'read', 'search'))
             command.add_argument('--store')
-            command.add_argument('--path')
+            command.add_argument('--path', nargs='+', action='extend', help='memory read 读取的一个或多个文件路径')
+            command.add_argument('--resolve-project', action='store_true',
+                                 help='memory files 时仅解析各记忆目录的项目归属，不读取记忆正文')
             command.add_argument('--catalog-metadata', action='store_true', help='read/search 时计算项目归属、索引和跨文件关系')
             command.add_argument('--role', choices=memory.ROLES, nargs='+', action='extend', help='按记忆文件用途过滤')
             command.add_argument('--outline', action='store_true')
@@ -61,6 +63,8 @@ def main(client, argv=None):
             if args.command == 'projects':
                 output = projects.run(ctx, args)
             else:
+                if args.resolve_project and args.action != 'files':
+                    raise ReaderError('resolve_project_requires_files')
                 if args.catalog_metadata and args.action not in ('read', 'search'):
                     raise ReaderError('catalog_metadata_requires_read_or_search')
                 if args.store and args.project:
@@ -73,6 +77,8 @@ def main(client, argv=None):
                     raise ReaderError('search_requires_query')
                 if args.action != 'read' and (args.section is not None or args.text_offset or args.path):
                     raise ReaderError('text_expansion_requires_read')
+                if args.path and len(args.path) > 1 and (args.section is not None or args.text_offset):
+                    raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
                 output = memory.run(ctx, args)
     except (ReaderError, OSError, ValueError) as exc:
         error = {'error': redact(str(exc)), 'client': client, 'warnings': scrub(ctx.warnings), 'runtime': runtime.describe()}

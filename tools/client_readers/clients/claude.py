@@ -55,7 +55,8 @@ def project_stores(ctx, layout):
     root = ctx.root / 'projects'
     for_projects = getattr(ctx, 'command', None) == 'projects'
     scoped = ctx.client == 'claude' and not for_projects
-    directories = {} if scoped or ctx.file_only else owners_by_directory(ctx)
+    need_owners = not ctx.file_only or ctx.resolve_project
+    directories = {} if scoped or not need_owners else owners_by_directory(ctx)
     target = getattr(ctx, 'memory_target', None) if scoped else None
     paths = ctx.store_directories(root, '*/memory')
     result = []
@@ -65,7 +66,7 @@ def project_stores(ctx, layout):
         if not selected:
             key = inode(path)
             selected = key is not None and any(inode(parent) == key for parent in (target, *target.parents))
-        if scoped and selected and not ctx.file_only:
+        if scoped and selected and need_owners:
             directory = str(path.parent)
             if directory not in ctx._directory_sessions:
                 ctx._directory_sessions[directory] = json_sessions(ctx, path.parent)

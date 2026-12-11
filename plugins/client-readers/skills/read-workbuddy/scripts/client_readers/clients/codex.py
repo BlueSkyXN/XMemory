@@ -94,37 +94,58 @@ def state_database(root):
     return max(versions, key=lambda path: int(path.stem[6:]), default=None)
 
 
-def add_titles(root, sessions, warnings):
-    by_id = {}
-    for item in sessions:
-        by_id.setdefault(item['session_id'], []).append(item)
-    if not by_id:
-        return
+def session_index(root, ids, warnings, *, include_metadata=False, report_unmapped=False):
+    """标题日志优先。一次读取所需线程元数据，限制在本次发现的 ID 内。"""
+    result = {}
     index = root / 'session_index.jsonl'
-    titles = {}
     if index.is_file():
+        unmatched = set()
         try:
             for _, row in json_rows(index, warnings):
                 sid, title = row.get('id'), row.get('thread_name')
-                if isinstance(sid, str) and sid in by_id and isinstance(title, str):
-                    titles[sid] = title
+                if not isinstance(sid, str):
+                    continue
+                if sid not in ids:
+                    if report_unmapped:
+                        unmatched.add(sid)
+                    continue
+                if isinstance(title, str):
+                    result[sid] = dict(title=title, title_origin='native_index', metadata_scan='title_index')
+                    if epoch(row.get('updated_at'), None) is not None:
+                        result[sid]['title_updated_at'] = iso(row['updated_at'])
+            if unmatched:
+                warnings.append(f'index_entries_without_source: {len(unmatched)} 个标题索引 ID 未匹配当前来源文件名')
         except OSError:
             warnings.append('title_index_unavailable: ' + str(index))
-    for sid, title in titles.items():
-        for item in by_id.pop(sid):
-            item.update(title=title, title_origin='native_index')
-    if by_id:
-        index = state_database(root)
-        if index is not None:
-            try:
-                with database(index) as con:
-                    for sid, items in by_id.items():
-                        row = con.execute('SELECT title FROM threads WHERE id=?', (sid,)).fetchone()
-                        if row:
-                            for item in items:
-                                item.update(title=row[0], title_origin='native_index')
-            except sqlite3.Error:
-                warnings.append('title_index_unavailable: ' + str(index))
+    missing = sorted(ids if include_metadata else ids - result.keys())
+    db = state_database(root) if missing else None
+    if db is not None:
+        try:
+            with database(db) as con:
+                names = {r[1] for r in con.execute('PRAGMA table_info(threads)')}
+                fields = [k for k in ('id', 'title', 'rollout_path', 'cwd', 'created_at_ms', 'updated_at_ms',
+                                       'created_at', 'updated_at') if k in names]
+                if 'id' not in fields:
+                    warnings.append('title_index_unavailable: ' + str(db))
+                    return result
+                for start in range(0, len(missing), 400):
+                    batch = missing[start:start + 400]
+                    params = ','.join('?' for _ in batch)
+                    for row in con.execute(f'SELECT {", ".join(fields)} FROM threads WHERE id IN ({params})', batch):
+                        row = dict(row)
+                        meta = result.setdefault(row['id'], {})
+                        if isinstance(row.get('title'), str) and row['title'] and not meta.get('title'):
+                            meta.update(title=row['title'], title_origin='native_index')
+                        meta.update(metadata_scan='thread_index', rollout_path=row.get('rollout_path'),
+                                    project=row['cwd'] if isinstance(row.get('cwd'), str) else None)
+                        for key in ('created_at', 'updated_at'):
+                            ms = row.get(key + '_ms')
+                            value = iso(ms / 1000) if isinstance(ms, (float, int)) else iso(row.get(key))
+                            if epoch(value, None) is not None:
+                                meta[key] = value
+        except (OSError, sqlite3.Error):
+            warnings.append('title_index_unavailable: ' + str(db))
+    return result
 
 
 def project_activity_index(root):
@@ -239,7 +260,7 @@ def locate(ctx):
         if path.is_dir():
             result.append(store(path, 'codex-v1', 'global', status='unofficial', _unofficial=True))
     for path in ctx.store_directories(ctx.root / 'automations', '*'):
-        if ctx.file_only:
+        if ctx.file_only and not ctx.resolve_project:
             result.append(store(path, 'codex-automation', 'project', files=[path / 'memory.md']))
             continue
         config = {}

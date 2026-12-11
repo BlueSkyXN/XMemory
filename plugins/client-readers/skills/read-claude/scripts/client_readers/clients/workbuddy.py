@@ -12,18 +12,22 @@ def sessions(ctx):
 
 def locate(ctx):
     target = getattr(ctx, 'memory_target', None)
-    user_store = target is not None and target.is_relative_to(ctx.root.resolve())
+    targets = list(getattr(ctx, 'memory_targets', None) or ([target] if target is not None else []))
     actual, supplied = set(), set(ctx.projects)
-    from_path = None
-    if not ctx.file_only:
+    from_paths = set()
+    if not ctx.file_only or ctx.resolve_project:
         actual = {cwd for row in ctx.sessions for cwd in row['cwds']}
-    elif target is not None and not user_store and not supplied:
-        workspace = next((p for p in (target, *target.parents)
-                          if p.name == 'memory' and p.parent.name == '.workbuddy'), None)
-        if workspace is not None:
-            from_path = str(workspace.parent.parent)
-            supplied.add(from_path)
-    elif target is None and not supplied:
+    elif targets and not supplied:
+        for item in targets:
+            if item.is_relative_to(ctx.root.resolve()):
+                continue
+            workspace = next((p for p in (item, *item.parents)
+                              if p.name == 'memory' and p.parent.name == '.workbuddy'), None)
+            if workspace is not None:
+                cwd = str(workspace.parent.parent)
+                from_paths.add(cwd)
+                supplied.add(cwd)
+    elif not targets and not supplied:
         ctx.warnings.append('workspace_project_required: 工作区记忆需指定 --project 或已知记忆目录')
     if getattr(ctx, 'command', None) != 'projects':
         ctx.warnings.extend(w for warnings in ctx.session_warnings.values() for w in warnings)
@@ -35,7 +39,7 @@ def locate(ctx):
         if path.is_dir() or path_exists(cwd) == 'unmounted':
             basis = 'session_cwd' if cwd in actual else 'project_arg'
             result.append(store(path, 'workbuddy-workspace', 'project', [cwd],
-                                'workspace_path' if cwd == from_path else basis))
+                                'workspace_path' if cwd in from_paths else basis))
     user = [ctx.root / 'MEMORY.md'] + sorted((ctx.root / 'memory').glob('*'))
     user = [p for p in user if p.is_file()]
     if user:

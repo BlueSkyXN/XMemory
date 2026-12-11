@@ -1,5 +1,6 @@
 """文件优先入口与数据库只读边界的合成回归。"""
 from contextlib import ExitStack, closing
+import json
 from pathlib import Path
 import sqlite3
 from unittest import mock
@@ -146,3 +147,408 @@ class FileFirstTests(MemoryFixture):
             with self.assertRaisesRegex(sqlite3.OperationalError, 'sqlite_wal_index_unavailable'), database(path):
                 self.fail('incomplete source returned a connection')
         self.assertFalse(Path(str(path) + '-shm').exists())
+
+    def test_empty_persist_wal_without_shm_reads_cleanly_and_detects_race(self):
+        from client_readers.common import database
+        path = self.home / 'persist.sqlite'
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute('CREATE TABLE sample (n)')
+            writer.execute('INSERT INTO sample VALUES (7)')
+            writer.commit()
+            writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        wal = Path(str(path) + '-wal')
+        shm = Path(str(path) + '-shm')
+        if shm.exists():
+            shm.unlink()
+        wal.write_bytes(b'')
+        before = self.snapshot()
+        with mock.patch('shutil.copyfile', side_effect=AssertionError('copied database')), database(path) as con:
+            self.assertEqual(con.execute('SELECT n FROM sample').fetchone()[0], 7)
+        self.assertFalse(shm.exists())
+        self.assertEqual(self.snapshot(), before)
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'source_changed_during_read'):
+            with database(path) as con:
+                self.assertEqual(con.execute('SELECT n FROM sample').fetchone()[0], 7)
+                wal.write_bytes(b'concurrent-frame')
+
+    def test_memory_files_resolve_project_and_batch_read_open_only_selected_bodies(self):
+        from client_readers.clients import zcode
+        self.zdb([('s1', str(self.project), None)])
+        z_dir = Path('.zcode/cli/memories/projects') / zcode.key(str(self.project)) / 'memory'
+        z_one = self.put(z_dir / 'MEMORY.md', '# Index\napi_key=secret-value-12345\n')
+        z_two = self.put(z_dir / 'topic.md', '# Topic\nBody')
+        other = self.project.parent / 'Oak'
+        other.mkdir()
+        self.zdb_extra = self.home / '.zcode/cli/db/db.sqlite'
+        with closing(sqlite3.connect(self.zdb_extra)) as con, con:
+            con.execute('INSERT INTO session VALUES(?,?,?,1,2)', ('s2', str(other), None))
+        self.put(Path('.zcode/cli/memories/projects') / zcode.key(str(other)) / 'memory/other.md', 'Unrelated')
+
+        c_folder = self.session('claude')
+        c_file = self.put(c_folder / 'MEMORY.md', 'Claude index')
+        self.put('.codex/automations/auto1/automation.toml', f'name = "Demo"\ncwds = ["{self.project.as_posix()}"]\n')
+        x_file = self.put('.codex/automations/auto1/memory.md', 'Automation note')
+        self.put('.codex/memories_v2/memory_summary.md', 'Global index')
+
+        with mock.patch.object(memory, 'read_file_bytes', side_effect=AssertionError('opened markdown body')):
+            z_manifest = self.run_memory('zcode', 'files', '--resolve-project')
+            self.assertEqual(z_manifest['metadata_scope'], 'store')
+            by_path = {item['path']: item for item in z_manifest['items']}
+            self.assertEqual(by_path[str(z_one)]['project'], {'path': str(self.project), 'basis': 'zcode_path_hash'})
+            z_filtered = self.run_memory('zcode', 'files', '--project', self.project)
+            self.assertEqual({item['path'] for item in z_filtered['items']}, {str(z_one), str(z_two)})
+
+            c_manifest = self.run_memory('claude', 'files', '--project', self.project)
+            self.assertEqual([item['path'] for item in c_manifest['items']], [str(c_file)])
+
+            x_manifest = self.run_memory('codex', 'files', '--resolve-project')
+            x_by_path = {item['path']: item for item in x_manifest['items']}
+            self.assertEqual(x_by_path[str(x_file)]['project'], {'path': self.project.as_posix(), 'basis': 'automation_cwds'})
+            with self.assertRaisesRegex(memory.ReaderError, 'project_metadata_required'):
+                self.run_memory('codex', 'files', '--project', self.project)
+
+        real_read = memory.read_file_bytes
+        with mock.patch.object(memory, 'read_file_bytes', wraps=real_read) as opened:
+            batch = self.run_memory('zcode', 'read', '--path', z_one, z_two)
+        self.assertEqual([call.args[0]['path'] for call in opened.call_args_list], [str(z_one), str(z_two)])
+        self.assertEqual([item['role'] for item in batch['items']], ['index', 'topic'])
+        self.assertNotIn('secret-value-12345', batch['items'][0]['text'])
+        outside = self.put('outside.md', 'escape')
+        with self.assertRaisesRegex(memory.ReaderError, 'not_in_store'):
+            self.run_memory('zcode', 'read', '--path', z_one, outside)
+        with self.assertRaisesRegex(memory.ReaderError, 'single_path_required'):
+            self.run_memory('zcode', 'read', '--path', z_one, z_two, '--section', 0)
+
+    def test_unified_session_timestamps_and_dialogue_time_basis_across_six_clients(self):
+        # 会话 A：10:03 问答结束，10:15 仅有工具结果/标题更新/摘要；会话 B：10:10 发生真实问答。
+        t_early, t_qa_a, t_qa_b, t_late = (
+            '2026-10-10T10:00:00Z', '2026-10-10T10:03:00Z', '2026-10-10T10:10:00Z', '2026-10-10T10:15:00Z')
+        # 1. Claude & Qoder CLI & WorkBuddy & Codex JSONL
+        claude_dir = self.home / 'claude_sessions'
+        self.jsonl(claude_dir / 'a.jsonl', [
+            dict(type='user', sessionId='a', uuid='u1', cwd='/work/Maple', timestamp=t_early,
+                 message={'role': 'user', 'content': '提问 A'}),
+            dict(type='assistant', sessionId='a', uuid='a1', cwd='/work/Maple', timestamp=t_qa_a,
+                 message={'role': 'assistant', 'content': '回复 A'}),
+            dict(type='user', sessionId='a', uuid='t1', cwd='/work/Maple', timestamp=t_late,
+                 message={'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'done'}]}),
+            dict(type='ai-title', sessionId='a', aiTitle='重命名 A', timestamp=t_late),
+        ])
+        self.jsonl(claude_dir / 'b.jsonl', [
+            dict(type='user', sessionId='b', uuid='u2', cwd='/work/Maple', timestamp=t_qa_b,
+                 message={'role': 'user', 'content': '提问 B'}),
+        ])
+        for client in ('claude', 'qodercn'):
+            act = sessions.run(client, sessions.parser(client).parse_args(['list', '--catalog-metadata', '--root', str(claude_dir)]))
+            self.assertEqual([s['session_id'] for s in act['items']], ['a', 'b'])
+            by_id = {s['session_id']: s for s in act['items']}
+            self.assertEqual((by_id['a']['updated_at'], by_id['a']['last_message_at'], by_id['a']['created_basis']),
+                             (t_late, t_qa_a, 'earliest_visible_record'))
+            dlg = sessions.run(client, sessions.parser(client).parse_args(
+                ['list', '--root', str(claude_dir), '--time-basis', 'dialogue']))
+            self.assertEqual([s['session_id'] for s in dlg['items']], ['b', 'a'])
+            recent_dlg = sessions.run(client, sessions.parser(client).parse_args(
+                ['list', '--root', str(claude_dir), '--time-basis', 'dialogue', '--since', '2026-10-10T10:05:00Z']))
+            self.assertEqual([s['session_id'] for s in recent_dlg['items']], ['b'])
+
+        wb_dir = self.home / 'wb_sessions'
+        self.jsonl(wb_dir / 'a.jsonl', [
+            dict(type='message', sessionId='a', id='m1', role='user', cwd='/work/Maple', timestamp=t_qa_a, content='提问'),
+            dict(type='function_call_result', sessionId='a', callId='c1', name='cmd', timestamp=t_late, output='ok'),
+        ])
+        wb_item = sessions.run('workbuddy', sessions.parser('workbuddy').parse_args(['list', '--catalog-metadata', '--root', str(wb_dir)]))['items'][0]
+        self.assertEqual((wb_item['updated_at'], wb_item['last_message_at']), (t_late, t_qa_a))
+
+        codex_dir = self.home / 'codex_sessions'
+        self.jsonl(codex_dir / 'rollout-a.jsonl', [
+            dict(type='session_meta', timestamp=t_early, payload=dict(id='a', cwd='/work/Maple')),
+            dict(type='response_item', timestamp=t_qa_a,
+                 payload=dict(type='message', role='assistant', phase='final_answer', content='结论')),
+            dict(type='compacted', timestamp=t_late, payload=dict(message='压缩摘要')),
+        ])
+        cx_item = sessions.run('codex', sessions.parser('codex').parse_args(['list', '--catalog-metadata', '--root', str(codex_dir)]))['items'][0]
+        self.assertEqual((cx_item['created_basis'], cx_item['updated_at'], cx_item['last_message_at']),
+                         ('native', t_late, t_qa_a))
+
+        # 2. ZCode SQLite（含项目下推与软删除过滤）及 Qoder Desktop SQLite
+        z_path = self.home / 'zcode.sqlite'
+        with closing(sqlite3.connect(z_path)) as con, con:
+            con.execute('CREATE TABLE session(id TEXT, title TEXT, directory TEXT, time_created TEXT, time_updated TEXT, time_deleted INTEGER)')
+            con.execute('CREATE TABLE message(id TEXT, session_id TEXT, time_created TEXT, data TEXT)')
+            con.execute('CREATE TABLE part(id TEXT, message_id TEXT, session_id TEXT, time_created TEXT, data TEXT)')
+            for idx in range(4):
+                con.execute('INSERT INTO session VALUES(?,?,?,?,?,NULL)', (f'other-{idx}', 'Other', '/work/Other', t_early, t_late))
+            con.execute('INSERT INTO session VALUES(?,?,?,?,?,1)', ('deleted', 'Gone', '/work/Maple', t_early, t_late))
+            con.execute('INSERT INTO session VALUES(?,?,?,?,?,NULL)', ('target', 'Maple', '/work/Maple', t_early, t_late))
+            con.execute('INSERT INTO message VALUES(?,?,?,?)', ('m1', 'target', t_qa_a, json.dumps({'role': 'user'})))
+            con.execute('INSERT INTO part VALUES(?,?,?,?,?)', ('p1', 'm1', 'target', t_qa_a, json.dumps({'type': 'text', 'text': '真问题'})))
+            con.execute('INSERT INTO message VALUES(?,?,?,?)', ('m2', 'target', t_late, json.dumps(
+                {'role': 'user', 'semantics': {'origin': 'agent_runtime', 'kind': 'background_notification'}})))
+            con.execute('INSERT INTO part VALUES(?,?,?,?,?)', ('p2', 'm2', 'target', t_late, json.dumps({'type': 'text', 'text': '后台'})))
+        z_out = sessions.run('zcode', sessions.parser('zcode').parse_args(
+            ['list', '--catalog-metadata', '--root', str(z_path), '--project', '/work/Maple', '--max-sessions', '2']))
+        self.assertEqual([s['session_id'] for s in z_out['items']], ['target'])
+        self.assertEqual(z_out['warnings'], [])
+        self.assertEqual((z_out['items'][0]['projects'], z_out['items'][0]['last_message_at'], z_out['items'][0]['created_basis']),
+                         (['/work/Maple'], t_qa_a, 'native'))
+
+        q_path = self.home / 'qoder_main.sqlite'
+        with closing(sqlite3.connect(q_path)) as con, con:
+            con.execute('CREATE TABLE chat_sessions(session_id TEXT, title TEXT, cwd TEXT, created_at TEXT, updated_at TEXT)')
+            con.execute('CREATE TABLE chat_session_messages(session_id TEXT, message_id TEXT, sequence INTEGER, payload_json TEXT, created_at TEXT)')
+            con.execute('INSERT INTO chat_sessions VALUES(?,?,?,?,?)', ('qd', 'Qoder', '/work/Maple', t_early, t_late))
+            con.execute('INSERT INTO chat_session_messages VALUES(?,?,?,?,?)', ('qd', 'm1', 1, json.dumps({'role': 'assistant', 'text': '回复'}), t_qa_a))
+            con.execute('INSERT INTO chat_session_messages VALUES(?,?,?,?,?)', ('qd', 'm2', 2, json.dumps(
+                {'role': 'assistant', 'parts': [{'id': 'p1', 'type': 'tool', 'tool': {'id': 'c1', 'name': 'ls', 'input': {}}}]}), t_late))
+        q_item = sessions.run('qodercn', sessions.parser('qodercn').parse_args(['list', '--catalog-metadata', '--root', str(q_path)]))['items'][0]
+        self.assertEqual((q_item['projects'], q_item['updated_at'], q_item['last_message_at']), (['/work/Maple'], t_late, t_qa_a))
+
+        # 3. Antigravity CLI
+        ag_root = self.home / 'ag'
+        ag_root.mkdir()
+        sid = '00000000-0000-4000-8000-000000000010'
+        with closing(sqlite3.connect(ag_root / 'conversation_summaries.db')) as con, con:
+            con.execute('CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT, '
+                        'last_modified_time TEXT, parent_conversation_id TEXT, step_count INTEGER)')
+            con.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?,3)',
+                        (sid, 'AG', '["file:///work/Maple"]', t_late, ''))
+        self.jsonl(ag_root / 'brain' / sid / '.system_generated/logs/transcript_full.jsonl', [
+            dict(step_index=0, source='USER_EXPLICIT', type='USER_INPUT', created_at=t_early, content='排查'),
+            dict(step_index=1, source='MODEL', type='PLANNER_RESPONSE', created_at=t_qa_a, content='结论'),
+            dict(step_index=2, source='SYSTEM', type='CHECKPOINT', created_at=t_late, content='摘要'),
+        ])
+        ag_item = sessions.run('antigravity', sessions.parser('antigravity').parse_args(['list', '--catalog-metadata', '--root', str(ag_root)]))['items'][0]
+        self.assertEqual((ag_item['updated_at'], ag_item['last_message_at'], ag_item['created_basis']),
+                         (t_late, t_qa_a, 'earliest_visible_record'))
+
+    def test_five_semantic_views_and_with_tool_call_alignment(self):
+        command = '<command-name>/status</command-name>\n<command-message>status</command-message>\n<command-args></command-args>'
+        claude_file = self.jsonl('views-claude.jsonl', [
+            dict(type='user', sessionId='v', uuid='u1', cwd='/work/Maple', message={'role': 'user', 'content': '帮我检查'}),
+            dict(type='user', sessionId='v', uuid='u2', cwd='/work/Maple', message={'role': 'user', 'content': command}),
+            dict(type='user', sessionId='v', uuid='u3', cwd='/work/Maple', isCompactSummary=True,
+                 message={'role': 'user', 'content': '前情摘要'}),
+            dict(type='assistant', sessionId='v', uuid='a1', cwd='/work/Maple', message={'role': 'assistant', 'content': [
+                {'type': 'text', 'text': '先跑检查'},
+                {'type': 'tool_use', 'id': 'c1', 'name': 'run', 'input': {'cmd': 'check'}},
+            ]}),
+            dict(type='user', sessionId='v', uuid='t1', cwd='/work/Maple', message={'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'c1', 'content': 'exit 0'},
+            ]}),
+            dict(type='assistant', sessionId='v', uuid='a2', cwd='/work/Maple',
+                 message={'role': 'assistant', 'content': '一切正常'}),
+        ])
+        def view_texts(view):
+            out = sessions.run('claude', sessions.parser('claude').parse_args(['read', '--root', str(claude_file), '--view', view]))
+            self.assertEqual(out['coverage']['view'], view)
+            return out['items']
+
+        self.assertEqual([e['text'] for e in view_texts('user')], ['帮我检查', command])
+        assistant_items = view_texts('assistant')
+        self.assertEqual([(e['text'], e.get('with_tool_call', False)) for e in assistant_items],
+                         [('先跑检查', True), ('一切正常', False)])
+        self.assertEqual([e['text'] for e in view_texts('dialogue')], ['帮我检查', command, '先跑检查', '一切正常'])
+        process_items = view_texts('process')
+        self.assertEqual([(e['kind'], e['text']) for e in process_items],
+                         [('tool_call', '{"cmd": "check"}'), ('tool_result', 'exit 0')])
+        self.assertEqual(len(view_texts('full')), 7)
+        # --record 展开与分页保持同一视图谓词
+        step_ref = assistant_items[0]['record_ref']
+        expanded = sessions.run('claude', sessions.parser('claude').parse_args(
+            ['read', '--root', str(claude_file), '--view', 'assistant', '--record', step_ref, '--text-offset', '2']))
+        self.assertEqual([e['text'] for e in expanded['items']], ['检查'])
+        with self.assertRaisesRegex(sessions.ReaderError, 'view_conflicts_with_role'):
+            sessions.run('claude', sessions.parser('claude').parse_args(
+                ['read', '--root', str(claude_file), '--view', 'user', '--role', 'assistant']))
+
+    def test_indexed_codex_activity_list_opens_no_transcripts(self):
+        root = self.home / '.codex'
+        (root / 'archived_sessions').mkdir(parents=True)
+        rows = []
+        for n in range(12):
+            sid = f'00000000-0000-4000-8000-{n:012d}'
+            path = root / 'sessions' / f'rollout-{sid}.jsonl'
+            self.put(str(path) + ('.zst' if n % 2 else ''), 'body must stay closed')
+            rows.append(dict(id=sid, thread_name=f'Title {n}', updated_at=f'2026-10-{n+1:02d}T00:00:00Z'))
+        index = self.jsonl(root / 'session_index.jsonl', rows)
+        original = Path.open
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(Path, 'open', autospec=True, side_effect=original) as opened, \
+                mock.patch.object(sessions.runtime, 'open_zstd', side_effect=AssertionError('decompressed body')):
+            out = sessions.run('codex', sessions.parser('codex').parse_args(['list', '--limit', '1']))
+        self.assertEqual([c.args[0] for c in opened.call_args_list], [index])
+        self.assertEqual(out['items'][0]['title'], 'Title 11')
+        self.assertEqual(out['items'][0]['dialogue_time_status'], 'not_checked')
+        self.assertEqual(out['next_offset'], 1)
+
+    def test_sqlite_activity_list_only_queries_filtered_session_rows(self):
+        from contextlib import contextmanager
+        real_database = sessions.database
+        for client, table, project_col, ddl in [
+                ('zcode', 'session', 'directory', '(id, title, directory, time_created, time_updated, time_deleted)'),
+                ('qodercn', 'chat_sessions', 'cwd', '(session_id, title, cwd, created_at, updated_at, deleted_at)')]:
+            with self.subTest(client=client):
+                path = self.home / (client + '.sqlite')
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(f'CREATE TABLE {table}{ddl}')
+                    db.executemany(f'INSERT INTO {table} VALUES(?, ?, ?, 1, 2, ?)', [
+                        ('a', 'Maple', '/work/M_%/src', None), ('b', 'Sibling', '/work/M_%2', None),
+                        ('c', 'Wildcard', '/work/Mxy/src', None), ('d', 'Deleted', '/work/M_%', 1),
+                        ('e', 'Case', '/work/m_%', None)] +
+                        [(str(n), 'Other', '/other', None) for n in range(12)])
+                    db.execute('CREATE TABLE message(id, session_id, data, time_created)')
+                    db.execute('CREATE TABLE part(id, message_id, session_id, data, time_created)')
+                    db.execute('CREATE TABLE chat_session_messages(session_id, message_id, sequence, payload_json, created_at)')
+                queries = []
+
+                @contextmanager
+                def traced(source):
+                    with real_database(source) as con:
+                        con.set_trace_callback(queries.append)
+                        yield con
+
+                with mock.patch.object(sessions, 'database', traced):
+                    out = sessions.run(client, sessions.parser(client).parse_args(
+                        ['list', '--root', str(path), '--project', '/work/M_%', '--max-sessions', '1']))
+                self.assertEqual([s['session_id'] for s in out['items']], ['a'])
+                self.assertEqual(out['warnings'], [])
+                self.assertFalse(any('from message ' in q.lower() or 'from part ' in q.lower()
+                                     or 'from chat_session_messages ' in q.lower() for q in queries), queries)
+                scoped = next(q.lower() for q in queries if f'from {table} ' in q.lower())
+                self.assertIn(project_col, scoped.split(' where ', 1)[1])
+                self.assertIn('limit', scoped)
+
+    def test_memory_batch_validates_all_paths_but_reads_only_the_returned_page(self):
+        folder = '.claude/projects/example/memory'
+        paths = [self.put(f'{folder}/p{i}.md', f'body {i}') for i in range(12)]
+        for offset, next_offset in ((0, 1), (1, 2), (11, None), (12, None)):
+            with self.subTest(offset=offset), mock.patch.object(memory, 'read_file_bytes', wraps=memory.read_file_bytes) as opened:
+                result = self.run_memory('claude', 'read', '--path', *paths, '--limit', '1', '--offset', offset)
+                expected = [str(p) for p in paths[offset:offset + 1]]
+                self.assertEqual([call.args[0]['path'] for call in opened.call_args_list], expected)
+                self.assertEqual([i['path'] for i in result['items']], expected)
+                self.assertEqual(result['coverage']['total_items'], 12)
+                self.assertEqual(result['next_offset'], next_offset)
+        with mock.patch.object(memory, 'read_file_bytes', side_effect=AssertionError('read before validation')):
+            with self.assertRaisesRegex(memory.ReaderError, 'not_in_store'):
+                self.run_memory('claude', 'read', '--path', *paths, self.put('outside.md', 'outside'), '--limit', '1')
+
+    def test_dialogue_time_unknown_survives_filter_and_native_creation_survives_inheritance(self):
+        root = self.home / 'history'
+        self.jsonl(root / 'unknown.jsonl', [
+            dict(type='user', sessionId='unknown', message={'content': 'undated'}),
+            dict(type='assistant', sessionId='unknown', timestamp='2020-01-01', message={'content': 'dated'})])
+        self.jsonl(root / 'none.jsonl', [dict(type='ai-title', sessionId='empty', aiTitle='empty')])
+        out = sessions.run('claude', sessions.parser('claude').parse_args(
+            ['list', '--root', str(root), '--time-basis', 'dialogue', '--since', '2026-01-01']))
+        self.assertEqual([s['session_id'] for s in out['items']], ['unknown'])
+        self.assertIsNone(out['items'][0]['last_message_at'])
+        self.assertEqual(out['coverage']['unknown_dialogue_times'], 1)
+        self.assertFalse(out['coverage']['scan_complete'])
+        path = self.jsonl('inherited.jsonl', [
+            dict(type='session_meta', payload=dict(id='fork', timestamp='2026-10-10')),
+            dict(type='response_item', timestamp='2026-10-01', payload=dict(type='message', role='user', content='older'))])
+        item = sessions.run('codex', sessions.parser('codex').parse_args(
+            ['list', '--catalog-metadata', '--root', str(path)]))['items'][0]
+        self.assertEqual((item['created_at'], item['created_basis']), ('2026-10-10', 'native'))
+
+    def test_antigravity_indexed_activity_does_not_open_transcript(self):
+        from client_readers.clients import antigravity
+        root = self.home / 'ag'
+        sid = '00000000-0000-4000-8000-000000000001'
+        self.jsonl(root / 'brain' / sid / '.system_generated/logs/transcript_full.jsonl', [])
+        with closing(sqlite3.connect(root / antigravity.INDEX)) as db, db:
+            db.execute('CREATE TABLE conversation_summaries(conversation_id, title, workspace_uris, last_modified_time, parent_conversation_id)')
+            db.execute('INSERT INTO conversation_summaries VALUES(?, ?, ?, ?, NULL)', (sid, 'Title', '[]', '2026-01-01'))
+        with mock.patch.object(antigravity, 'json_rows', side_effect=AssertionError('opened transcript')):
+            out = sessions.run('antigravity', sessions.parser('antigravity').parse_args(['list', '--root', str(root)]))
+        self.assertEqual(out['items'][0]['updated_at'], '2026-01-01')
+        self.assertEqual(out['items'][0]['dialogue_time_status'], 'not_checked')
+
+    def test_unindexed_list_reads_one_header_per_page_and_reports_coverage(self):
+        root = self.home / 'unindexed'
+        for i in range(12):
+            self.jsonl(root / f'file-{i}.jsonl', [
+                dict(type='user', sessionId=f'native-{i}', cwd='/work/Maple', message={'content': 'hello'}),
+                dict(type='custom-title', sessionId=f'native-{i}', customTitle='Saved in body')])
+        original = Path.open
+        for offset in (0, 1):
+            with mock.patch.object(Path, 'open', autospec=True, side_effect=original) as opened:
+                out = sessions.run('claude', sessions.parser('claude').parse_args(
+                    ['list', '--root', str(root), '--limit', '1', '--offset', str(offset)]))
+            self.assertEqual([c.args[0] for c in opened.call_args_list], [Path(out['items'][0]['source'])])
+            self.assertEqual(out['items'][0]['metadata_scan'], 'file_header')
+            self.assertTrue(out['items'][0]['session_id'].startswith('native-'))
+            self.assertFalse(out['coverage']['scan_complete'])
+            self.assertEqual(out['next_offset'], offset + 1)
+        full = sessions.run('claude', sessions.parser('claude').parse_args(
+            ['list', '--root', str(root), '--query', 'Saved in body', '--catalog-metadata']))
+        self.assertEqual(len(full['items']), 12)
+
+    def test_empty_and_unchecked_dialogue_times_are_distinct(self):
+        path = self.jsonl('empty.jsonl', [dict(type='ai-title', sessionId='empty', aiTitle='Title')])
+        def list_session(*flags):
+            return sessions.run('claude', sessions.parser('claude').parse_args(['list', '--root', str(path), *flags]))
+        self.assertEqual(list_session()['items'][0]['dialogue_time_status'], 'not_checked')
+        precise = list_session('--time-basis', 'dialogue')
+        self.assertEqual(precise['items'][0]['dialogue_time_status'], 'no_dialogue')
+        self.assertTrue(precise['coverage']['scan_complete'])
+        self.assertEqual(list_session('--time-basis', 'dialogue', '--since', '2020-01-01')['items'], [])
+
+    def test_batch_project_scope_opens_only_the_page_and_checks_codex_file_cwd(self):
+        folder = self.home / '.codex/memories/rollout_summaries'
+        docs = [self.put(folder / f'{n}.md', f'cwd: {self.project if n < 2 else self.home}\nBody {n}')
+                for n in range(3)]
+        original = Path.open
+        with mock.patch.object(Path, 'open', autospec=True, side_effect=original) as opened:
+            out = self.run_memory('codex', 'read', '--project', self.project, '--path', *docs, '--limit', '1', '--offset', '1')
+        self.assertEqual([c.args[0] for c in opened.call_args_list], [docs[1]])
+        self.assertEqual(out['items'][0]['project']['path'], str(self.project))
+        with self.assertRaisesRegex(memory.ReaderError, 'not_in_store'):
+            self.run_memory('codex', 'read', '--project', self.project, '--path', *docs, '--offset', '2')
+
+    def test_codex_state_metadata_and_title_file_use_only_discovered_sources(self):
+        root = self.home / 'relocated'
+        (root / 'archived_sessions').mkdir(parents=True)
+        sid = '00000000-0000-4000-8000-000000000001'
+        rollout = self.jsonl(root / 'sessions' / f'rollout-{sid}.jsonl', [dict(type='session_meta', payload={'id': sid})])
+        self.jsonl(root / 'unrelated/log.jsonl', [dict(type='session_meta', payload={'id': 'foreign'})])
+        self.jsonl(root / 'session_index.jsonl', [dict(id=sid, thread_name='Chosen'), dict(id='gone', thread_name='Moved')])
+        with closing(sqlite3.connect(root / 'state_8.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads(id, title, rollout_path, cwd, created_at_ms, updated_at_ms)')
+            db.execute('INSERT INTO threads VALUES(?, ?, ?, ?, 1800, 3800)', (sid, 'Old title', str(rollout), '/work/Maple'))
+        flags = ['list', '--root', str(root), '--project', '/work/Maple', '--max-sessions', '1']
+        with mock.patch.object(sessions, 'read_metadata_header', side_effect=AssertionError('opened transcript')):
+            out = sessions.run('codex', sessions.parser('codex').parse_args(flags))
+        self.assertEqual([s['session_id'] for s in out['items']], [sid])
+        item = out['items'][0]
+        self.assertEqual((item['title'], item['project'], item['metadata_scan']), ('Chosen', '/work/Maple', 'thread_index'))
+        self.assertEqual(item['created_at'], '1970-01-01T00:00:01.800000+00:00')
+        self.assertEqual(item['updated_at'], '1970-01-01T00:00:03.800000+00:00')
+        self.assertTrue(any(w.startswith('index_entries_without_source: 1') for w in out['warnings']))
+        self.assertFalse(any(w.startswith('session_scan_limit:') for w in out['warnings']))
+
+    def test_tool_accompaniment_is_context_and_not_a_process_phase(self):
+        path = self.home / 'zcode.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript('CREATE TABLE session(id,title,directory,time_created,time_updated);'
+                             'CREATE TABLE message(id,session_id,data,time_created);'
+                             'CREATE TABLE part(id,message_id,session_id,data,time_created);')
+            db.execute("INSERT INTO session VALUES('s','Demo','/work/Maple',1,5)")
+            db.executemany("INSERT INTO message VALUES(?, 's', ?, ?)", [
+                ('u', json.dumps(dict(role='user', semantics={'kind': 'slash_command', 'origin': 'real_user'})), 1),
+                ('a', json.dumps(dict(role='assistant')), 2)])
+            for n, (message, part) in enumerate([
+                    ('u', dict(type='text', text='/check')), ('a', dict(type='text', text='Before')),
+                    ('a', dict(type='tool', callID='c', tool='check', state={'output':'failed'})),
+                    ('a', dict(type='text', text='After'))]):
+                db.execute("INSERT INTO part VALUES(?, ?, 's', ?, ?)", (str(n), message, json.dumps(part), n))
+        def run(*options):
+            args = sessions.parser('zcode').parse_args(['read', '--root', str(path), '--session', 's', *options])
+            return sessions.run('zcode', args)
+        legacy = run()
+        self.assertEqual((legacy['coverage']['view'], [e['text'] for e in legacy['items']]), ('messages_only', ['Before', 'After']))
+        self.assertEqual([e['text'] for e in run('--view', 'dialogue')['items']], ['/check', 'Before', 'After'])
+        self.assertTrue(all(e['with_tool_call'] for e in run('--view', 'assistant')['items']))
+        self.assertEqual([e['kind'] for e in run('--view', 'process')['items']], ['tool_call', 'tool_result'])

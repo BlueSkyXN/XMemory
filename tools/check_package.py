@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from urllib.parse import unquote
 
+from sync_client_readers import SKILLS as READER_SKILLS
+
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = "xmemory"
 SKILLS = {"xmemory-update", "xmemory-recall", "xmemory-note"}
@@ -142,6 +144,48 @@ def check(root: Path = ROOT) -> list[str]:
         if relative == "plugin.json" and data.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json":
             errors.append("Missing Agent Plugins schema declaration")
     errors.extend(check_markets(root))
+    errors.extend(check_client_sources(root))
+    return errors
+
+
+def check_client_sources(root: Path = ROOT) -> list[str]:
+    """Readers 的源表按行定义路径和用途，XMemory 随包携带相同的表。"""
+    errors = []
+    readers = root / 'plugins/client-readers'
+    names = set(READER_SKILLS.values())
+    skills = readers / 'skills'
+    if not skills.is_dir() or {p.name for p in skills.iterdir() if p.is_dir()} != names:
+        errors.append('Client Readers skills differ from source catalog')
+
+    def table(path):
+        lines = path.read_text(encoding='utf-8').splitlines() if path.is_file() else []
+        heading = '| 客户端和读取技能 | 原生记忆 Markdown | 会话正文及辅助来源 |'
+        if lines.count(heading) != 1:
+            errors.append(f'Missing client source table: {path.name}')
+            return {}
+        rows = {}
+        for line in lines[lines.index(heading) + 2:]:
+            if not line.startswith('|'):
+                break
+            # Readers 的本包技能链接与 XMemory 独立包中的同名代码标记等价。
+            line = re.sub(r'\[(read-[a-z]+)\]\(skills/\1/SKILL\.md\)', r'`\1`', line)
+            cells = line.strip('|').split('|')
+            match = re.search(r'`(read-[a-z]+)`', cells[0])
+            if len(cells) != 3 or not match or match[1] in rows:
+                errors.append(f'Invalid client source row: {path.name}')
+                continue
+            rows[match[1]] = line
+        for skill in sorted(names - rows.keys()):
+            errors.append(f'{path.name} missing {skill} source row')
+        if rows.keys() - names:
+            errors.append(f'Unexpected client source in {path.name}')
+        return rows
+
+    reference = table(readers / 'README.md')
+    bundled = table(root / 'plugins/xmemory/skills/xmemory/references/sources.md')
+    for skill in sorted(reference.keys() & bundled.keys()):
+        if reference[skill] != bundled[skill]:
+            errors.append(f'XMemory sources.md differs from Client Readers for {skill}')
     return errors
 
 

@@ -21,22 +21,37 @@ from . import runtime
 
 TOOL_KINDS = ('tool_call', 'tool_result')
 EVENT_KINDS = ('message', 'commentary', 'user_command', *TOOL_KINDS, 'summary', 'attachment', 'agent_message', 'system_message')
+VIEWS = {
+    'dialogue': (None, ('message', 'user_command')),
+    'user': ('user', ('message', 'user_command')),
+    'assistant': ('assistant', ('message',)),
+    'process': (None, ('commentary', 'tool_call', 'tool_result', 'agent_message')),
+    'full': (None, EVENT_KINDS),
+}
 
 
-def selected_kinds(args):
+def selected_filter(args):
+    view = getattr(args, 'view', None)
     if args.action == 'list':
-        if args.kind or args.role or args.include_tools:
+        if view or args.kind or args.role or args.include_tools:
             raise ReaderError('event_filter_requires_read_or_search: list 只列会话元数据')
-        return ()
+        return None, (), 'session_metadata'
+    if getattr(args, 'time_basis', 'activity') != 'activity':
+        raise ReaderError('time_basis_requires_list: read/search 已按逐条事件时间过滤')
+    if view:
+        if args.role:
+            raise ReaderError('view_conflicts_with_role: --view 已定义作者与事件范围；精确组合请用 --role 与 --kind')
+        role, kinds = VIEWS[view]
+        return role, kinds, view
     if args.kind:
-        return tuple(dict.fromkeys(args.kind))
+        return args.role, tuple(dict.fromkeys(args.kind)), 'selected_events'
     if args.include_tools:
-        return EVENT_KINDS
+        return args.role, EVENT_KINDS, 'selected_events'
     if args.role == 'tool':
-        return ('tool_result',)
+        return args.role, ('tool_result',), 'selected_events'
     if args.role == 'context':
-        return ('summary', 'system_message')
-    return ('message',)
+        return args.role, ('summary', 'system_message'), 'selected_events'
+    return args.role, ('message',), 'selected_events' if args.role else 'messages_only'
 
 
 def defaults(client):
@@ -156,15 +171,28 @@ def json_project(client, row):
     return value if isinstance(value, str) and value else None
 
 
-def json_summary(client, path, warnings):
+def record_dialogue_time(item, stamp):
+    """一条无时间的问答也可能是最后一条，不能给已知时间冒充精确上界。"""
+    if item['dialogue_time_status'] == 'unknown':
+        return
+    instant = epoch(stamp, None)
+    if instant is None:
+        item.update(dialogue_time_status='unknown', last_message_at=None)
+    elif item['last_message_at'] is None or instant >= epoch(item['last_message_at']):
+        item.update(dialogue_time_status='known', last_message_at=iso(stamp))
+
+
+def json_summary(client, path, warnings, *, dialogue_times=True):
     if client == "zcode":
         raise ReaderError("unsupported_source: ZCode 使用已核实的 SQLite 对话表")
     stem = jsonl_stem(path)
     match = re.search(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", stem)
     sid = match[0] if match else stem
     result = summary(client, "jsonl", sid, path, title=None, title_origin=None,
-                     project=None, projects=[], parent_session_id=None, created_at=None, updated_at=None,
-                     archived="archived_sessions" in path.parts, id_origin="filename")
+                     project=None, projects=[], parent_session_id=None,
+                     created_at=None, created_basis=None, updated_at=None, last_message_at=None,
+                     archived="archived_sessions" in path.parts, id_origin="filename",
+                     dialogue_time_status="no_dialogue" if dialogue_times else "not_checked")
     if client == "codex":
         result.update(thread_source=None, agent_path=None)
     recognized, identities = False, set()
@@ -183,7 +211,10 @@ def json_summary(client, path, warnings):
         if client == "codex" and typ == "session_meta":
             recognized = True
             result["session_id"] = str(payload.get("id") or payload.get("session_id") or sid)
-            result["created_at"] = iso(payload.get("timestamp") or row.get("timestamp"))
+            native_created = iso(payload.get("timestamp") or row.get("timestamp"))
+            if epoch(native_created, None) is not None:
+                result["created_at"] = native_created
+                result["created_basis"] = "native"
             result["id_origin"] = "session_meta"
             for key, source_key in (("thread_source", "thread_source"), ("parent_session_id", "parent_thread_id"),
                                     ("agent_path", "agent_path")):
@@ -208,11 +239,22 @@ def json_summary(client, path, warnings):
             if title:
                 result.update(title=title, title_origin=typ)
         stamp = row.get("timestamp")
-        if stamp:
-            if result["created_at"] is None or epoch(stamp) < epoch(result["created_at"]):
-                result["created_at"] = iso(stamp)
-            if epoch(stamp) >= epoch(result["updated_at"]):
+        instant = epoch(stamp, None)
+        if instant is not None:
+            if result["created_basis"] != "native" and (
+                    result["created_at"] is None or instant < epoch(result["created_at"])):
+                result.update(created_at=iso(stamp), created_basis="earliest_visible_record")
+            if result["updated_at"] is None or instant >= epoch(result["updated_at"]):
                 result["updated_at"] = iso(stamp)
+        if dialogue_times and kind == "body":
+            # 与 read/search 共享可见事件的身份、来源及阶段判断，复用当前行，不重开文件。
+            issues = []
+            for e in json_events(result, issues, rows=((offset, row),)):
+                if e['kind'] in ('message', 'user_command') and e['role'] in ('user', 'assistant') and e['text']:
+                    record_dialogue_time(result, e['timestamp'])
+            if issues:
+                warnings.extend(issues)
+                result.update(dialogue_time_status='unknown', last_message_at=None)
     warnings.extend(parse_warnings)
     if len(identities) > 1:
         raise ReaderError("mixed_session_ids: 文件包含多个原生会话身份；未适配的继承或恢复组合不统一署名")
@@ -222,9 +264,12 @@ def json_summary(client, path, warnings):
         result["session_id"] = next(iter(identities))
     result["metadata_complete"] = not parse_warnings
     result["metadata_scan"] = "full_stream"
+    if dialogue_times and (parse_warnings or counts["unsupported"]):
+        result.update(dialogue_time_status="unknown", last_message_at=None)
     result["body_records"] = counts["body"]
     result["body_format"] = ("partial" if counts["body"] else "unsupported") if counts["unsupported"] else (
         "supported" if counts["body"] else "metadata_only")
+    result['updated_basis'] = 'record_time' if result['updated_at'] else 'file_mtime'
     result["updated_at"] = result["updated_at"] or iso(path.stat().st_mtime)
     result["session_ref"] = f'{client}:jsonl:{result["session_id"]}'
     if "subagents" in path.parts:
@@ -235,43 +280,72 @@ def json_summary(client, path, warnings):
     return result
 
 
-def sqlite_summaries(client, path, cap, warnings):
+def sqlite_summaries(client, path, args, warnings):
+    """列表及按 ID 定位只投影会话表。问答核验复用正文读取器的角色和类型判断。"""
+    if client == 'zcode':
+        table, sid, cwd, created, updated = 'session', 'id', 'directory', 'time_created', 'time_updated'
+        deleted, parent, archive, variant = 'time_deleted', 'parent_id', 'time_archived', 'sqlite'
+    elif client == 'qodercn':
+        table, sid, cwd, created, updated = 'chat_sessions', 'session_id', 'cwd', 'created_at', 'updated_at'
+        deleted, parent, archive, variant = 'deleted_at', 'owner_session_id', 'archived', 'desktop'
+    else:
+        raise ReaderError('unsupported_source')
     with database(path) as con:
-        if client == "zcode":
-            required = ["id", "title", "directory", "time_created", "time_updated"]
-            names = columns(con, "session", required)
-            fields = ', '.join(required + [k for k in ("parent_id", "time_archived") if k in names])
-            rows = con.execute(f'SELECT {fields} FROM session ORDER BY time_updated DESC, id LIMIT ?', (cap + 1,))
-            result = [summary(client, "sqlite", r["id"], path, title=r["title"], title_origin="native",
-                              project=r["directory"], created_at=iso(r["time_created"]),
-                              updated_at=iso(r["time_updated"]),
-                              parent_session_id=r["parent_id"] if "parent_id" in names else None,
-                              archived=bool(r["time_archived"]) if "time_archived" in names else None)
-                      for r in rows]
-        elif client == "qodercn":
-            required = ["session_id", "title", "cwd", "created_at", "updated_at"]
-            names = columns(con, "chat_sessions", required)
-            fields = ', '.join(required + [k for k in ("owner_session_id", "origin_session_id", "archived") if k in names])
-            where = "WHERE deleted_at IS NULL" if "deleted_at" in names else ""
-            rows = con.execute(f'SELECT {fields} FROM chat_sessions {where} ORDER BY updated_at DESC, session_id LIMIT ?', (cap + 1,))
-            result = [summary(client, "desktop", r["session_id"], path, title=r["title"], title_origin="native",
-                              project=r["cwd"], created_at=iso(r["created_at"]), updated_at=iso(r["updated_at"]),
-                              parent_session_id=r["owner_session_id"] if "owner_session_id" in names else None,
-                              origin_session_id=r["origin_session_id"] if "origin_session_id" in names else None,
-                              archived=bool(r["archived"]) if "archived" in names else None)
-                      for r in rows]
-        else:
-            raise ReaderError("unsupported_source: 此技能不读取该 SQLite 来源")
-    if len(result) > cap:
-        warnings.append("session_scan_limit: SQLite 仍有未检查的会话；缩小来源或增大 --max-sessions")
-    return result[:cap]
+        required = [sid, 'title', cwd, created, updated]
+        names = columns(con, table, required)
+        fields = required + [k for k in (parent, archive, 'origin_session_id') if k in names]
+        where = [deleted + ' IS NULL'] if deleted in names else []
+        params = []
+        if args.session:
+            where.append(sid + '=?')
+            params.append(args.session.split(':')[-1])
+        if args.project:
+            # 原生 cwd 是绝对目录。instr 按字面、区分大小写比较，通配符也是普通路径字符。
+            wanted = str(Path(args.project).expanduser()).rstrip("/\\")
+            field = f"replace({cwd}, '/', char(92))" if os.name == 'nt' else cwd
+            where.append(f'({field} = ? COLLATE BINARY OR instr({field}, ?) = 1)')
+            params.extend((wanted, wanted + os.sep))
+        condition = ' WHERE ' + ' AND '.join(where) if where else ''
+        rows = con.execute(f'SELECT {", ".join(fields)} FROM {table}{condition} '
+                           f'ORDER BY {updated} DESC, {sid} LIMIT ?', (*params, args.max_sessions + 1))
+        result = []
+        for row in rows:
+            if len(result) == args.max_sessions:
+                warnings.append('session_scan_limit: SQLite 仍有未检查的会话；缩小来源或增大 --max-sessions')
+                break
+            item = summary(client, variant, row[sid], path, title=row['title'] or None,
+                           title_origin='native' if row['title'] else None,
+                           project=row[cwd], projects=[row[cwd]] if row[cwd] else [],
+                           created_at=iso(row[created]), created_basis='native' if row[created] is not None else None,
+                           updated_at=iso(row[updated]), updated_basis='native' if row[updated] is not None else None,
+                           last_message_at=None, dialogue_time_status='not_checked', metadata_scan='session_table',
+                           parent_session_id=row[parent] if parent in names else None,
+                           archived=bool(row[archive]) if archive in names else None)
+            if client == 'qodercn':
+                item['origin_session_id'] = row['origin_session_id'] if 'origin_session_id' in names else None
+            if args.action == 'list' and (args.time_basis == 'dialogue' or args.catalog_metadata):
+                local = []
+                item['dialogue_time_status'] = 'no_dialogue'
+                try:
+                    for e in sqlite_events(item, local):
+                        if e['kind'] in ('message', 'user_command') and e['role'] in ('assistant', 'user') and e['text']:
+                            record_dialogue_time(item, e['timestamp'])
+                except (ReaderError, sqlite3.Error) as exc:
+                    local.append(f'source_error: {path}#{row[sid]}; {exc}')
+                if local:
+                    warnings.extend(local)
+                    item.update(last_message_at=None, dialogue_time_status='unknown')
+            result.append(item)
+    return result
 
 
 def project_matches(project, query):
     if not query:
         return True
     wanted = str(Path(query).expanduser()).rstrip("/\\")
-    actual = str(Path(str(project)).expanduser()).rstrip("/\\") if project else ""
+    if not project:
+        return False
+    actual = str(Path(str(project)).expanduser()).rstrip("/\\")
     return actual == wanted or actual.startswith(wanted + os.sep)
 
 
@@ -289,6 +363,155 @@ def match_start(text, folded_query):
     return -1
 
 
+def fast_activity_list(args):
+    return args.action == 'list' and args.time_basis == 'activity' and not args.catalog_metadata
+
+
+def filename_id(client, path):
+    stem = jsonl_stem(path)
+    if client == 'codex' and stem.startswith('rollout-'):
+        match = re.search(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$', stem, re.I)
+        return match[0] if match else stem[len('rollout-'):]
+    return stem
+
+
+def same_rollout(indexed, source):
+    """线程索引可能保存压缩前的路径，或同一原件的系统目录别名。"""
+    if not isinstance(indexed, str) or not Path(indexed).is_absolute():
+        return False
+    stored = Path(indexed.removesuffix('.zst'))
+    current = Path(str(source).removesuffix('.zst'))
+    if stored == current:
+        return True
+    try:
+        return stored.resolve() == current.resolve() or Path(indexed).samefile(source)
+    except (OSError, RuntimeError):
+        return False
+
+
+def file_metadata(client, path, index):
+    sid = filename_id(client, path)
+    meta = index.get(sid, {})
+    indexed_path = meta.get('rollout_path')
+    if indexed_path and not same_rollout(indexed_path, path):
+        # 迁移副本可共享原生 ID 与标题，工作区与时间仍须核对该副本。
+        meta = {k: v for k, v in meta.items() if k in ('title', 'title_origin')}
+    project = meta.get('project')
+    updated = meta.get('updated_at')
+    basis = 'native'
+    if updated is None:
+        updated = iso(path.stat().st_mtime)
+        basis = 'file_mtime'
+        if epoch(meta.get('title_updated_at')) > epoch(updated):
+            updated, basis = meta['title_updated_at'], 'title_index'
+    item = summary(client, 'jsonl', sid, path, title=meta.get('title'), title_origin=meta.get('title_origin'),
+                   project=project, projects=[project] if project else [], parent_session_id=None,
+                   created_at=meta.get('created_at'), created_basis='native' if meta.get('created_at') else None,
+                   updated_at=updated, updated_basis=basis,
+                   last_message_at=None, dialogue_time_status='not_checked', metadata_scan=meta.get('metadata_scan', 'filename'),
+                   metadata_complete=False, body_format='not_checked', id_origin='index' if meta else 'filename',
+                   archived='archived_sessions' in path.parts)
+    if client == 'codex':
+        item.update(thread_source=None, agent_path=None)
+    return item
+
+
+def read_metadata_header(item, warnings):
+    """无索引的来源只检查首行，长首行、压缩损坏或身份缺失留给完整编目。"""
+    client = item['client']
+    path = Path(item['source'])
+    max_header = 64 * 1024
+    item['metadata_scan'] = 'file_header'
+    try:
+        with (runtime.open_zstd(path) if path.suffix == '.zst' else path.open('rb')) as stream:
+            line = stream.readline(max_header + 1)
+        if len(line) > max_header:
+            raise ValueError('oversized_header')
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError('invalid_header')
+    except Exception as exc:
+        # 解压后端各有异常类型，避免把原始记录当作报错输出。
+        warnings.append(f'file_header_unavailable: {path}; {type(exc).__name__}，请用 --catalog-metadata')
+        return
+    sid = native_session_id(client, row)
+    if not isinstance(sid, str) or not sid:
+        warnings.append(f'session_identity_unverified: {path}; 首行未提供会话身份，可用 --catalog-metadata 核对')
+        return
+    item.update(session_id=sid, session_ref=f'{client}:jsonl:{sid}',
+                id_origin='session_meta' if client == 'codex' else 'sessionId')
+    if 'subagents' in path.parts:
+        item.update(variant='subagent', parent_session_id=sid if client != 'codex' else None,
+                    session_ref=f'{client}:subagent:{sid}:{path.stem}')
+    project = json_project(client, row)
+    if project:
+        item.update(project=project, projects=[project])
+    if client == 'codex' and row.get('type') == 'session_meta':
+        payload = row['payload']
+        stamp = payload.get('timestamp') or row.get('timestamp')
+        if epoch(stamp, None) is not None:
+            item.update(created_at=iso(stamp), created_basis='native')
+        for key, field in (('thread_source', 'thread_source'), ('parent_session_id', 'parent_thread_id'),
+                           ('agent_path', 'agent_path')):
+            if isinstance(payload.get(field), str):
+                item[key] = payload[field]
+    if row.get('type') in ('ai-title', 'custom-title'):
+        title = row.get('aiTitle') or row.get('customTitle') or row.get('title')
+        if isinstance(title, str) and title:
+            item.update(title=title, title_origin=row['type'])
+
+
+def activity_files(client, paths, index, args, warnings, source_warnings):
+    """索引中可判定的条件先于扫描限额。仅回退到有界文件头，不解析中段正文。"""
+    candidates = []
+    query = (args.query or '').casefold()
+    for path in paths:
+        try:
+            item = file_metadata(client, path, index)
+        except OSError as exc:
+            warnings.append(f'source_error: {path}; {type(exc).__name__}')
+            continue
+        if item['id_origin'] == 'index':
+            if args.session and args.session not in (item['session_id'], item['session_ref']):
+                continue
+            if query and item['title'] and query not in item['title'].casefold() and query not in item['session_id'].casefold():
+                continue
+            if args.project and item['project'] and not project_matches(item['project'], args.project):
+                continue
+        if args.since is not None and epoch(item['updated_at']) < args.since:
+            continue
+        if args.until is not None and item['created_at'] and epoch(item['created_at']) > args.until:
+            continue
+        candidates.append(item)
+    ordered = sorted(candidates, key=lambda s: (args.session in (s['session_id'], s['session_ref']),
+                     epoch(s['updated_at']), s['session_ref'], s['source']), reverse=True)
+    if len(ordered) > args.max_sessions:
+        warnings.append('session_scan_limit: JSONL 仍有未检查的会话；缩小来源或增大 --max-sessions')
+    result = []
+    missing_backend = 0
+    for item in ordered[:args.max_sessions]:
+        path = Path(item['source'])
+        filename_only = item['metadata_scan'] == 'filename'
+        native_name = bool(UUID_PLAIN.fullmatch(item['session_id'])) and 'subagents' not in path.parts
+        needs_header = ((args.project and not item['projects']) or
+                        (filename_only and (args.session or query or args.until is not None)))
+        if filename_only and path.suffix == '.zst' and not runtime.backend():
+            missing_backend += 1
+            continue
+        if needs_header:
+            local = []
+            read_metadata_header(item, local)
+            if filename_only and not native_name and item['id_origin'] == 'filename':
+                warnings.extend(local)
+                warnings.append(f'source_error: {path}; 未确认会话身份，请用 --catalog-metadata')
+                continue
+            source_warnings[item['source']] = local
+        result.append(item)
+    if missing_backend:
+        warnings.append(f'zstd_missing: {missing_backend} 个未索引的 .jsonl.zst 会话未读；' + runtime.REGISTRY['zstd']['missing'])
+    return result
+
+
 def catalogue(client, args, warnings, source_warnings=None, compressed_twins=None):
     if client == "antigravity":
         # 索引库与 brain 目录分开保存元数据和正文，由适配器组合后走同一筛选。
@@ -303,6 +526,12 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         elif args.session.startswith('qodercn:jsonl:'):
             roots = [roots[0]]
     files, dbs, compressed = set(), set(), set()
+    codex_root = Path.home() / '.codex' if client == 'codex' and not args.root else None
+    if client == 'codex' and len(roots) == 1 and roots[0].is_dir() and (roots[0] / 'session_index.jsonl').is_file():
+        codex_root = roots[0]
+        native_dirs = [codex_root / name for name in ('sessions', 'archived_sessions')]
+        if any(path.is_dir() for path in native_dirs):
+            roots = native_dirs
     missing = []
     for root in roots:
         if not root.exists():
@@ -327,6 +556,8 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
                     warnings.append(f'unsupported_source: {root}; 需指定 ZCode 会话库 db.sqlite')
                 continue
             for p in root.rglob("*.jsonl"):
+                if client == 'codex' and p.name == 'session_index.jsonl':
+                    continue
                 if p.is_file() and not p.is_symlink() and (args.include_subagents or "subagents" not in p.parts):
                     files.add(p)
             # Codex local_thread_store_compression 会把冷 rollout 改写为 .jsonl.zst；
@@ -346,6 +577,17 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
     paths = files | compressed
     named = {p for p in paths if sid and (jsonl_stem(p) == sid or jsonl_stem(p).endswith('-' + sid))}
 
+    quick = fast_activity_list(args)
+    native_index = {}
+    if quick and codex_root:
+        from .clients import codex
+        title_only = args.query and not args.project and args.since is None and args.until is None
+        native_index = codex.session_index(codex_root, {filename_id(client, p) for p in paths}, warnings,
+                                           include_metadata=not title_only, report_unmapped=True)
+    if quick and paths and (args.project or any(filename_id(client, p) not in native_index for p in paths)):
+        warnings.append('file_metadata_partial: 文件清单和首行仅覆盖已定位的身份、标题与工作区；'
+                        '用 --catalog-metadata 核对改名、跨工作区和正文内的元数据')
+
     def scan_files(candidates, limit):
         packed = candidates & compressed
         if packed and not runtime.backend():
@@ -357,7 +599,7 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         for path in ordered[:limit]:
             local = []
             try:
-                result.append(json_summary(client, path, local))
+                result.append(json_summary(client, path, local, dialogue_times=args.action == 'list'))
             except (OSError, ValueError, ReaderError) as exc:
                 warnings.extend(local)
                 warnings.append(f'source_error: {path}: {exc}')
@@ -368,7 +610,12 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
                     source_warnings[str(path)] = local
         return min(limit, len(ordered))
 
-    if targeted and named:
+    if quick:
+        file_warnings = {} if source_warnings is None else source_warnings
+        result.extend(activity_files(client, paths, native_index, args, warnings, file_warnings))
+        if source_warnings is None:
+            warnings.extend(w for group in file_warnings.values() for w in group)
+    elif targeted and named:
         checked = scan_files(named, args.max_sessions)
         if not any(args.session in (s['session_id'], s['session_ref']) for s in result):
             scan_files(paths - named, args.max_sessions - checked)
@@ -381,50 +628,59 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         warnings.extend(missing)
     for p in sorted(dbs):
         try:
-            if args.session:
-                result.extend(sqlite_one(client, p, args.session))
-            else:
-                result.extend(sqlite_summaries(client, p, args.max_sessions, warnings))
+            result.extend(sqlite_summaries(client, p, args, warnings))
         except (sqlite3.Error, ReaderError) as exc:
             warnings.append(f"source_error: {p}: {exc}")
-    if client == 'codex' and not args.root and (args.action == 'list' or args.catalog_metadata):
+    if codex_root and not quick and (args.action == 'list' or args.catalog_metadata):
         from .clients import codex
-        codex.add_titles(Path.home() / '.codex', result, warnings)
+        index = codex.session_index(codex_root, {s['session_id'] for s in result}, warnings,
+                                    include_metadata=args.action == 'list')
+        for item in result:
+            meta = index.get(item['session_id'], {})
+            if meta.get('title'):
+                item.update(title=meta['title'], title_origin=meta['title_origin'])
+            source = meta.get('rollout_path')
+            same_source = same_rollout(source, item['source'])
+            if same_source and item.get('created_basis') != 'native' and meta.get('created_at'):
+                item.update(created_at=meta['created_at'], created_basis='native')
+            for stamp, basis in ((meta.get('updated_at') if same_source else None, 'native'),
+                                 (meta.get('title_updated_at'), 'title_index')):
+                if stamp and epoch(stamp) >= epoch(item['updated_at']):
+                    item.update(updated_at=stamp, updated_basis=basis)
     return select(result, args)
 
 
 def select(result, args):
-    result = [s for s in result if any(project_matches(project, args.project)
-                                     for project in (s.get("projects") or [s.get("project")]))
-              and (args.action != "list" or not s.get("metadata_complete", True) or (
-                  (not args.since or not s.get("updated_at") or epoch(s["updated_at"]) >= args.since)
-                  and (not args.until or not s.get("created_at") or epoch(s["created_at"]) <= args.until)))]
-    return sorted(result, key=lambda s: (epoch(s.get("updated_at")), s["session_ref"], s["source"]), reverse=True)
-
-
-def sqlite_one(client, path, requested):
-    """已知 ID 直接查询，不能在最近 N 个会话中猜测不存在。"""
-    sid = requested.split(":")[-1]
-    with database(path) as con:
-        if client == "zcode":
-            columns(con, "session", ["id", "title", "directory", "time_created", "time_updated"])
-            r = con.execute("SELECT title, directory, time_created, time_updated FROM session WHERE id=?", (sid,)).fetchone()
-            return [] if r is None else [summary(client, "sqlite", sid, path, title=r["title"],
-                    project=r["directory"], created_at=iso(r["time_created"]), updated_at=iso(r["time_updated"]))]
-        if client == "qodercn":
-            names = columns(con, "chat_sessions", ["session_id", "title", "cwd", "created_at", "updated_at"])
-            where = "session_id=? AND deleted_at IS NULL" if "deleted_at" in names else "session_id=?"
-            r = con.execute(f"SELECT title, cwd, created_at, updated_at FROM chat_sessions WHERE {where}", (sid,)).fetchone()
-            if r is None:
-                return []
-            return [summary(client, "desktop", sid, path, title=r["title"], project=r["cwd"],
-                            created_at=iso(r["created_at"]), updated_at=iso(r["updated_at"]))]
-        raise ReaderError("unsupported_source")
+    dialogue = args.action == "list" and getattr(args, "time_basis", "activity") == "dialogue"
+    selected = []
+    for s in result:
+        if not any(project_matches(project, args.project)
+                   for project in (s.get("projects") or [s.get("project")])):
+            continue
+        if dialogue:
+            last = s.get("last_message_at")
+            if s.get('dialogue_time_status') != 'unknown':
+                if last is None and (args.since is not None or args.until is not None):
+                    continue
+                if args.since is not None and epoch(last) < args.since:
+                    continue
+                if args.until is not None and epoch(last) > args.until:
+                    continue
+        elif args.action == "list" and (fast_activity_list(args) or s.get("metadata_complete", True)):
+            if args.since is not None and s.get("updated_at") and epoch(s["updated_at"]) < args.since:
+                continue
+            if args.until is not None and s.get("created_at") and epoch(s["created_at"]) > args.until:
+                continue
+        selected.append(s)
+    if dialogue:
+        return sorted(selected, key=lambda s: (epoch(s.get("last_message_at")), epoch(s.get("updated_at")),
+                                               s["session_ref"], s["source"]), reverse=True)
+    return sorted(selected, key=lambda s: (epoch(s.get("updated_at")), s["session_ref"], s["source"]), reverse=True)
 
 
 def event(s, locator, role, text, *, kind="message", native_id=None, parent_id=None,
           record_id=None, call_id=None, name=None, stamp=None, turn_id=None, native_session_id=None,
-          project=None, phase=None):
+          project=None, phase=None, with_tool_call=False):
     # 原始正文只在内部传递，事件类型及角色选定后再脱敏、序列化与分页。
     result = scrub(dict(session_ref=s["session_ref"], session_id=s["session_id"],
                 native_session_id=native_session_id, project=project,
@@ -436,6 +692,8 @@ def event(s, locator, role, text, *, kind="message", native_id=None, parent_id=N
         result.update(scrub({key: s.get(key) for key in ("thread_source", "parent_session_id", "agent_path")}))
     if phase is not None and kind in ("message", "commentary"):
         result["phase"] = phase
+    if with_tool_call and role == "assistant" and kind == "message":
+        result["with_tool_call"] = True
     result["text"] = text
     return result
 
@@ -445,6 +703,8 @@ def blocks(s, content, locator, base, warnings, *, text_kind='message', origins=
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
         return
+    has_tool = (base.get("role") == "assistant" and text_kind == "message" and
+                any(isinstance(x, dict) and x.get("type") == "tool_use" and valid_id(x, "id", "", []) for x in content))
     for i, b in enumerate(content):
         if not isinstance(b, dict):
             continue
@@ -461,7 +721,7 @@ def blocks(s, content, locator, base, warnings, *, text_kind='message', origins=
                 for suffix, role, kind, value in user_text_parts(text, origins[i] if origins else None):
                     yield event(s, loc + suffix, text=value, kind=kind, **dict(base, role=role))
             else:
-                yield event(s, loc, text=text, kind=text_kind, **base)
+                yield event(s, loc, text=text, kind=text_kind, with_tool_call=has_tool, **base)
         elif typ in ('image', 'input_image', 'file', 'document'):
             values = dict(base, role='context') if origins and origins[i] == 'system_message' else base
             yield event(s, loc, text="[附件：本读取器未展开二进制内容]", kind="attachment", **values)
@@ -478,9 +738,11 @@ def blocks(s, content, locator, base, warnings, *, text_kind='message', origins=
                         call_id=b.get("tool_use_id"), **values)
 
 
-def json_events(s, warnings):
+def json_events(s, warnings, rows=None):
     context_project = None
-    for offset, o in json_rows(Path(s["source"]), warnings):
+    if rows is None:
+        rows = json_rows(Path(s["source"]), warnings)
+    for offset, o in rows:
         typ = o.get("type")
         p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
         loc = f"byte:{offset}"
@@ -659,7 +921,11 @@ def sqlite_events(s, warnings):
                 text_role = 'context' if text_kind in ('summary', 'system_message') else role
                 if not valid_id(m, "parentID", source_loc, warnings):
                     continue
-                for part in con.execute(f'SELECT id, data FROM part WHERE session_id=? AND message_id=? ORDER BY {po}', (sid, row["id"])):
+                part_rows = con.execute(f'SELECT id, data FROM part WHERE session_id=? AND message_id=? ORDER BY {po}',
+                                        (sid, row["id"]))
+                pending_text = []
+                has_tool = False
+                for part in part_rows:
                     loc = f'{message_loc}/part:{part["id"]}'
                     source_part = f'{s["source"]}#{loc}'
                     b = json_object(part["data"], source_part, warnings)
@@ -670,13 +936,22 @@ def sqlite_events(s, warnings):
                     if b.get("type") == "text" and not b.get("synthetic") and not b.get("ignored"):
                         text = nested_value(b, "text", str, None, source_part, warnings, required=True)
                         if text is not None:
-                            yield event(s, loc, text_role, text, kind=text_kind, **base)
+                            item = event(s, loc, text_role, text, kind=text_kind, with_tool_call=has_tool, **base)
+                            if text_role == 'assistant' and text_kind == 'message' and not has_tool:
+                                pending_text.append(item)
+                            else:
+                                yield item
                     elif b.get("type") == "tool":
                         if not valid_id(b, "callID", source_part, warnings):
                             continue
                         state = nested_value(b, "state", dict, None, source_part, warnings, required=True)
                         if state is None:
                             continue
+                        has_tool = True
+                        for item in pending_text:
+                            item['with_tool_call'] = True
+                            yield item
+                        pending_text.clear()
                         yield event(s, loc + "/call", "assistant", state.get("input", {}),
                                     kind="tool_call", call_id=b.get("callID"), name=b.get("tool"), **base)
                         if "output" in state:
@@ -689,6 +964,7 @@ def sqlite_events(s, warnings):
                                                "image", "file", "document", "step-start", "step-finish",
                                                "timeline", "compaction"):
                         warnings.append(f"unsupported_body: {source_part}; 未适配的内容块")
+                yield from pending_text
         elif s["client"] == "qodercn":
             columns(con, "chat_session_messages", ["session_id", "message_id", "sequence", "payload_json", "created_at"])
             for row in con.execute('SELECT message_id, payload_json, created_at FROM chat_session_messages WHERE session_id=? ORDER BY sequence, message_id', (sid,)):
@@ -711,10 +987,15 @@ def sqlite_events(s, warnings):
                 parts = nested_value(m, "parts", list, [], source_loc, warnings)
                 has_text = any(isinstance(b, dict) and b.get("type") == "text" for b in parts)
                 has_tools = any(isinstance(b, dict) and b.get("type") == "tool" for b in parts)
+                fallback_tools = [] if has_tools else nested_value(m, "tools", list, [], source_loc, [])
+                with_tool = role == "assistant" and (
+                    any(isinstance(b, dict) and valid_id(b, "id", "", []) and b.get("type") == "tool"
+                        and isinstance(b.get("tool"), dict) and valid_id(b["tool"], "id", "", []) for b in parts)
+                    or any(isinstance(t, dict) and valid_id(t, "id", "", []) for t in fallback_tools))
                 if not has_text:
                     text = nested_value(m, "text", str, None, source_loc, warnings)
                     if text:
-                        yield event(s, loc, role, text, **base)
+                        yield event(s, loc, role, text, with_tool_call=with_tool, **base)
                 for i, b in enumerate(parts):
                     if not isinstance(b, dict):
                         warnings.append(f"invalid_shape: {source_loc}/part:{i}; 预期对象")
@@ -726,7 +1007,7 @@ def sqlite_events(s, warnings):
                     if b.get("type") == "text":
                         text = nested_value(b, "text", str, None, source_part, warnings, required=True)
                         if text is not None:
-                            yield event(s, part_loc, role, text, **base)
+                            yield event(s, part_loc, role, text, with_tool_call=with_tool, **base)
                     elif b.get("type") == "tool":
                         tool = nested_value(b, "tool", dict, None, source_part, warnings, required=True)
                         if tool is not None:
@@ -792,7 +1073,7 @@ def normalize_session(client, value):
 
 @database_request()
 def run(client, args):
-    kinds = selected_kinds(args)
+    role, kinds, view_name = selected_filter(args)
     args.session = normalize_session(client, args.session)
     single_file = (len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file() and
                    str(args.root[0]).lower().endswith(('.jsonl', '.jsonl.zst')))
@@ -823,8 +1104,22 @@ def run(client, args):
     examined = eligible = completed_sessions = 0
     if args.action == "list":
         candidates = [s for s in sessions if not query or query in str(s.get("title") or "").casefold() or query in s["session_id"].casefold()]
-        data = candidates[args.offset:args.offset + args.limit]
-        has_more = len(candidates) > args.offset + args.limit
+        unknown_times = sum(s.get('dialogue_time_status') == 'unknown' for s in candidates)
+        if unknown_times and args.time_basis == 'dialogue':
+            warnings.append(f'dialogue_time_unknown: {unknown_times} 个候选会话缺少完整问答时间；保留在结果中')
+        cursor = min(args.offset, len(candidates))
+        while cursor < len(candidates) and len(data) < args.limit:
+            item = candidates[cursor]
+            cursor += 1
+            if item.get('metadata_scan') == 'filename':
+                local = source_warnings.setdefault(item['source'], [])
+                read_metadata_header(item, local)
+                if item['id_origin'] == 'filename' and not UUID_PLAIN.fullmatch(item['session_id']):
+                    warnings.extend(local)
+                    warnings.append(f'source_error: {item["source"]}; 未确认会话身份，请用 --catalog-metadata')
+                    continue
+            data.append(item)
+        has_more = cursor < len(candidates)
         returned_sources = {s["source"] for s in data}
         warnings_outside_filter = sum(sum(not is_notice(w) for w in items) for source, items in source_warnings.items()
                                       if source not in returned_sources)
@@ -845,16 +1140,17 @@ def run(client, args):
             seen = set()
             for e in read_events(s, warnings):
                 examined += 1
-                if e["kind"] not in kinds:
-                    continue
-                if args.role and e["role"] != args.role:
+                if e['kind'] not in kinds or (role and e['role'] != role):
                     continue
                 if not render_event(e, seen):
                     continue
-                if args.since and e["timestamp"] and epoch(e["timestamp"]) < args.since:
-                    continue
-                if args.until and e["timestamp"] and epoch(e["timestamp"]) > args.until:
-                    continue
+                if args.since is not None or args.until is not None:
+                    instant = epoch(e['timestamp'], None)
+                    if instant is None:
+                        warnings.append(f'event_time_unknown: {e["source_ref"]}；保留时间未定的候选')
+                    elif ((args.since is not None and instant < args.since) or
+                          (args.until is not None and instant > args.until)):
+                        continue
                 eligible += 1
                 if query and query not in e["text"].casefold():
                     continue
@@ -903,25 +1199,31 @@ def run(client, args):
         content_status = "no_match"
     else:
         content_status = "filtered_out"
+    scans = {s['metadata_scan'] for s in (data if args.action == 'list' else sessions)
+             if s.get('metadata_scan') and s['metadata_scan'] != 'session_table'}
+    jsonl_scan = next(iter(scans)) if len(scans) == 1 else ('mixed' if scans else 'not_applicable')
+    next_offset = (cursor if args.action == "list" else args.offset + len(data)) if has_more else None
     result = scrub(dict(schema="conversation-readers/v1", object_type="session", client=client, action=args.action,
-                next_offset=args.offset + len(data) if has_more else None,
+                next_offset=next_offset,
                 has_more=has_more, snapshot=snapshots,
                 coverage=dict(checked_sessions=len(sessions),
                               scan_complete=not gaps and metadata_complete and not has_more
                               and (args.action == "list" or completed_sessions == len(sessions)),
                               metadata_complete=metadata_complete,
-                              jsonl_metadata_scan="full_stream",
+                              jsonl_metadata_scan=jsonl_scan,
                               content_status=content_status, examined_events=examined,
                               completed_body_sessions=completed_sessions,
                               tools_included=any(kind in kinds for kind in TOOL_KINDS),
-                              event_kinds=list(kinds), role=args.role,
-                              view="session_metadata" if args.action == "list" else "selected_events",
+                              event_kinds=list(kinds), role=role,
+                              view=view_name,
+                              time_basis=getattr(args, "time_basis", "activity") if args.action == "list" else "event_timestamp",
                               sqlite_consistency="per_query_read_transaction; pagination_is_live"),
                 warnings=list(dict.fromkeys(warnings))))
     # 正文已在切片前完整遮蔽，直接使用切片以保持偏移。
     result["items"] = scrub(data) if args.action == "list" else data
     if args.action == "list":
         result["warnings_outside_filter"] = warnings_outside_filter
+        result["coverage"]["unknown_dialogue_times"] = unknown_times
     if single_file:
         result['coverage']['source_scope'] = 'specified_file'
     elif (args.session and args.action in ('read', 'search') and not args.catalog_metadata
@@ -935,18 +1237,22 @@ def parser(client):
     p = argparse.ArgumentParser(description=f"{client} Skill 内部只读脚本；不会写原始记录或记忆库。")
     p.add_argument("action", choices=["list", "search", "read"])
     p.add_argument("--root", action="append", help="明确来源目录、JSONL 或已支持的 SQLite；可重复")
-    p.add_argument("--catalog-metadata", action="store_true", help="读取原生索引元数据，并检查其他文件中的同 ID 来源")
+    p.add_argument("--catalog-metadata", action="store_true", help="核对完整记录中的改名、工作区、问答时间和同 ID 来源")
     p.add_argument("--session", help="原生 ID 或 list 返回的 session_ref")
     p.add_argument("--project", help="项目目录，按路径边界匹配")
     p.add_argument("--query", help="正文关键词；list 时仅匹配标题或 ID")
     p.add_argument("--since", type=date_arg, help="ISO 日期/时间；无时区按 UTC")
     p.add_argument("--until", type=date_arg, help="ISO 日期/时间，上界含给定时刻")
+    p.add_argument("--time-basis", choices=["activity", "dialogue"], default="activity",
+                   help="list 的时间筛选与排序依据：activity(最近活动 updated_at) 或 dialogue(最近问答 last_message_at)")
     p.add_argument("--offset", type=nonnegative, default=0)
     p.add_argument("--limit", type=positive, default=40)
     p.add_argument("--max-sessions", type=positive, default=200)
     p.add_argument("--max-chars", type=positive, default=6000)
     p.add_argument("--role", choices=["user", "assistant", "tool", "context"], help="按事件角色过滤")
     content = p.add_mutually_exclusive_group()
+    content.add_argument("--view", choices=tuple(VIEWS),
+                         help="按统一语义视图抽取：dialogue(问答正文)、user(人类发言)、assistant(AI回复)、process(AI过程)、full(完整记录)")
     content.add_argument("--kind", nargs="+", action="extend", choices=EVENT_KINDS,
                          help="read/search 选取的事件类型，默认只读 message。可指定多种")
     content.add_argument("--include-tools", action="store_true", help="兼容旧调用，纳入所有已支持的可见事件")
@@ -987,7 +1293,7 @@ def main(client, argv=None):
     try:
         if args.limit > 200 or args.max_chars > 100000:
             raise ReaderError("limit_exceeded: --limit <= 200，--max-chars <= 100000；用分页展开")
-        if args.since and args.until and args.since > args.until:
+        if args.since is not None and args.until is not None and args.since > args.until:
             raise ReaderError("invalid_time_range")
         if (args.record or args.text_offset) and args.action != "read":
             raise ReaderError("record_expansion_requires_read")
@@ -1007,7 +1313,8 @@ def main(client, argv=None):
                 print(f'- {item["session_ref"]} — {item.get("title") or "无原生标题"}')
             else:
                 print(f'## {item["role"]} · {item["kind"]} · {item["timestamp"] or "时间未知"}\n')
-                details = {k: item[k] for k in ("tool_name", "call_id", "status", "phase") if item.get(k) is not None}
+                details = {k: item[k] for k in ("tool_name", "call_id", "status", "phase", "with_tool_call")
+                           if item.get(k) is not None}
                 if details:
                     print(json.dumps(details, ensure_ascii=False) + '\n')
                 print(item["text"] + '\n')
