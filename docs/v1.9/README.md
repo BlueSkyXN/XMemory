@@ -4,22 +4,22 @@
 
 | 请求 | 0.4.0 读取范围 |
 |---|---|
-| 枚举原生记忆 | `memory files` 读取目录项和文件属性，分页返回路径、角色与大小 |
-| 读取一份或检索一批记忆 | 按已知路径读取 Markdown，或按已选目录和角色检索。只有明确要求编目或项目归属时才计算跨文件关系 |
-| 读取会话 | 指定正文文件或已知 ID，核对原生身份。按需流式解压，或只读查询会话所在的数据库 |
-| 确认项目、同源摘要或迁移 | `memory locate/list`、`--catalog-metadata` 或 `projects` 保留关联与告警。目录名不能证明归属时保留候选 |
+| 枚举原生记忆与目录归属 | `memory files` 读取目录项和文件属性；加 `--resolve-project` 仅计算目录级工作区归属（如 ZCode 去重查询工作区），不打开任何 Markdown 正文 |
+| 读取一份或批量读取记忆 | `memory read --path FILE [FILE ...]` 一次校验指定路径，只打开当页 Markdown 并脱敏，或按已选目录和角色检索。明确要求跨文件查重或索引链接时才全量编目 |
+| 按统一语言发现与抽取会话 | `sessions list` 从原生索引、会话表或文件元数据定位工作区、ID、标题、创建和最近活动时间。按 `--time-basis dialogue` 核对最近问答，按 `--catalog-metadata` 查正文内的改名、工作区切换和日期；`read/search` 提供 `--view dialogue/user/assistant/process/full` 五种语义抽取 |
+| 确认同源摘要、索引或迁移 | `memory locate/list`、`--catalog-metadata` 或 `projects` 保留关联与告警。目录名不能证明归属时保留候选 |
 
-XMemory 按[来源表](../../plugins/xmemory/skills/xmemory/references/sources.md)区分原生记忆、会话正文、元数据和过程产物。跨客户端初始化分页列出每个来源一次，按不重叠的文件批次读取，由一个写入者整合。无需迁移 XMemory 的 Markdown 结构。
+XMemory 按[来源表](../../plugins/xmemory/skills/xmemory/references/sources.md)区分原生记忆、会话正文、元数据和过程产物。Client Readers 负责六端物理格式原地只读、字段归一化与缺口报告；XMemory 负责范围选择、证据分级（区分用户原话、AI 自述与工具结果）、同源合并与唯一写者落盘。跨客户端初始化按单份清单切分不重叠文件批次，子代理仅并行提炼已取回文本，不对同一数据库并发扫库。无需迁移 XMemory 的 Markdown 结构。
 
-## 读取对象和会话正文
+## 读取对象、统一会话字段和抽取视图
 
-`memory` 的对象是客户端原生记忆文件，`sessions` 的对象是会话。两者分别返回 `object_type=memory` 与 `object_type=session`。会话列表提供元数据，读取和检索默认选取用户与助手的正文。作者由 `--role` 筛选，事件类型由 `--kind` 筛选。需要回答和工具证据时可组合 `message tool_call tool_result`，也可单选调用或结果。进度、压缩摘要、附件、代理通信和运行时消息具有单独类型。旧 `--include-tools` 保留原有的宽范围。
+`memory` 的对象是客户端原生记忆文件，`sessions` 的对象是会话。两者分别返回 `object_type=memory` 与 `object_type=session`。会话列表统一区分 `updated_at`（最近活动时间）与 `last_message_at`（最近一次人类发言或 AI 回复正文时间）。抽取可通过 `--view` 直接选择 `user`、`assistant`、`dialogue`、`process`、`full`，或用底层 `--role` 与 `--kind` 组合。缺少原生阶段标记的客户端在同一步骤伴随工具调用时标注 `with_tool_call=true`，保留在 `assistant` 和 `dialogue` 视图。`process` 提取有原生标记的进度、工具事件和代理通信。旧 `--include-tools` 保留原有的宽范围。
 
 ## SQLite 的读取边界
 
 完整 ZCode 会话和 Qoder CN 桌面会话需要原生数据库。使用 `mode=ro`、`query_only` 和同一命令内复用的读事务。SQLite 即使以 `mode=ro` 打开主库也可能尝试创建 WAL，或复用同进程写者的可写 SHM 映射。读取器通过 Python 标准库 ctypes 使用 SQLite 公共 VFS 接口，把打开 WAL、共享内存映射与删除操作限制为只读，原生 VFS 继续处理锁。临时排序在内存完成。
 
-活跃 WAL 依赖已有共享内存索引。索引缺失或所用 SQLite 无法提供所需只读接口时，返回缺口。对于已完成 checkpoint、独立存在的 WAL 模式主库，在普通只读事务要求新建日志时才用 `immutable=1` 读取。返回结果前核对主库代次和旁文件集合，出现变化要求重读。整个流程只访问原件，不在来源或临时目录建立数据库副本。
+非空活跃 WAL 依赖已有共享内存索引；索引缺失或所用 SQLite 无法提供所需只读接口时，返回缺口。对于已完成 checkpoint 的孤立 WAL 模式主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在普通只读事务要求新建日志时用 `immutable=1` 读取，并在返回结果前核对主库代次和旁文件集合，出现变化要求重读。整个流程只访问原件，不在来源或临时目录建立数据库副本。
 
 ## 升级时的调用变化
 

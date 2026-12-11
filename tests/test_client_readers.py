@@ -266,10 +266,10 @@ class ReaderTests(unittest.TestCase):
 
     def test_native_id_title_and_scope(self):
         p = self.write("alias.jsonl", [self.claude(), {"type": "ai-title", "sessionId": "session-demo", "aiTitle": "回滚方案"}])
-        out = self.read("claude", p, "list", "--project", "/work/demo", "--query", "回滚")
+        out = self.read("claude", p, "list", "--catalog-metadata", "--project", "/work/demo", "--query", "回滚")
         self.assertEqual(out["items"][0]["session_id"], "session-demo")
         self.assertEqual(out["items"][0]["title"], "回滚方案")
-        self.assertEqual(self.read("claude", p, "list", "--project", "/work/dem")["items"], [])
+        self.assertEqual(self.read("claude", p, "list", "--catalog-metadata", "--project", "/work/dem")["items"], [])
 
     def test_project_filter_accepts_forward_slashes_in_native_paths(self):
         project = self.root / 'Project'
@@ -304,11 +304,11 @@ class ReaderTests(unittest.TestCase):
         before = (p.read_bytes(), p.stat().st_mtime_ns)
         for client in ("claude", "qodercn"):
             with self.subTest(client=client):
-                listed = self.read(client, p, "list", "--project", "/work/demo")["items"]
+                listed = self.read(client, p, "list", "--catalog-metadata", "--project", "/work/demo")["items"]
                 self.assertEqual(len(listed), 1)
                 self.assertEqual(listed[0]["project"], "/work/other")
                 self.assertEqual(listed[0]["projects"], ["/work/demo", "/work/other"])
-                self.assertEqual(self.read(client, p, "list", "--project", "/work/dem")["items"], [])
+                self.assertEqual(self.read(client, p, "list", "--catalog-metadata", "--project", "/work/dem")["items"], [])
                 # --project 仍选择会话；不静默删去同一会话的其他项目正文。
                 events = self.read(client, p, "read", "--session", "session-demo", "--project", "/work/demo")["items"]
                 self.assertEqual([e["project"] for e in events], ["/work/demo", "/work/other", None])
@@ -331,7 +331,7 @@ class ReaderTests(unittest.TestCase):
             {"type": "turn_context", "payload": {"cwd": "/work/demo/subdir"}},
             {"type": "compacted", "payload": {"message": "压缩摘要"}},
         ])
-        listed = self.read("codex", p, "list", "--project", "/work/other")["items"]
+        listed = self.read("codex", p, "list", "--catalog-metadata", "--project", "/work/other")["items"]
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["projects"], ["/work/demo", "/work/other", "/work/demo/subdir"])
         events = self.read("codex", p, "read", "--session", "turn-demo", "--include-tools")["items"]
@@ -465,18 +465,18 @@ class ReaderTests(unittest.TestCase):
         for flags in (["--query", "good"], ["--project", "/work/good"],
                       ["--since", "2026-10-14"], ["--since", "2026-10-01", "--limit", "1"]):
             with self.subTest(flags=flags):
-                out = self.read("codex", self.root, "list", *flags)
+                out = self.read("codex", self.root, "list", "--catalog-metadata", *flags)
                 self.assertEqual([s["session_id"] for s in out["items"]], ["good"])
                 self.assertEqual(out["warnings"], [])
                 self.assertEqual(out["warnings_outside_filter"], 2)
-        out = self.read("codex", self.root, "list", "--since", "2026-10-01", "--offset", "1", "--limit", "1")
+        out = self.read("codex", self.root, "list", "--catalog-metadata", "--since", "2026-10-01", "--offset", "1", "--limit", "1")
         self.assertEqual([s["session_id"] for s in out["items"]], ["bad"])
         self.assertEqual(len(out["warnings"]), 1)
         self.assertIn("bad.jsonl", out["warnings"][0])
         self.assertEqual(out["warnings_outside_filter"], 1)
         self.assertFalse(out["coverage"]["scan_complete"])
         self.write("unreadable.jsonl", [{"type": "unknown"}])
-        out = self.read("codex", self.root, "list", "--query", "good")
+        out = self.read("codex", self.root, "list", "--catalog-metadata", "--query", "good")
         self.assertTrue(any(w.startswith("source_error:") for w in out["warnings"]))
         self.assertFalse(out["coverage"]["metadata_complete"])
 
@@ -517,7 +517,7 @@ class ReaderTests(unittest.TestCase):
         p = self.write("s.jsonl", [self.claude(text=text),
                                    {"type": "ai-title", "sessionId": "session-demo", "aiTitle": "access_token=fixture-title"}])
         script = ROOT / "plugins/client-readers/skills" / SKILLS["claude"] / "scripts/read.py"
-        for args in (["read", "--session", "session-demo"], ["search", "--query", "password"], ["list"]):
+        for args in (["read", "--session", "session-demo"], ["search", "--query", "password"], ["list", "--catalog-metadata"]):
             with self.subTest(action=args[0]):
                 run = subprocess.run([sys.executable, "-B", str(script), "sessions", *args, "--root", str(p)],
                                      capture_output=True, text=True, encoding='utf-8')
@@ -895,7 +895,7 @@ class ReaderTests(unittest.TestCase):
         rows += [dict(self.claude(text="后" * 20000), uuid=f"after-{i}") for i in range(4)]
         p = self.write("large.jsonl", rows)
         self.assertGreater(p.stat().st_size, 192 * 1024)
-        out = self.read("claude", p, "list", "--query", "中段原生标题")
+        out = self.read("claude", p, "list", "--catalog-metadata", "--query", "中段原生标题")
         self.assertEqual(out["items"][0]["title"], "中段原生标题")
         self.assertTrue(out["items"][0]["metadata_complete"])
         self.assertNotIn("后" * 100, json.dumps(out, ensure_ascii=False))
@@ -908,7 +908,7 @@ class ReaderTests(unittest.TestCase):
         dated = self.read("claude", p, "search", "--query", "最新目标", "--since", "2026-10-08", "--max-chars", "20")
         self.assertEqual(dated["items"], plain["items"])
         self.assertEqual(len(dated["items"]), 1)
-        listed = self.read("claude", p, "list", "--since", "2026-10-08")
+        listed = self.read("claude", p, "list", "--catalog-metadata", "--since", "2026-10-08")
         self.assertEqual(listed["items"][0]["updated_at"], "2026-10-08T12:00:00Z")
 
     def test_xr005_qodercn_invalid_shapes_preserve_good_records(self):
@@ -1295,7 +1295,7 @@ class ReaderTests(unittest.TestCase):
             {"type": "inter_agent_communication_metadata", "payload": {"channel": "board"}},
             {"type": "response_item", "payload": {"type": "message", "id": "u1", "role": "user", "content": [{"type": "input_text", "text": "部署核对"}]}},
         ])
-        out = self.read("codex", p, "list")
+        out = self.read("codex", p, "list", "--catalog-metadata")
         self.assertFalse([w for w in out["warnings"] if w.startswith("unsupported_body")])
         self.assertTrue(out["coverage"]["metadata_complete"])
         self.assertEqual(out["items"][0]["body_format"], "supported")
@@ -1467,7 +1467,9 @@ class AntigravityReaderTests(unittest.TestCase):
                          ("jsonl", f"antigravity:jsonl:{self.TOP}", "部署检查", "native_index"))
         self.assertEqual(item["project"], str(Path("/work/项目")))
         self.assertEqual((item["transcript"], item["id_origin"], item["created_at"]),
-                         ("full", "brain_directory", "2026-11-01T08:00:00Z"))
+                         ("full", "brain_directory", None))
+        verified = self.read("list", "--catalog-metadata")["items"][0]
+        self.assertEqual(verified["created_at"], "2026-11-01T08:00:00Z")
         self.assertEqual(out["warnings"], [])
         self.assertTrue(out["coverage"]["scan_complete"])
         out = self.read("list", "--include-subagents")
@@ -1520,7 +1522,7 @@ class AntigravityReaderTests(unittest.TestCase):
         self.assertIn("unsupported_body:", " ".join(out["warnings"]))
         self.assertFalse(out["coverage"]["scan_complete"])
         self.assertEqual(out["coverage"]["content_status"], "partial")
-        self.assertEqual(self.read("list")["items"][0]["body_format"], "partial")
+        self.assertEqual(self.read("list", "--catalog-metadata")["items"][0]["body_format"], "partial")
         short = "00000000-0000-4000-8000-000000000005"
         self.index((short, "截断", 1, "2026-11-01 09:00:00+00:00", "[]", "", ""))
         self.transcript(short, [self.step(0, "USER_EXPLICIT", "USER_INPUT", content="前半段",

@@ -201,6 +201,20 @@ class PackageTests(unittest.TestCase):
         for path in PLUGIN.rglob("*.md"):
             self.assertNotRegex(path.read_text(encoding='utf-8'), r"(?<![A-Za-z])OM(?![A-Za-z])", str(path))
 
+    def test_client_sources_stay_synced_across_both_plugins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_repo(root)
+            self.assertEqual(check(root), [])
+            sources = root / "plugins/xmemory/skills/xmemory/references/sources.md"
+            original = sources.read_text(encoding="utf-8")
+            sources.write_text(original.replace("read-zcode", "removed-skill"), encoding="utf-8")
+            self.assertTrue(any("missing read-zcode" in error for error in check(root)))
+            sources.write_text(original.replace("cli/memories/projects/", "cli/memories/incorrect/"), encoding="utf-8")
+            self.assertTrue(check(root), "同一个客户端根下的错误子目录必须被识别")
+            sources.write_text(original, encoding="utf-8")
+            self.assertEqual(check(root), [])
+
     def test_build_does_not_overwrite_existing_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             build(ROOT, Path(tmp))

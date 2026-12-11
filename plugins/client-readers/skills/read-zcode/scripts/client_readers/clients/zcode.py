@@ -30,6 +30,8 @@ def content_kind(message, semantics):
                 or origin in ('backgroundResult', 'goalContinuation', 'mailbox', 'synthetic')
                 or (message.get('synthetic') is True and semantics.get('origin') != 'real_user' and origin != 'realUser')):
             return 'system_message'
+        if kind == 'slash_command':
+            return 'user_command'
     return 'message'
 
 
@@ -50,13 +52,32 @@ def sessions(ctx):
         return []
 
 
+def workspace_owners(ctx):
+    path = ctx.root / 'db/db.sqlite'
+    if not path.is_file():
+        return []
+    try:
+        with database(path) as con:
+            names = columns(con, 'session', ['id', 'directory', 'time_created', 'time_updated'])
+            identity = 'workspace_id' if 'workspace_id' in names else 'NULL AS workspace_id'
+            return [(r['directory'], r['workspace_id']) for r in con.execute(
+                'SELECT DISTINCT directory, ' + identity + ' FROM session')
+                if isinstance(r['directory'], str) and r['directory']]
+    except (sqlite3.Error, ReaderError):
+        ctx.warnings.append('session_metadata_unreadable: ' + str(path))
+        return []
+
+
 def locate(ctx):
     owners, bases = {}, {}
-    for row in (() if ctx.file_only else ctx.sessions):
-        for cwd in row['cwds']:
-            name = key(cwd, row.get('workspace_id'))
+    if not ctx.file_only or ctx.resolve_project:
+        pairs = ([(cwd, row.get('workspace_id')) for row in ctx.sessions for cwd in row['cwds']]
+                 if ctx._sessions is not None or getattr(ctx, 'command', None) == 'projects'
+                 else workspace_owners(ctx))
+        for cwd, workspace_id in pairs:
+            name = key(cwd, workspace_id)
             owners.setdefault(name, set()).add(cwd)
-            bases[name] = 'zcode_identity_hash' if (row.get('workspace_id') or '').strip() else 'zcode_path_hash'
+            bases[name] = 'zcode_identity_hash' if (workspace_id or '').strip() else 'zcode_path_hash'
     for cwd in ctx.projects:
         name = key(cwd)
         owners.setdefault(name, set()).add(cwd)

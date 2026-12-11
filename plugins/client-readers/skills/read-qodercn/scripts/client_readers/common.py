@@ -27,9 +27,10 @@ def is_notice(warning):
 
 
 class ReaderError(Exception):
-    def __init__(self, message, warnings=None):
+    def __init__(self, message, warnings=None, *, candidates=None):
         super().__init__(message)
         self.warnings = warnings or []
+        self.candidates = candidates or []
 
 
 def redact(text):
@@ -142,9 +143,9 @@ def parse_iso(value):
     return datetime.fromisoformat(text)
 
 
-def epoch(value):
+def epoch(value, default=0):
     if value is None:
-        return 0
+        return default
     if isinstance(value, (int, float)):
         return value / 1000 if value > 100000000000 else value
     try:
@@ -152,8 +153,8 @@ def epoch(value):
         if d.tzinfo is None:
             d = d.replace(tzinfo=timezone.utc)
         return d.timestamp()
-    except (ValueError, OverflowError):
-        return 0
+    except (ValueError, OverflowError, OSError):
+        return default
 
 
 def fingerprint(path):
@@ -192,26 +193,28 @@ def open_readonly_database(path):
     from . import readonly_vfs
     before = database_files(path)
     wal, shm = (Path(str(path) + suffix) for suffix in ('-wal', '-shm'))
-    if wal in before and shm not in before:
+    empty_wal = wal in before and shm not in before and before[wal][2] == 0
+    if wal in before and shm not in before and not empty_wal:
         raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 缺少已有的 -shm，请在客户端建立索引后重读')
     uri = path.as_uri() + '?mode=ro'
     verify_single_file = False
+    active_wal = wal in before and not empty_wal
     with ExitStack() as stack:
-        if os.name == 'nt' and wal in before:
+        if os.name == 'nt' and active_wal:
             # Windows 原生 VFS 的部分版本用 OPEN_ALWAYS 打开 SHM。在读事务期间保留
             # 一个已存在文件的只读句柄，避免文件消失后被映射入口重新创建。
             try:
                 stack.enter_context(shm.open('rb'))
             except OSError as exc:
                 raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 无法打开已有的 -shm') from exc
-        vfs = readonly_vfs.name(allow_wal=wal in before)
+        vfs = readonly_vfs.name(allow_wal=active_wal)
         probe = readonly_vfs.wal_open_denied.set(False)
         try:
             con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs))
         except sqlite3.OperationalError as exc:
-            # 已 checkpoint 的 WAL 模式主库首次 SELECT 仍会要求创建 WAL。仅在
-            # 原件始终为无日志的单文件时，允许 SQLite 直接读取已落盘的页。
-            if len(before) != 1 or not readonly_vfs.wal_open_denied.get():
+            # 已 checkpoint 的 WAL 模式主库（或 PERSIST_WAL 正常退出留下的 0 字节 -wal）
+            # 首次 SELECT 仍会要求创建 WAL。仅在无未落盘日志时直接读取主库并校验前后代次。
+            if not ((len(before) == 1 or (len(before) == 2 and empty_wal)) and readonly_vfs.wal_open_denied.get()):
                 raise
             if database_files(path) != before:
                 raise sqlite3.OperationalError('source_changed_during_read: 数据库已变化，请重读') from exc
@@ -303,6 +306,50 @@ def zstd_rows(path, warnings):
     except Exception as exc:
         # 后端有各自的解码异常类型；只报告类型与路径，不回显原始输入。
         warnings.append(f"zstd_stream_error: {path}; {type(exc).__name__}")
+
+
+def metadata_rows(path, warnings, *, project_tail=False):
+    """合计最多 32 行、64 KiB。按项目查普通文件时给尾部归属记录预留部分预算。"""
+    from . import runtime
+    tail_bytes = 16 * 1024 if project_tail and path.suffix != '.zst' else 0
+    remaining = 64 * 1024 - tail_bytes
+    try:
+        with (runtime.open_zstd(path) if path.suffix == '.zst' else path.open('rb')) as stream:
+            for _ in range(24 if tail_bytes else 32):
+                if not remaining:
+                    break
+                line = stream.readline(remaining)
+                if not line:
+                    return
+                remaining -= len(line)
+                try:
+                    row = json.loads(line)
+                except (UnicodeError, ValueError):
+                    if not remaining and not line.endswith(b"\n"):
+                        break
+                    warnings.append(f'invalid_header_record: {path}')
+                    continue
+                if isinstance(row, dict):
+                    yield 'head', row
+            warnings.append(f'file_header_limit: {path}; 可用 --catalog-metadata 核对完整记录')
+            if tail_bytes:
+                head_end = stream.tell()
+                end = stream.seek(0, 2)
+                if head_end >= end:
+                    return
+                stream.seek(max(0, end - tail_bytes))
+                # 第一个片段可能从 JSON 字符串中间开始，永远不据它推断归属。
+                tail = stream.read(tail_bytes).splitlines()[1:]
+                for line in reversed(tail[-8:]):
+                    try:
+                        row = json.loads(line)
+                    except (UnicodeError, ValueError):
+                        continue
+                    if isinstance(row, dict):
+                        yield 'tail', row
+    except Exception as exc:
+        # 标准库和可选 zstd 后端的解码异常不同，只返回类型和来源。
+        warnings.append(f'file_header_unavailable: {path}; {type(exc).__name__}')
 
 
 def json_rows(path, warnings):
