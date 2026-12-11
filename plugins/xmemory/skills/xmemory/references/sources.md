@@ -17,7 +17,7 @@
 
 ## 选择会话内容
 
-用户指定原生记忆时，处理 `memory` 的文件或直接读 Markdown。摘要是摘要作者的转述。按近期实际问答筛选会话时用 `sessions list --time-basis dialogue`（按 `last_message_at` 排序筛选，排除仅改标题或后台事件刷新的旧会话）。
+用户指定原生记忆时，处理 `memory` 的文件或直接读 Markdown。摘要是摘要作者的转述。按近期实际问答筛选会话时用 `sessions list --time-basis dialogue`。时间窗口中的 `time_filter_status=match` 可作为已确认命中，`unknown` 留作待核日期。
 
 会话抽取优先使用跨端一致的 `--view`：确认用户真实要求与手动命令用 `--view user`；查看 AI 面向用户的回复用 `--view assistant`；连贯阅读双方问答用 `--view dialogue`；核对工具请求、实际返回和有原生标记的进度用 `--view process`；展开含压缩摘要和上下文注入的全部可见事件用 `--view full`。需要更细组合时再用 `--role` 与 `--kind`。同一步调用工具的无阶段助手正文留在 `assistant` 和 `dialogue`，可通过 `with_tool_call` 与工具记录关联。工具调用只证明发起过请求，实际结果结合状态和返回内容判断。保留角色、类型和来源引用，再决定哪些内容可进入主记忆。
 
@@ -25,7 +25,7 @@
 
 1. 初始化时，每个指定客户端先用 `memory files` 列出已知原生记忆，按 `next_offset` 续页。已知 WorkBuddy 工作区可传 `--project`。需要从历史记录确认或发现工作区时再加 `--resolve-project`，检查候选、告警和缺口。按清单切分互不重叠的文件批次，直读 Markdown 或用单进程 `memory read --path FILE [FILE ...]` 脱敏读取。并行提炼使用已取回的文本，避免多个进程重复查询同一客户端数据库。由一个写入者整合到 XMemory。
 2. 从入口和相关主题读起，按用户范围继续。把同一会话的索引、摘要、正文和过程产物关联起来。仅在结论需要追溯时，按原生 ID 或正文路径补读。未安装读取器且只拿到项目哈希或有损编码名时保留原键，不反猜工作区路径。
-3. 已知 JSONL 或压缩会话用对应技能的 `sessions read --root FILE`，纯数据库会话按 ID 原地只读查询。缺少安全读事务所需的日志或读取能力时记录具体缺口。禁止为读取而复制客户端数据库、WAL、SHM 或整份来源文件。
+3. 已知 JSONL 或压缩会话用对应技能的 `sessions read --root FILE`，纯数据库会话按 ID 原地只读查询。遇到 `ambiguous_session` 时用 `sessions list --session ID` 列出候选，再按范围用 `--root FILE` 核对各段。缺少安全读事务所需的日志或读取能力时记录具体缺口。禁止为读取而复制客户端数据库、WAL、SHM 或整份来源文件。
 4. 按实际安装的 `read-codex`、`read-claude`、`read-zcode`、`read-qodercn`、`read-workbuddy` 或 `read-antigravity` 技能查看命令。旧版本或缺少读取器时，普通文件仍可用宿主直接处理，专有格式按支持情况报告。
 
 原生摘要可以作为输入，保留适用条件；与原始会话同源时合并使用，不为每个载体再写一份摘要。摘要不足以支持关键结论时才补读原件。

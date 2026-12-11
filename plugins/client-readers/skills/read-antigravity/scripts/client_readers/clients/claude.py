@@ -35,6 +35,19 @@ def encode(path):
     return re.sub(r'[^A-Za-z0-9]', '-', path)
 
 
+def project_directory_candidate(name, projects):
+    """编码有损，仅用于缩小候选；实际归属仍核对原生 cwd。"""
+    for project in projects:
+        path = Path(project).expanduser()
+        for alias in (path, path.resolve()):
+            if alias == Path(alias.anchor):
+                return True
+            key = encode(str(alias)).casefold()
+            if name.casefold() == key or name.casefold().startswith(key + '-'):
+                return True
+    return False
+
+
 def sessions(ctx):
     return json_sessions(ctx, ctx.root / 'projects')
 
@@ -57,15 +70,21 @@ def project_stores(ctx, layout):
     scoped = ctx.client == 'claude' and not for_projects
     need_owners = not ctx.file_only or ctx.resolve_project
     directories = {} if scoped or not need_owners else owners_by_directory(ctx)
-    target = getattr(ctx, 'memory_target', None) if scoped else None
+    target = getattr(ctx, 'memory_target', None)
+    targets = (getattr(ctx, 'memory_targets', []) or ([target] if target else [])) if scoped else []
     paths = ctx.store_directories(root, '*/memory')
     result = []
     for path in paths:
         name = path.parent.name
-        selected = target is None or target == path.resolve() or target.is_relative_to(path.resolve())
+        if scoped and ctx.file_only and ctx.projects and not targets and not project_directory_candidate(name, ctx.projects):
+            continue
+        resolved = path.resolve()
+        selected = not targets or any(t.is_relative_to(resolved) for t in targets)
         if not selected:
             key = inode(path)
-            selected = key is not None and any(inode(parent) == key for parent in (target, *target.parents))
+            selected = key is not None and any(inode(parent) == key for t in targets for parent in (t, *t.parents))
+        if ctx.file_only and not selected:
+            continue
         if scoped and selected and need_owners:
             directory = str(path.parent)
             if directory not in ctx._directory_sessions:

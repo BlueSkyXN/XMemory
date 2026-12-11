@@ -3,6 +3,7 @@
 正文以 transcript_full.jsonl 为准；只有截断版 transcript.jsonl 时降级读取并报告缺口。
 conversations/<id>.db 的步骤是无公开 schema 的 protobuf，不解析。未发现原生记忆存储。
 """
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import time
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ..common import ReaderError, columns, database, epoch, iso, json_rows
+from ..common import ReaderError, columns, database, epoch, iso, json_rows, metadata_rows
 from ..sessions import event, fast_activity_list, project_matches, record_dialogue_time, summary
 
 INDEX = 'conversation_summaries.db'
@@ -152,7 +153,7 @@ def record_kind(row):
     return 'body'
 
 
-def session_summary(directory, path, meta, warnings, file_only=False, *, activity_only=False):
+def session_summary(directory, path, meta, warnings, file_only=False, *, activity_only=False, need_creation=False):
     sid = directory.name
     meta_warnings = []
     projects = workspace_paths(meta.get('workspace_uris'), f'{INDEX}#{sid}', meta_warnings) if meta else []
@@ -176,6 +177,13 @@ def session_summary(directory, path, meta, warnings, file_only=False, *, activit
         result.update(metadata_scan='native_index' if meta else 'directory', body_format='not_checked',
                       updated_at=iso(stamp) if indexed else iso(path.stat().st_mtime),
                       updated_basis='native' if indexed else 'file_mtime', dialogue_time_status='not_checked')
+        if need_creation:
+            with closing(metadata_rows(path, meta_warnings)) as rows:
+                for _, row in rows:
+                    if epoch(row.get('created_at'), None) is not None:
+                        result.update(created_at=iso(row['created_at']), created_basis='first_visible_record')
+                        break
+            result['metadata_complete'] = result['metadata_complete'] and not meta_warnings
         warnings.extend(meta_warnings)
         return result
     result['dialogue_time_status'] = 'no_dialogue'
@@ -270,7 +278,8 @@ def catalogue(args, warnings, source_warnings=None):
         if indexed and row is None:
             local.append(f'index_entry_missing: {directory.name}; 标题、项目与父会话未知')
         try:
-            item = session_summary(directory, path, row, local, file_only, activity_only=fast_activity_list(args))
+            item = session_summary(directory, path, row, local, file_only, activity_only=fast_activity_list(args),
+                                   need_creation=args.until is not None)
         except (OSError, ValueError, ReaderError) as exc:
             warnings.extend(local)
             warnings.append(f'source_error: {path}: {exc}')

@@ -24,7 +24,7 @@ read.py doctor [--candidates]
 
 `memory files` 仅枚举已知目录的记忆文件，不打开任何 Markdown 正文，返回 `path`、`store`、`role`、`size`、`mtime`、`project`、`candidates`、`store_status`，支持分页。默认 `metadata_scope=file`，不访问会话历史或数据库；显式加 `--resolve-project` 或传 `--project`（Codex 全局记忆按文件头部归属项目，仍需 `memory list --project`）时为 `metadata_scope=store`，仅计算目录级项目归属（例如 ZCode 只执行去重工作区查询），仍不读取 Markdown 正文或迁移账本。仅在显式 `--include-backups` 时列备份。WorkBuddy 的外部工作区可传 `--project`、已知记忆目录或 `--resolve-project`；未给范围时只列用户目录并提示补充范围。
 
-`memory read --path FILE [FILE ...]` 按输入顺序校验全部路径的 store 边界与角色，然后只打开当页的 Markdown。已知路径的 `coverage.total_items` 计入整批，续页携带相同路径与返回的 `next_offset`。按项目读取 Codex 会话摘要时，在文件所在页核对头部 cwd。`--section` 与 `--text-offset` 仅用于单文件分段展开。`memory search --store DIR --query TEXT` 在选定目录按角色逐份检查正文，按实际命中分页。省略 store 的检索会枚举已知目录。纯文件读取返回 `metadata_scope=file`，解析目录归属时为 `store`。两者都保留文件自身的 SHA256、frontmatter、原生会话线索及其自带的归属。此范围的 `indexed`、`migrated` 为 null，`duplicate_of`、`same_session_as` 为空数组，尚未计算跨文件关系。读取时文件被替换或变更会报告 `source_changed_during_read` 并丢弃该次正文。
+`memory read --path FILE [FILE ...]` 按输入顺序校验全部路径的 store 边界与角色，然后只打开当页的 Markdown。已知路径的 `coverage.total_items` 计入整批，续页携带相同路径与返回的 `next_offset`。按项目读取 Codex 会话摘要时，在文件所在页核对头部 cwd。`--section` 与 `--text-offset` 仅用于单文件分段展开。`memory search --store DIR --query TEXT` 在选定目录按角色逐份检查正文，按实际命中分页。`memory search --project` 对按目录归属的客户端先限定工作区，再读符合条件的 Markdown。Codex 的全局摘要按文件头部归属项目，按项目检索仍需编目。Claude Code 多路径读取只核对这些文件所在目录的会话归属。省略 store 的检索会枚举已知目录。纯文件读取返回 `metadata_scope=file`，解析目录归属时为 `store`。两者都保留文件自身的 SHA256、frontmatter、原生会话线索及其自带的归属。此范围的 `indexed`、`migrated` 为 null，`duplicate_of`、`same_session_as` 为空数组，尚未计算跨文件关系。读取时文件被替换或变更会报告 `source_changed_during_read` 并丢弃该次正文。
 
 需要跨文件查重、索引链接关系、Codex 文件级项目归属或迁移记录时，使用 `locate/list`，或在 `read/search` 加 `--catalog-metadata`。下表的会话扫描与范围外告警描述编目模式。
 

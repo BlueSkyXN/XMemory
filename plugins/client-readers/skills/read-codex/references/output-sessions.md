@@ -8,6 +8,8 @@
 
 `coverage.source_scope=specified_file` 指选定文件，`targeted_session` 指已定位的会话。要检查改名副本、其他来源中的相同 ID 或索引字段，使用 `--catalog-metadata`。Codex 从 `session_index.jsonl` 取标题，活动目录可从已有的线程表取原生工作区及时间。纯标题查询命中文件索引时无需打开线程库。定向读取正文无需标题索引。
 
+Codex 的分段文件以 `<线程 UUID>_<段 UUID>.jsonl[.zst]` 结尾。原生线程索引确认当前段后，普通活动列表每个线程占一项，`segment_sources` 给出各段路径。`sessions list --session ID` 按来源列出分段，`indexed_current` 标记索引指向的段。按 ID 读或搜遇到多个来源会返回 `ambiguous_session` 和 `candidates`，用 `--root FILE` 选择要展开的原件。完整编目和问答时间按各段的留存记录核对。
+
 ## 统一会话元数据与双层时间
 
 `sessions list` 只列会话元数据，六个客户端统一输出以下核心字段：
@@ -17,13 +19,13 @@
 | `project`、`projects` | 会话关联的主工作区（或最后已知目录）及当前读取范围内已知的工作区列表；未知时为 `null` 与 `[]` |
 | `session_id`、`session_ref` | 客户端原生会话 ID，以及带来源载体的唯一引用 `<client>:<variant>:<id>` |
 | `title`、`title_origin` | 客户端原生保存的标题及来源（`native`、`native_index`、`custom-title`、`ai-title`）；无标题为 `null` |
-| `created_at`、`created_basis` | 会话创建时间及依据（原生头信息为 `native`，仅由存留记录推算为 `earliest_visible_record`） |
+| `created_at`、`created_basis` | 会话创建时间及依据。原生值为 `native`，有界文件头的首个有效记录时间为 `first_visible_record`，完整流的最早记录时间为 `earliest_visible_record` |
 | `updated_at` | 最近活动时间，`updated_basis` 标明 `native`、`title_index`、`record_time` 或文件 `file_mtime` |
 | `last_message_at` | 最近问答时间：最后一次人类真实发言（`user` 的 `message`/`user_command`）或可见助手正文（`assistant` 的 `message`）的时间；无可见问答时间时为 `null` |
 
-普通 `list` 按活动时间排序。ZCode 和 Qoder CN 桌面版直接查询会话表，SQL 在扫描限额前按项目路径边界和删除状态筛选。Antigravity CLI 使用会话索引，并检查正文文件是否存在。Codex 匹配原生索引与 rollout 文件名。无可用索引的 JSONL 从文件属性定位，普通翻页仅核对当页文件首行（最多 64 KiB）。按项目、标题或 ID 筛选时可能需要在扫描限额内检查候选首行。文件中段的标题与工作区可通过 `--catalog-metadata` 完整核对。普通列表的 `body_format=not_checked`（文件来源）和 `dialogue_time_status=not_checked` 表示尚未核查正文。
+普通 `list` 按活动时间排序。ZCode 和 Qoder CN 桌面版直接查询会话表，SQL 在扫描限额前按项目路径边界和删除状态筛选。Antigravity CLI 使用会话索引，并检查正文文件是否存在。Codex 匹配原生索引与 rollout 文件名。无可用索引的 JSONL 从文件属性定位，普通翻页按需读取当页文件开头，最多 32 行、总计 64 KiB 解压后数据。身份、工作区和创建时间齐全即停止。按项目查 Claude、Qoder CLI、WorkBuddy 的普通 JSONL 时，48 KiB 用于最多 24 行文件头，另外 16 KiB 可检查末尾 8 行。仅采用与已核实会话 ID 一致的尾部 cwd，尾部时间不参与创建时间推算。Claude Code 原生项目目录按工作区编码缩小候选，再用记录中的 cwd 核对。按项目、标题或 ID 筛选时可能需核对多份候选文件的开头。文件中段的标题与工作区可通过 `--catalog-metadata` 完整核对。普通列表的 `body_format=not_checked`（文件来源）和 `dialogue_time_status=not_checked` 表示尚未核查正文。
 
-`--time-basis activity` 的起点按最近活动判断，终点按已知创建时间判断，用于找活动跨度与窗口相交的会话。按最后一次问答筛选用 `--time-basis dialogue`，它从原件核对人类和助手的可见正文，同样支持起止时间。工具、进度、标题和摘要不计问答。核对后的 `dialogue_time_status` 为 `known`、`no_dialogue`（已确认无问答）或 `unknown`（缺时间或记录不全）。时间未定的候选保留，`last_message_at=null`，以 `coverage.unknown_dialogue_times` 计数，问答时间列表同时报告缺口。原生创建时间优先，只有缺少原生值才从留存记录推算。
+`--time-basis activity` 的起点按最近活动判断，终点按已知创建时间判断，用于找活动跨度与窗口相交的会话。按最后一次问答筛选用 `--time-basis dialogue`，它从原件核对人类和助手的可见正文，同样支持起止时间。工具、进度、标题和摘要不计问答。核对后的 `dialogue_time_status` 为 `known`、`no_dialogue`（已确认无问答）或 `unknown`（缺时间或记录不全）。时间未定的候选保留，`last_message_at=null`，以 `coverage.unknown_dialogue_times` 计数，问答时间列表同时报告缺口。原生创建时间优先，只有缺少原生值才从留存记录推算。指定活动截止时间但索引缺少创建时间时，Antigravity CLI 也按同一预算读 transcript 开头。时间筛选中，已确认命中的条目为 `time_filter_status=match`，无法判定的条目标为 `unknown` 并排在其后。`coverage.unknown_creation_times` 统计无法核对活动截止日期的候选，此时 `scan_complete=false`。
 
 ## 选择抽取视图、作者与事件
 
@@ -45,7 +47,7 @@
 
 `coverage.view` 记录本次视图名称（列表为 `session_metadata`，预设抽取为对应 `--view` 名，未指定任何筛选时为 `messages_only`，显式底层筛选为 `selected_events`）；`coverage.event_kinds`、`coverage.role` 和 `coverage.time_basis` 记录生效范围。筛选先于工具参数和返回值的序列化、关键词匹配、分页与精确展开。混存于同一原件的记录仍需解析结构；解析缺口随覆盖信息报告。Markdown 逐条标出角色和事件类型。
 
-Codex 按原生来源标记区分用户输入和宿主注入，按 `phase=commentary/final_answer` 区分进度与回答。缺少原生阶段的助手文本保留为 `message`，在 `assistant` 和 `dialogue` 中可见。可确认同一步调用工具时带 `with_tool_call=true`，只说明伴随关系。`process` 收录已经识别的 `commentary`、`tool_call`、`tool_result`、`agent_message`。隐藏推理不输出。
+Codex 按原生来源标记区分用户输入和宿主注入，按 `phase=commentary/final_answer` 区分进度与回答。缺少原生阶段的助手文本保留为 `message`，在 `assistant` 和 `dialogue` 中可见。可确认同一步调用工具时带 `with_tool_call=true`，只说明伴随关系。Claude Code 按同一原生 `message.id` 关联分行保存的助手文本和工具调用。WorkBuddy 优先按 `providerData` 中的请求 ID、消息 ID 和可用的步骤号关联，缺少这组字段时使用相同的原生记录 ID。相邻行或单独的父记录指针不足以确定伴随关系。`process` 收录已经识别的 `commentary`、`tool_call`、`tool_result`、`agent_message`。隐藏推理不输出。
 
 ## 返回信息
 

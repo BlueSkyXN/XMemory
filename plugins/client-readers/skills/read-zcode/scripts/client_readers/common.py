@@ -27,9 +27,10 @@ def is_notice(warning):
 
 
 class ReaderError(Exception):
-    def __init__(self, message, warnings=None):
+    def __init__(self, message, warnings=None, *, candidates=None):
         super().__init__(message)
         self.warnings = warnings or []
+        self.candidates = candidates or []
 
 
 def redact(text):
@@ -305,6 +306,50 @@ def zstd_rows(path, warnings):
     except Exception as exc:
         # 后端有各自的解码异常类型；只报告类型与路径，不回显原始输入。
         warnings.append(f"zstd_stream_error: {path}; {type(exc).__name__}")
+
+
+def metadata_rows(path, warnings, *, project_tail=False):
+    """合计最多 32 行、64 KiB。按项目查普通文件时给尾部归属记录预留部分预算。"""
+    from . import runtime
+    tail_bytes = 16 * 1024 if project_tail and path.suffix != '.zst' else 0
+    remaining = 64 * 1024 - tail_bytes
+    try:
+        with (runtime.open_zstd(path) if path.suffix == '.zst' else path.open('rb')) as stream:
+            for _ in range(24 if tail_bytes else 32):
+                if not remaining:
+                    break
+                line = stream.readline(remaining)
+                if not line:
+                    return
+                remaining -= len(line)
+                try:
+                    row = json.loads(line)
+                except (UnicodeError, ValueError):
+                    if not remaining and not line.endswith(b"\n"):
+                        break
+                    warnings.append(f'invalid_header_record: {path}')
+                    continue
+                if isinstance(row, dict):
+                    yield 'head', row
+            warnings.append(f'file_header_limit: {path}; 可用 --catalog-metadata 核对完整记录')
+            if tail_bytes:
+                head_end = stream.tell()
+                end = stream.seek(0, 2)
+                if head_end >= end:
+                    return
+                stream.seek(max(0, end - tail_bytes))
+                # 第一个片段可能从 JSON 字符串中间开始，永远不据它推断归属。
+                tail = stream.read(tail_bytes).splitlines()[1:]
+                for line in reversed(tail[-8:]):
+                    try:
+                        row = json.loads(line)
+                    except (UnicodeError, ValueError):
+                        continue
+                    if isinstance(row, dict):
+                        yield 'tail', row
+    except Exception as exc:
+        # 标准库和可选 zstd 后端的解码异常不同，只返回类型和来源。
+        warnings.append(f'file_header_unavailable: {path}; {type(exc).__name__}')
 
 
 def json_rows(path, warnings):

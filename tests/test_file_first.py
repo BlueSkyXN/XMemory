@@ -552,3 +552,239 @@ class FileFirstTests(MemoryFixture):
         self.assertEqual([e['text'] for e in run('--view', 'dialogue')['items']], ['/check', 'Before', 'After'])
         self.assertTrue(all(e['with_tool_call'] for e in run('--view', 'assistant')['items']))
         self.assertEqual([e['kind'] for e in run('--view', 'process')['items']], ['tool_call', 'tool_result'])
+
+    def test_native_preambles_supply_project_and_creation_before_time_filter(self):
+        stamp = '2026-12-01T08:00:00Z'
+        for client in ('claude', 'qodercn', 'workbuddy'):
+            with self.subTest(client=client):
+                header = ([dict(type='session-meta', sessionId='s', timestamp=stamp)] if client == 'workbuddy'
+                          else [dict(type='mode', sessionId='s', mode='default'),
+                                dict(type='session-owner', sessionId='s'), dict(type='ai-title', sessionId='s', aiTitle='Maple')])
+                row = (dict(type='message', role='user', content='hello', id='u') if client == 'workbuddy'
+                       else dict(type='user', message={'role': 'user', 'content': 'hello'}, uuid='u'))
+                path = self.jsonl(client + '/s.jsonl', [*header, dict(row, sessionId='s', cwd='/workspace/Maple', timestamp=stamp)])
+                def listing(*flags):
+                    return sessions.run(client, sessions.parser(client).parse_args(['list', '--root', str(path), *flags]))
+                item = listing('--project', '/workspace/Maple')['items'][0]
+                self.assertEqual((item['session_id'], item['project'], item['created_at']), ('s', '/workspace/Maple', stamp))
+                self.assertEqual(listing('--until', '2020-01-01')['items'], [])
+                self.assertEqual(len(listing('--until', stamp)['items']), 1)
+
+    def test_bounded_header_leaves_unknown_until_visible(self):
+        for rows in ([dict(type='mode', sessionId='s')] * 50,
+                     [dict(type='mode', sessionId='s', padding='x' * 70000)]):
+            path = self.jsonl('s.jsonl', [dict(type='mode', sessionId='s'), *rows,
+                dict(type='user', sessionId='s', timestamp='2026-12-01', cwd='/workspace', message={'content': 'hello'})])
+            out = sessions.run('claude', sessions.parser('claude').parse_args(['list', '--root', str(path), '--until', '2020-01-01']))
+            self.assertEqual(out['coverage']['unknown_creation_times'], 1)
+            self.assertEqual(out['items'][0]['time_filter_status'], 'unknown')
+            self.assertFalse(out['coverage']['scan_complete'])
+            self.assertTrue(any('creation_time_unknown' in w for w in out['warnings']))
+
+    def test_antigravity_until_checks_start_or_reports_unknown(self):
+        from client_readers.clients import antigravity
+        root = self.home / 'ag-until'
+        root.mkdir()
+        ids = [f'00000000-0000-4000-8000-{n:012d}' for n in range(3)]
+        with closing(sqlite3.connect(root / antigravity.INDEX)) as db, db:
+            db.execute('CREATE TABLE conversation_summaries(conversation_id,title,workspace_uris,last_modified_time,parent_conversation_id)')
+            for sid, stamp in zip(ids, ['2019-01-01', '2026-01-01', None]):
+                db.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,NULL)', (sid, 'Test', '[]', '2026-12-01'))
+                self.jsonl(root / 'brain' / sid / '.system_generated/logs/transcript_full.jsonl',
+                           [dict(step_index=0, source='USER_EXPLICIT', type='USER_INPUT', content='hi', created_at=stamp)])
+        out = sessions.run('antigravity', sessions.parser('antigravity').parse_args(['list', '--root', str(root), '--until', '2020-01-01']))
+        self.assertEqual([(s['session_id'], s['time_filter_status']) for s in out['items']],
+                         [(ids[0], 'match'), (ids[2], 'unknown')])
+        self.assertEqual(out['coverage']['unknown_creation_times'], 1)
+        self.assertFalse(out['coverage']['scan_complete'])
+
+    def test_segmented_codex_uses_thread_index_and_requires_an_explicit_source(self):
+        root = self.home / '.codex'
+        (root / 'archived_sessions').mkdir(parents=True)
+        thread = '00000000-0000-4000-8000-000000000001'
+        part = '00000000-0000-4000-8000-000000000002'
+        stem = f'rollout-2026-12-01T10-00-00-{thread}'
+        old = self.put(root / 'sessions' / (stem + '.jsonl.zst'), 'must stay closed during lookup')
+        active = self.jsonl(root / 'sessions' / (stem + '_' + part + '.jsonl'), [
+            dict(type='session_meta', payload=dict(id=thread, timestamp='2026-12-01', cwd='/work/Maple')),
+            dict(type='response_item', payload=dict(type='message', role='user', content='new segment'))])
+        self.jsonl(root / 'session_index.jsonl', [dict(id=thread, thread_name='Maple')])
+        with closing(sqlite3.connect(root / 'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads(id,title,rollout_path,cwd,created_at,updated_at)')
+            db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                       (thread, 'Maple', str(active), '/work/Maple', '2026-12-01', '2026-12-02'))
+        def run(action, *flags):
+            return sessions.run('codex', sessions.parser('codex').parse_args([action, '--root', str(root), *flags]))
+        with mock.patch.object(sessions.runtime, 'open_zstd', side_effect=AssertionError('unrelated decompression')) as decode:
+            out = run('list', '--project', '/work/Maple', '--max-sessions', '1')
+            self.assertEqual([s['session_id'] for s in out['items']], [thread])
+            self.assertFalse(any(w.startswith('session_scan_limit') for w in out['warnings']))
+            self.assertEqual(set(out['items'][0]['segment_sources']), {str(old.resolve()), str(active.resolve())})
+            self.assertEqual(run('list', '--until', '2020-01-01')['items'], [])
+            candidates = run('list', '--session', thread, '--max-sessions', '1')['items']
+            self.assertEqual({s['source'] for s in candidates}, {str(old.resolve()), str(active.resolve())})
+            for action, flags in [('read', []), ('search', ['--query', 'new'])]:
+                with self.assertRaisesRegex(sessions.ReaderError, 'ambiguous_session') as error:
+                    run(action, '--session', thread, '--max-sessions', '1', *flags)
+                self.assertEqual(set(error.exception.candidates), {str(old.resolve()), str(active.resolve())})
+            decode.assert_not_called()
+        args = sessions.parser('codex').parse_args(['read', '--session', thread, '--root', str(active)])
+        out = sessions.run('codex', args)
+        self.assertEqual([e['text'] for e in out['items']], ['new segment'])
+
+    def test_request_envelopes_and_attachment_references_keep_dialogue_dates(self):
+        stamp = '2026-12-01T00:00:00Z'
+        rows = {
+            'claude': [
+                dict(type='api-request-blob', sessionId='s', hash='example',
+                     message={'role': 'assistant', 'content': 'request copy'}),
+                dict(type='user', sessionId='s', message={'content': 'visible'}, timestamp=stamp)],
+            'codex': [
+                dict(type='session_meta', payload={'id': 's'}),
+                dict(type='response_item', payload={'type': 'additional_tools', 'role': 'developer', 'tools': []}),
+                dict(type='response_item', payload={'type': 'message', 'role': 'user', 'content': 'visible'},
+                     timestamp=stamp)],
+            'workbuddy': [
+                dict(type='message', role='user', sessionId='s', timestamp=stamp, content=[
+                    {'type': 'text', 'text': 'visible'},
+                    {'type': 'image_blob_ref', 'blob_id': 'img', 'blob_path': 'private.bin'}])]}
+        for client, records in rows.items():
+            with self.subTest(client=client):
+                path = self.jsonl(client + '.jsonl', records)
+                parser = sessions.parser(client)
+                args = parser.parse_args(['list', '--root', str(path), '--time-basis', 'dialogue'])
+                self.assertEqual(sessions.run(client, args)['items'][0]['last_message_at'], stamp)
+                args = parser.parse_args(['read', '--root', str(path), '--view', 'full'])
+                events = sessions.run(client, args)['items']
+                expected = ['message', 'attachment'] if client == 'workbuddy' else ['message']
+                self.assertEqual([e['kind'] for e in events], expected)
+                self.assertNotIn('private.bin', json.dumps(events))
+
+    def test_native_message_keys_link_tool_calls_across_rows_and_pages(self):
+        def text(value):
+            return [{'type': 'text', 'text': value}]
+
+        def claude(message_id, content, row):
+            return dict(type='assistant', sessionId='s', uuid=f'row-{row}',
+                        message={'id': message_id, 'role': 'assistant', 'content': content})
+
+        def buddy(kind, row, step, **fields):
+            return dict(type=kind, sessionId='s', id=f'row-{row}',
+                        providerData={'conversationRequestId': 'req', 'messageId': 'a', 'stepSeq': step}, **fields)
+
+        tool = [{'type': 'tool_use', 'id': 'c1', 'name': 'check', 'input': {}}]
+        examples = {
+            'claude': [claude('a', text('first'), 1), claude('b', text('unrelated'), 2),
+                       claude('a', tool, 3), claude('a', text('last'), 4)],
+            'workbuddy': [buddy('message', 1, 1, role='assistant', content=text('first')),
+                          buddy('message', 2, 2, role='assistant', content=text('unrelated')),
+                          buddy('function_call', 3, 1, parentId='row-2', callId='c1', name='check', arguments='{}'),
+                          buddy('message', 4, 1, role='assistant', content=text('last'))]}
+        for client, rows in examples.items():
+            with self.subTest(client=client):
+                path = self.jsonl(client + '.jsonl', rows)
+
+                def read(*flags):
+                    args = sessions.parser(client).parse_args(['read', '--root', str(path), *flags])
+                    return sessions.run(client, args)['items']
+
+                first = read('--view', 'assistant', '--limit', '1')[0]
+                self.assertTrue(first['with_tool_call'])
+                self.assertEqual([(e['text'], e.get('with_tool_call', False)) for e in read('--view', 'assistant')],
+                                 [('first', True), ('unrelated', False), ('last', True)])
+                self.assertEqual([e['kind'] for e in read('--view', 'process')], ['tool_call'])
+                self.assertTrue(read('--view', 'assistant', '--record', first['record_ref'])[0]['with_tool_call'])
+
+    def test_memory_project_search_and_batch_read_do_not_open_unrelated_sources(self):
+        from client_readers.clients import claude, zcode
+        other = self.project.parent / 'Other'
+        other.mkdir()
+        self.zdb([('s', str(self.project), None), ('o', str(other), None)])
+        for client in ('claude', 'zcode'):
+            with self.subTest(client=client):
+                def folder(cwd):
+                    if client == 'claude':
+                        return self.session('claude', cwd)
+                    return Path('.zcode/cli/memories/projects') / zcode.key(str(cwd)) / 'memory'
+
+                here = folder(self.project)
+                one = self.put(here / 'one.md', 'needle')
+                two = self.put(here / 'two.md', 'needle')
+                self.put(folder(other) / 'other.md', 'needle')
+                with mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opened:
+                    found = self.run_memory(client, 'search', '--project', self.project, '--query', 'needle')
+                self.assertEqual({e['path'] for e in found['items']}, {str(one), str(two)})
+                self.assertEqual({c.args[0] for c in opened.call_args_list if c.args[0].suffix == '.md'}, {one, two})
+                if client == 'claude':
+                    with mock.patch.object(claude, 'json_sessions', wraps=claude.json_sessions) as scanned:
+                        self.run_memory(client, 'read', '--project', self.project, '--path', one, two)
+                    self.assertEqual([c.args[1] for c in scanned.call_args_list], [one.parent.parent])
+
+    def test_header_budget_and_early_stop_are_measured_on_the_input_stream(self):
+        import io
+        from contextlib import closing
+        from client_readers.common import metadata_rows
+
+        class Measured(io.BytesIO):
+            def readline(self, n=-1):
+                line = super().readline(n)
+                sizes.append(len(line))
+                return line
+
+        path = self.home / 'sample.jsonl'
+        row = dict(type='user', sessionId='s', cwd='/workspace', timestamp='2026-01-01', message={'content': 'hi'})
+        ready = json.dumps(row).encode() + b'\n'
+        for data, max_lines, max_bytes in [(b'{}\n' * 100, 32, 96), (b'x' * (100 * 1024), 1, 64 * 1024)]:
+            sizes = []
+            warnings = []
+            with mock.patch.object(Path, 'open', return_value=Measured(data)), closing(metadata_rows(path, warnings)) as rows:
+                list(rows)
+            self.assertEqual((len(sizes), sum(sizes)), (max_lines, max_bytes))
+            self.assertTrue(any(w.startswith('file_header_limit') for w in warnings))
+        item = dict(client='claude', source=str(path), created_at=None, project=None)
+        sizes = []
+        with mock.patch.object(Path, 'open', return_value=Measured(ready + b'x' * 100000)):
+            sessions.read_metadata_header(item, [])
+        self.assertEqual(sizes, [len(ready)])
+
+    def test_claude_directory_filter_checks_native_cwd_before_counting_matches(self):
+        from client_readers.clients.claude import encode
+        root = self.home / '.claude/projects'
+        wanted = '/work/A.B'
+        for cwd, sid in [(wanted, 'yes'), ('/work/A-B', 'collision'), (wanted + '/child', 'child'), ('/other', 'elsewhere')]:
+            self.jsonl(root / encode(cwd) / (sid + '.jsonl'), [
+                dict(type='mode', mode='default', sessionId=sid),
+                dict(type='user', sessionId=sid, cwd=cwd, timestamp='2026-10-01', message={'content': 'hi'})])
+        with mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opened:
+            args = sessions.parser('claude').parse_args(['list', '--root', str(root), '--project', wanted])
+            output = sessions.run('claude', args)
+        self.assertEqual({s['session_id'] for s in output['items']}, {'yes', 'child'})
+        self.assertNotIn('elsewhere.jsonl', [c.args[0].name for c in opened.call_args_list])
+
+    def test_oversized_preamble_uses_only_verified_tail_cwd_and_never_tail_creation_time(self):
+        import io
+
+        class Measured(io.BytesIO):
+            def readline(self, n=-1):
+                data = super().readline(n)
+                sizes.append(len(data))
+                return data
+
+            def read(self, n=-1):
+                data = super().read(n)
+                sizes.append(len(data))
+                return data
+
+        for tail_id, expected in [('s', '/work/Maple'), ('different', None)]:
+            rows = [dict(type='mode', sessionId='s'),
+                    dict(type='api-request-blob', sessionId='s', message={'content': 'x' * 100000}),
+                    dict(type='assistant', sessionId=tail_id, cwd='/work/Maple', timestamp='2026-12-10')]
+            raw = b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+            sizes = []
+            item = dict(client='claude', source=str(self.home / 's.jsonl'), created_at=None, project=None)
+            with mock.patch.object(Path, 'open', return_value=Measured(raw)) as opened:
+                sessions.read_metadata_header(item, [], lookup_project=True)
+            opened.assert_called_once()
+            self.assertLessEqual(sum(sizes), 64 * 1024)
+            self.assertEqual(item['project'], expected)
+            self.assertIsNone(item['created_at'])

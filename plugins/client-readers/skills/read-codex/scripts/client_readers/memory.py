@@ -492,7 +492,7 @@ def _normalized_paths(raw):
 def run(ctx, args):
     ctx.command = 'memory'
     ctx.file_only = (args.action == 'files' or (not args.catalog_metadata and
-                     (args.action == 'read' or (args.action == 'search' and (not ctx.projects or ctx.client == 'workbuddy')))))
+                     (args.action == 'read' or (args.action == 'search' and (not ctx.projects or ctx.client != 'codex')))))
     if args.action == 'files' and ctx.projects and ctx.client == 'codex':
         raise ReaderError('project_metadata_required: Codex 全局记忆按文件头部归属项目，请用 memory list --project')
     ctx.resolve_project = ctx.file_only and (bool(getattr(args, 'resolve_project', False)) or

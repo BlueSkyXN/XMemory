@@ -66,7 +66,7 @@ python3 -B "$reader_script" sessions list --query "导出"
 python3 -B "$reader_script" sessions list --root "/absolute/path/to/rollout.jsonl"
 ```
 
-`list` 统一返回工作区（`project`/`projects`）、会话 ID 与引用（`session_id`/`session_ref`）、原生标题（`title`）、创建时间（`created_at`/`created_basis`）、最近活动时间（`updated_at`）与最近问答时间（`last_message_at`）。普通活动列表优先使用索引、会话表或文件属性，缺索引时只核对所需文件的首行。`--time-basis dialogue` 核对正文后按最近一次人类发言或 AI 回复排序与筛选。需要正文内的改名、跨工作区或完整元数据时加 `--catalog-metadata`。`list --query` 匹配标题或 ID，正文检索使用 `search`。把 `SESSION_REF` 替换为列表返回的完整 `session_ref`：
+`list` 统一返回工作区（`project`/`projects`）、会话 ID 与引用（`session_id`/`session_ref`）、原生标题（`title`）、创建时间（`created_at`/`created_basis`）、最近活动时间（`updated_at`）与最近问答时间（`last_message_at`）。普通活动列表优先使用索引、会话表或文件属性，缺索引时按需核对文件元数据，每个文件最多 32 行、64 KiB。按项目查普通 JSONL 时可在同一预算内用尾部记录核对工作区。`--time-basis dialogue` 核对正文后按最近一次人类发言或 AI 回复排序与筛选。需要正文内的改名、跨工作区或完整元数据时加 `--catalog-metadata`。`list --query` 匹配标题或 ID，正文检索使用 `search`。把 `SESSION_REF` 替换为列表返回的完整 `session_ref`：
 
 ```bash
 python3 -B "$reader_script" sessions read --session "SESSION_REF" --view dialogue --limit 40
@@ -79,7 +79,7 @@ python3 -B "$reader_script" sessions search --session "SESSION_REF" --kind tool_
 
 会话优先使用 `--view` 选择统一语义视图：`dialogue`（问答正文）、`user`（人类发言与手动命令）、`assistant`（AI 回复）、`process`（进度说明、工具请求与返回、代理消息）、`full`（完整可见记录）。缺少原生阶段的助手文本保留在 `assistant` 和 `dialogue`。同一步调用工具时标记 `with_tool_call=true`。`process` 取有原生标记的进度、工具和代理事件。为兼容旧命令，未传视图和筛选时只取 `message`，显式 `dialogue` 还包含手动命令。可通过 `--role` 与 `--kind` 组合精确筛选。旧 `--include-tools` 保留兼容行为。原生记忆使用 `memory` 子命令，其中的 `--role` 选文件用途。
 
-异地来源的后续调用继续携带同样的 `--root`。目录型子代理来源可用 `--include-subagents` 纳入。
+Codex 多段会话用 `sessions list --session ID` 查看各段，再用 `--root FILE` 选择正文。异地来源的后续调用继续携带同样的 `--root`。目录型子代理来源可用 `--include-subagents` 纳入。
 
 按北京时间查询某一天时，显式写出时区与含边界的结束时刻；以下日期为示例：
 
