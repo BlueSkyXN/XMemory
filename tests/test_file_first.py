@@ -1,6 +1,7 @@
 """文件优先入口与数据库只读边界的合成回归。"""
 from contextlib import ExitStack, closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from unittest import mock
@@ -11,6 +12,104 @@ from client_readers.clients import Context
 
 
 class FileFirstTests(MemoryFixture):
+    def test_codex_activity_rechecks_only_stale_index_candidates(self):
+        root = self.home / '.codex'
+        (root / 'archived_sessions').mkdir(parents=True)
+        old, recent = '2026-01-01T00:00:00Z', '2026-03-10T10:00:00Z'
+        paths = {}
+        with closing(sqlite3.connect(root / 'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads(id, title, rollout_path, cwd, created_at, updated_at)')
+            for sid in ('continued', 'title', 'current', 'old', 'uncertain'):
+                path = root / 'sessions' / f'rollout-{sid}.jsonl'
+                rows = [dict(type='session_meta', timestamp=old, payload=dict(id=sid, cwd='/work/Maple'))]
+                if sid in ('continued', 'current'):
+                    rows.append(dict(type='response_item', timestamp=recent, payload=dict(
+                        type='message', role='user', content='continued')))
+                if sid == 'uncertain':
+                    rows.append(dict(type='event_msg', padding='x' * 70000))
+                paths[sid] = self.jsonl(path, rows)
+                modified = sessions.epoch(old if sid in ('old', 'title') else recent)
+                os.utime(path, (modified, modified))
+                db.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                           (sid, sid, str(path.resolve()), '/work/Maple', old, recent if sid == 'current' else old))
+        self.jsonl(root / 'session_index.jsonl', [dict(id='title', thread_name='renamed', updated_at=recent)])
+        original = Path.open
+        with mock.patch.object(Path, 'open', autospec=True, side_effect=original) as opened:
+            result = sessions.run('codex', sessions.parser('codex').parse_args(
+                ['list', '--root', str(root), '--since', '2026-03-01']))
+        items = {s['session_id']: s for s in result['items']}
+        self.assertEqual(set(items), {'continued', 'current', 'title', 'uncertain'})
+        self.assertEqual(items['continued']['updated_at'], recent)
+        self.assertEqual(items['continued']['updated_basis'], 'record_time')
+        self.assertEqual(items['title']['updated_basis'], 'title_index')
+        self.assertEqual(items['uncertain']['time_filter_status'], 'unknown')
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertTrue(any('activity_time_unknown' in w for w in result['warnings']))
+        self.assertEqual({c.args[0] for c in opened.call_args_list if c.args[0].name.startswith('rollout-')},
+                         {paths[x].resolve() for x in ('continued', 'uncertain')})
+
+    def test_stale_compressed_rollout_is_unknown_without_full_decompression(self):
+        root = self.home / '.codex'
+        (root / 'archived_sessions').mkdir(parents=True)
+        path = self.put(root / 'sessions/rollout-cold.jsonl.zst', 'do not open')
+        stamp = sessions.epoch('2026-03-10')
+        os.utime(path, (stamp, stamp))
+        self.jsonl(root / 'session_index.jsonl', [dict(id='cold', thread_name='Maple')])
+        with closing(sqlite3.connect(root / 'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads(id, rollout_path, created_at, updated_at)')
+            db.execute("INSERT INTO threads VALUES('cold', ?, '2026-01-01', '2026-01-01')", (str(path.resolve()),))
+        with mock.patch.object(sessions.runtime, 'open_zstd', side_effect=AssertionError('decompressed')):
+            result = sessions.run('codex', sessions.parser('codex').parse_args(
+                ['list', '--root', str(root), '--since', '2026-03-01']))
+        self.assertEqual([(i['session_id'], i['time_filter_status']) for i in result['items']], [('cold', 'unknown')])
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertTrue(any('activity_time_unknown' in w for w in result['warnings']))
+
+    def test_sqlite_window_prioritizes_candidates_but_checks_actual_messages(self):
+        for client in ('zcode', 'qodercn'):
+            path = self.home / (client + '.sqlite')
+            zcode = client == 'zcode'
+            table = 'session' if zcode else 'chat_sessions'
+            with closing(sqlite3.connect(path)) as db, db:
+                if zcode:
+                    db.executescript('CREATE TABLE session(id,title,directory,time_created,time_updated);'
+                                     'CREATE TABLE message(id,session_id,data,time_created);'
+                                     'CREATE TABLE part(id,message_id,session_id,data,time_created);')
+                else:
+                    db.executescript('CREATE TABLE chat_sessions(session_id,title,cwd,created_at,updated_at);'
+                                     'CREATE TABLE chat_session_messages(session_id,message_id,sequence,payload_json,created_at);')
+                db.executemany(f"INSERT INTO {table} VALUES(?, 'Maple', '/sample', ?, ?)",
+                               [(f'new-{n}', '2026-04-01', '2026-04-02') for n in range(201)] +
+                               [('old', '2026-03-01', '2026-03-10'), ('continued', '2026-03-01', '2026-03-20'),
+                                ('inherited', '2026-05-01', '2026-05-02')])
+                for sid, days in [('old', [10]), ('continued', [10, 20]), ('inherited', [10])]:
+                    for day in days:
+                        mid, stamp = sid + str(day), f'2026-03-{day}T10:00:00Z'
+                        if zcode:
+                            db.execute('INSERT INTO message VALUES(?,?,?,?)', (mid, sid, '{"role":"user"}', stamp))
+                            db.execute('INSERT INTO part VALUES(?,?,?,?,?)',
+                                       ('p' + mid, mid, sid, '{"type":"text","text":"maple"}', stamp))
+                        else:
+                            db.execute('INSERT INTO chat_session_messages VALUES(?,?,?,?,?)',
+                                       (sid, mid, day, '{"role":"user","text":"maple"}', stamp))
+
+            def run(action, *options):
+                return sessions.run(client, sessions.parser(client).parse_args(
+                    [action, '--root', str(path), '--since', '2026-03-08', '--until', '2026-03-14', *options]))
+
+            for action, options, expected in [('list', ['--time-basis', 'dialogue'], {'old'}),
+                                              ('search', ['--query', 'maple'], {'old', 'continued'})]:
+                with self.subTest(client=client, action=action):
+                    limited = run(action, *options, '--max-sessions', '2')
+                    self.assertEqual({s['session_id'] for s in limited['items']}, expected)
+                    self.assertFalse(limited['coverage']['scan_complete'])
+                    self.assertTrue(any('session_scan_limit' in w for w in limited['warnings']))
+                    complete = run(action, *options, '--max-sessions', '204')
+                    self.assertEqual({s['session_id'] for s in complete['items']}, expected | {'inherited'})
+                    self.assertTrue(complete['coverage']['scan_complete'])
+            events = run('read', '--session', 'continued', '--view', 'dialogue')
+            self.assertEqual([e['timestamp'] for e in events['items']], ['2026-03-10T10:00:00Z'])
+
     def test_memory_inventory_reads_no_bodies_and_read_opens_only_target(self):
         samples = {'claude': '.claude/projects/Maple/memory',
                    'zcode': '.zcode/cli/memories/projects/project-abcdef/memory',
@@ -148,6 +247,105 @@ class FileFirstTests(MemoryFixture):
                 self.fail('incomplete source returned a connection')
         self.assertFalse(Path(str(path) + '-shm').exists())
 
+    def test_offline_wal_damaged_frame_never_claims_complete_history(self):
+        live = self.home / 'live.sqlite'
+        archive = self.home / 'db.sqlite'
+        wal = self.home / 'db.sqlite-wal'
+        with closing(sqlite3.connect(live)) as writer:
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute('CREATE TABLE session(id TEXT PRIMARY KEY,title,directory,time_created,time_updated)')
+            writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            for n in (1, 2):
+                writer.execute("INSERT INTO session VALUES(?, 'Maple', '/sample', 1, 2)", (str(n),))
+                writer.commit()
+            archive.write_bytes(live.read_bytes())
+            data = (self.home / 'live.sqlite-wal').read_bytes()
+        frame_size = int.from_bytes(data[8:12], 'big') + 24
+        self.assertGreaterEqual(len(data), 32 + 2 * frame_size)
+
+        def read(raw):
+            wal.write_bytes(raw)
+            before = self.snapshot()
+            result = sessions.run('zcode', sessions.parser('zcode').parse_args(['list', '--root', str(archive)]))
+            self.assertEqual(self.snapshot(), before)
+            return result
+
+        self.assertEqual(len(read(data)['items']), 2)
+        for damage in ('partial', 'short', 'last', 'middle', 'salt'):
+            with self.subTest(damage=damage):
+                bad = bytearray(data)
+                if damage == 'partial':
+                    bad.pop()
+                elif damage == 'short':
+                    del bad[67:]
+                else:
+                    bad[{'last': -1, 'middle': 32 + frame_size + 64, 'salt': 32 + 12}[damage]] ^= 1
+                result = read(bad)
+                self.assertFalse(result['coverage']['scan_complete'])
+                self.assertTrue(any('sqlite_wal_incomplete' in w for w in result['warnings']))
+                if damage in ('partial', 'last'):
+                    self.assertEqual([s['session_id'] for s in result['items']], ['1'])
+
+    def test_offline_wal_after_spill_rollback_retains_verified_commits(self):
+        live = self.home / 'live.sqlite'
+        archive = self.home / 'db.sqlite'
+        with closing(sqlite3.connect(live)) as writer:
+            writer.execute('PRAGMA page_size=1024')
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute('PRAGMA wal_autocheckpoint=0')
+            writer.execute('PRAGMA cache_size=6')
+            writer.execute('PRAGMA cache_spill=6')
+            writer.execute('CREATE TABLE session(id,title,directory,time_created,time_updated)')
+            writer.execute("INSERT INTO session VALUES('first','A','/sample',1,1)")
+            writer.commit()
+            wal = self.home / 'live.sqlite-wal'
+            before = wal.stat().st_size
+            writer.executemany("INSERT INTO session VALUES(?,zeroblob(5000),'/sample',1,1)", [(n,) for n in range(60)])
+            self.assertGreater(wal.stat().st_size, before)
+            writer.rollback()
+            writer.execute("INSERT INTO session VALUES('second','B','/sample',2,2)")
+            writer.commit()
+            archive.write_bytes(live.read_bytes())
+            (self.home / 'db.sqlite-wal').write_bytes(wal.read_bytes())
+        result = sessions.run('zcode', sessions.parser('zcode').parse_args(['list', '--root', str(archive)]))
+        self.assertEqual([s['session_id'] for s in result['items']], ['second', 'first'])
+        if result['warnings']:
+            self.assertIn('sqlite_wal_incomplete', result['warnings'][0])
+            self.assertFalse(result['coverage']['scan_complete'])
+
+    def test_detached_wal_reuse_ignores_old_generation_and_live_skips_validation(self):
+        from client_readers import common
+        live = self.home / 'live.sqlite'
+        archive = self.home / 'archive.sqlite'
+        wal = self.home / 'live.sqlite-wal'
+        with closing(sqlite3.connect(live)) as writer:
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute('PRAGMA wal_autocheckpoint=0')
+            writer.execute('PRAGMA journal_size_limit=-1')
+            writer.execute('CREATE TABLE sample(n,body)')
+            writer.execute('INSERT INTO sample VALUES(1,zeroblob(65536))')
+            writer.commit()
+            old = wal.read_bytes()
+            self.assertEqual(writer.execute('PRAGMA wal_checkpoint(RESTART)').fetchone()[0], 0)
+            writer.execute('INSERT INTO sample VALUES(2,NULL)')
+            writer.commit()
+            current = wal.read_bytes()
+            self.assertNotEqual(old[16:24], current[16:24])
+            frame_size = int.from_bytes(current[8:12], 'big') + 24
+            # 从帧头核对代次，平台可能按 journal_size_limit 缩短复用后的文件。
+            previous = next(p for p in range(32, len(current), frame_size) if current[p+8:p+16] == old[16:24])
+            self.assertGreater(previous, 32)
+            with mock.patch.object(common, 'check_detached_wal', side_effect=AssertionError('checked live WAL')), \
+                    common.database(live) as con:
+                self.assertEqual(con.execute('SELECT count(*) FROM sample').fetchone()[0], 2)
+            archive.write_bytes(live.read_bytes())
+        for raw in (current, current[:previous + 24]):
+            (self.home / 'archive.sqlite-wal').write_bytes(raw)
+            before = self.snapshot()
+            with common.database(archive) as con:
+                self.assertEqual(con.execute('SELECT sum(n) FROM sample').fetchone()[0], 3)
+            self.assertEqual(self.snapshot(), before)
+
     def test_read_detached_committed_wal_without_creating_files(self):
         from client_readers.common import database
         live = self.home / 'live.sqlite'
@@ -224,6 +422,62 @@ class FileFirstTests(MemoryFixture):
                 limited = listing('--until', '2025-01-02', '--max-sessions', '1')
                 self.assertEqual([item['session_id'] for item in limited['items']], ['archived'])
                 self.assertTrue(any('session_scan_limit' in w for w in limited['warnings']))
+
+    def test_file_inventory_jsonl_resolves_owners_once_across_pages(self):
+        from client_readers.clients import claude
+        folder = self.session('claude')
+        for number in range(81):
+            self.put(folder / f'{number:03}.md', 'unopened')
+        for flags in (['--resolve-project'], ['--project', self.project]):
+            with self.subTest(flags=flags):
+                with mock.patch.object(claude, 'json_sessions', wraps=claude.json_sessions) as scan, \
+                        mock.patch.object(memory, 'read_file_bytes', side_effect=AssertionError('opened body')):
+                    pages = list(self.run_memory('claude', 'files', '--format', 'jsonl', *flags))
+                    self.assertEqual(scan.call_count, 1)
+                self.assertEqual([len(d['items']) for d in pages], [40, 40, 1])
+                self.assertEqual([d['next_offset'] for d in pages], [40, 80, None])
+                self.assertEqual([d['coverage']['scan_complete'] for d in pages], [False, False, True])
+                self.assertEqual(len({i['path'] for d in pages for i in d['items']}), 81)
+                self.assertTrue(all(i['project']['path'] == str(self.project) for d in pages for i in d['items']))
+                for offset, expected in zip((0, 40, 80), pages):
+                    self.assertEqual(self.run_memory('claude', 'files', '--offset', offset, *flags), expected)
+        tail = list(self.run_memory('claude', 'files', '--format', 'jsonl', '--offset', 80, '--limit', 1))
+        self.assertEqual([len(d['items']) for d in tail], [1])
+        empty = list(self.run_memory('claude', 'files', '--format', 'jsonl', '--role', 'index'))
+        self.assertEqual([d['items'] for d in empty], [[]])
+
+    def test_fences_respect_length_indent_and_closing_suffix(self):
+        for fence in ('````', '~~~~'):
+            with self.subTest(fence=fence):
+                section = ('# First\n  ' + fence + 'markdown\n' + fence[:3] + '\n# Short\n' +
+                           fence + 'example\n# Suffix\n    ' + fence + '\n# Indented\n' +
+                           fence + fence[0] + '  \nTail\n')
+                note = self.put('.zcode/cli/memories/projects/maple/memory/test.md', section + '# Second\nOutside\n')
+                pages = list(self.run_memory('zcode', 'read', '--path', note, '--format', 'jsonl',
+                                             '--section', 0, '--outline', '--max-chars', 7))
+                items = [p['items'][0] for p in pages]
+                self.assertEqual(''.join(i['text'] for i in items), section)
+                self.assertEqual([h['title'] for h in items[0]['outline']], ['First', 'Second'])
+                self.assertIsNone(items[-1]['next_text_offset'])
+                self.assertEqual(self.run_memory('zcode', 'read', '--path', note, '--section', 1)['items'][0]['text'],
+                                 '# Second\nOutside\n')
+
+    def test_memory_jsonl_emits_heavy_metadata_only_on_first_page(self):
+        content = '---\nname: Maple\n---\n' + ''.join(f'## Heading {n}\nBody\n' for n in range(80))
+        note = self.put('.zcode/cli/memories/projects/maple/memory/test.md', content)
+        with mock.patch.object(memory, 'redact', wraps=memory.redact) as redact:
+            pages = list(self.run_memory('zcode', 'read', '--path', note, '--format', 'jsonl',
+                                         '--outline', '--max-chars', 100))
+        self.assertEqual(redact.call_count, 1)
+        items = [p['items'][0] for p in pages]
+        self.assertEqual(len(items[0]['outline']), 80)
+        self.assertEqual(items[0]['frontmatter'], {'name': 'Maple'})
+        self.assertEqual(''.join(i['text'] for i in items), content)
+        self.assertGreater(len(items), 10)
+        for item in items[1:]:
+            self.assertFalse({'outline', 'frontmatter', 'duplicate_of', 'same_session_as'} & item.keys())
+            for key in ('path', 'source_ref', 'sha256', 'text_chars', 'section_end'):
+                self.assertEqual(item[key], items[0][key])
 
     def test_memory_jsonl_pages_use_one_read_and_one_redacted_snapshot(self):
         from contextlib import redirect_stdout

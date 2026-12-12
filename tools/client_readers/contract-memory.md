@@ -6,7 +6,7 @@ Python 3.9+；只读本机，不联网、不调用模型、不写客户端、缓
 
 ```text
 read.py projects [--since DATE] [--project PATH ...]
-read.py memory files [--store PATH | --project PATH ...] [--resolve-project] [--role ROLE ...]
+read.py memory files [--store PATH | --project PATH ...] [--resolve-project] [--role ROLE ...] [--format jsonl]
 read.py memory locate [--project PATH ...]
 read.py memory list (--store PATH | --project PATH) [--role ROLE ...] [--outline]
 read.py memory read --path FILE [FILE ...] [--section N | --text-offset N] [--max-chars N] [--catalog-metadata]
@@ -29,7 +29,9 @@ read.py doctor [--candidates]
 
 需要跨文件查重、索引链接关系、Codex 文件级项目归属或迁移记录时，使用 `locate/list`，或在 `read/search` 加 `--catalog-metadata`。下表的会话扫描与范围外告警描述编目模式。
 
-连续读取单个长文件用 `memory read --path FILE --format jsonl`。每行是一个 JSON 页，`--max-chars` 控制每页字符数。一次调用对同一份原件计算 SHA256、解析元数据并脱敏，随后按需输出各页。指定 `--section` 时在章节结尾停止，指定 `--text-offset` 时从该位置输出到文件结尾。下游可读够即关闭管道。单独启动一次数字偏移查询会重新校验当时的完整文件。
+连续取清单用 `memory files --format jsonl`。一次枚举后从 `--offset` 起逐行输出，每行至多 `--limit` 项，空清单也输出一页。需要目录归属时加 `--resolve-project`，同一进程只解析一次。Claude Code、Qoder CN 和 WorkBuddy 的归属解析可能需要遍历会话记录。每页检查告警，读到 `next_offset=null` 结束。单独重启命令会重新枚举。
+
+连续读取单个长文件用 `memory read --path FILE --format jsonl`，每行是一个 JSON 页，`--max-chars` 控制每页字符数。文件模式一次读取完整原件，计算 SHA256、解析元数据并脱敏。首项提供完整文件元数据，后续项只带 `path`、`role`、`source_ref`、`sha256`、正文和长度、偏移、截断及章节边界。指定 `--section` 时在章节结尾停止，围栏内的标题不分章。指定 `--text-offset` 时从该位置读到文件结尾。读到 `next_text_offset=null` 即到本次范围末尾，也可提前关闭管道。单独启动数字偏移查询会重新校验当时的完整文件。
 
 ## 共同信封
 

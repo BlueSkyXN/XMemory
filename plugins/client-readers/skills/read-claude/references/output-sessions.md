@@ -27,6 +27,10 @@ Codex 的分段文件以 `<线程 UUID>_<段 UUID>.jsonl[.zst]` 结尾。原生�
 
 `--time-basis activity` 的起点按最近活动判断，终点按已知创建时间判断，用于找活动跨度与窗口相交的会话。按最后一次问答筛选用 `--time-basis dialogue`，它从原件核对人类和助手的可见正文，同样支持起止时间。工具、进度、标题和摘要不计问答。核对后的 `dialogue_time_status` 为 `known`、`no_dialogue`（已确认无问答）或 `unknown`（缺时间或记录不全）。时间未定的候选保留，`last_message_at=null`，以 `coverage.unknown_dialogue_times` 计数，问答时间列表同时报告缺口。原生创建时间优先，只有缺少原生值才从留存记录推算。指定活动截止时间但索引缺少创建时间时，Antigravity CLI 也按同一预算读 transcript 开头。时间筛选中，已确认命中的条目为 `time_filter_status=match`，无法判定的条目标为 `unknown` 并排在其后。`coverage.unknown_creation_times` 统计无法核对活动截止日期的候选，此时 `scan_complete=false`。
 
+Codex 会话列表比较线程索引与标题更新时间。按 `--since` 查活动时，若索引过旧而原件可能有续聊，在候选预算内核对普通 JSONL 末尾至多 64 KiB、32 行。能核实新时间时采用记录时间。压缩原件或尾部无法核实时保留时间未知的候选，报告 `activity_time_unknown`，可用 `--catalog-metadata` 逐条核对。
+
+查一段时间内发生过的问答，先用 `list --time-basis activity` 选取跨度相交和时间未知的候选，再用 `read --view dialogue` 带相同起止时间逐条核对。之后继续聊过的会话，其最后问答可能已在窗口外。ZCode 与 Qoder CN 桌面版在带时间条件的 `search` 和 `list --time-basis dialogue` 中优先检查跨度相交、时间未知的会话。其他会话仍可能含继承的消息，预算允许时继续检查。出现 `session_scan_limit` 时，缩小来源或提高 `--max-sessions` 后重新查询，单独增加 `--offset` 只能翻阅已检查的结果。
+
 ## 选择抽取视图、作者与事件
 
 读取与检索的信封为 `object_type=session`。原生记忆使用独立的 `memory` 命令，信封为 `object_type=memory`，其中的 `role` 表示记忆文件用途。
@@ -88,9 +92,10 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 
 ## 活文件与格式边界
 
-- JSONL 按打开时文件长度逐行核对元数据、原生身份和正文形状，不再采用头尾采样；中段标题和跨越旧采样窗口的长消息时间均参与检查。逐条处理，不缓存整段历史正文，也不将全历史正文输出给模型。单条超过 8 MiB、末尾不完整或读取期间变化时报告缺口；不完整元数据不用于按时间排除整个会话，正文查询按逐条时间筛选。`snapshot` 是原件指纹，后续 JSONL 分页可传 `--snapshot`；文件变化则重新定位，不假装分页稳定。
+- 完整编目、问答时间核对和正文查询逐行读取 JSONL，检查元数据、原生身份和正文形状。普通活动列表按前述预算读取元数据。单条超过 8 MiB、末尾不完整或读取期间变化时，逐行读取会报告缺口。正文查询按逐条时间筛选。`snapshot` 是原件指纹，后续 JSONL 分页可传 `--snapshot`，文件变化则重新定位。
 - Codex `local_thread_store_compression` 会把冷 rollout 从 `.jsonl` 改写为 `.jsonl.zst`。同目录同主干两份同时存在时视作同一来源，优先明文，恢复后追加内容也可见；不同主干的相同 ID 仍不合并。`compressed_twin: <压缩文件>; 优先读取 <明文>` 只附在 list 当前页返回、或 read/search 实际读取的会话上。它是提示类前缀，计算 `metadata_complete`、`scan_complete`、`content_status` 和 list 的 `warnings_outside_filter` 时排除。解压依次使用已有 compression.zstd、backports.zstd、支持 `read_across_frames=True` 的 zstandard、PATH 上 zstd、常见安装前缀 zstd；全部缺失才报 zstd_missing 与未读数量，脚本不安装依赖。`byte` 偏移基于解压后字节流，重放需按序解压。`token_usage_record`、`world_state`、`inter_agent_communication_metadata` 为遥测/状态信封，按元数据处理。
-- 数据库原地只读。SQLite 原生事务固定本次查询视图，现有 WAL 中的已提交记录可见。文件接口禁止创建或删除来源与日志，查询临时表使用内存。已 checkpoint 且没有旁文件的孤立主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在读取前后核对文件代次与旁文件集合无变化后返回；若发生变化，丢弃结果并报 `source_changed_during_read`。离线归档需要来自同一时点的主库和 WAL。非空 WAL 缺少 `-shm` 时，先校验日志头，由 SQLite 在连接私有内存中恢复到最后一次提交，并在返回时复核来源代次。日志头校验失败、遇到锁或运行时无法读取时报告缺口。一次会话命令对同库复用一个事务，跨页重新定位。
+- 数据库原地只读。SQLite 原生事务固定本次查询视图，现有 WAL 中的已提交记录可见。文件接口禁止创建或删除来源与日志，查询临时表使用内存。已 checkpoint 且没有旁文件的孤立主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在读取前后核对文件代次与旁文件集合。若发生变化，丢弃结果并报 `source_changed_during_read`。一次会话命令对同库复用一个事务，跨页重新定位。
+- 离线归档需要来自同一时点的主库和 WAL。非空 WAL 缺少 `-shm` 时，先校验日志头和当前代帧的滚动校验和，再由 SQLite 在内存中恢复已提交记录，返回前复核来源代次。无效日志头会阻止读取。帧截断、校验失败或代次不明时，会话查询仅返回 SQLite 可恢复的内容，同时报告 `sqlite_wal_incomplete` 和 `scan_complete=false`。回滚残留也可能触发此提示。校验只能检查现存字节，归档缺少整个提交或主库与日志取自不同时点时，仍需核对原件。
 - SQLite 消息、内容块和需要使用的嵌套结构逐项检查；异常记录带来源位置警告，能继续时保留其余正常内容。无法继续时返回包含 `error` 和 `warnings` 的 JSON。Qoder `parts` 按原数组顺序输出文字与工具；缺少相应投影时才使用顶层 `text`／`tools`，回退文字位于 parts 前，回退工具位于 parts 后，不声称恢复了未保存的交错顺序。
 - `coverage`、`warnings`、`has_more` 必须一起解释。来源不存在、格式不支持、尾部未完成、扫描上限、截断和未读工具结果都不是“历史上没有”。
 - 只支持格式说明中已核实的来源。Qoder CN 旧 IDE 的专有数据库与其他未适配客户端，不借相似路径冒充支持。

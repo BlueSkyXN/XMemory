@@ -22,7 +22,8 @@ def parser(client):
         command.add_argument('--offset', type=sessions.nonnegative, default=0)
         command.add_argument('--limit', type=sessions.positive, default=40)
         formats = ('json', 'markdown', 'jsonl') if name == 'memory' else ('json', 'markdown')
-        command.add_argument('--format', choices=formats, default='json')
+        command.add_argument('--format', choices=formats, default='json',
+                             help='jsonl 按行连续输出文件清单或单篇正文的各页' if name == 'memory' else None)
         if name == 'projects':
             command.add_argument('--since', type=sessions.date_arg)
         else:

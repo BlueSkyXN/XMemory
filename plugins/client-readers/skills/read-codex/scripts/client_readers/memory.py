@@ -143,15 +143,15 @@ def outline(text):
     """字符偏移基于完整遮蔽后的文本；代码围栏内的 # 不算标题。"""
     result, offset, fence = [], 0, None
     for line in text.splitlines(keepends=True):
-        stripped = line.lstrip()
-        marker = re.match(r'(`{3,}|~{3,})', stripped)
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)', line.rstrip('\r\n'))
         if marker:
-            if fence is None:
-                fence = marker[1][0]
-            elif marker[1][0] == fence:
+            token, suffix = marker.groups()
+            if fence is None and (token[0] == '~' or '`' not in suffix):
+                fence = token
+            elif fence and token.startswith(fence) and not suffix.strip(' \t'):
                 fence = None
         elif fence is None:
-            match = re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line.rstrip('\r\n'))
+            match = re.match(r'^ {0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$', line.rstrip('\r\n'))
             if match:
                 result.append(dict(section=len(result), level=len(match[1]), title=match[2], text_offset=offset))
         offset += len(line)
@@ -481,7 +481,17 @@ def read_files(ctx, args):
             ctx.warnings.extend(store_warnings)
     if args.action == 'search':
         return render_files(ctx, args, entries)
+    if getattr(args, 'format', 'json') == 'jsonl':
+        return inventory_pages(ctx, entries, args.offset, args.limit)
     return envelope(ctx, args.action, entries, args.offset, args.limit)
+
+
+def inventory_pages(ctx, entries, offset, limit):
+    """同一清单沿用一次定位和归属解析结果。空清单也输出一页，保留告警。"""
+    while offset is not None:
+        page = envelope(ctx, 'files', entries, offset, limit)
+        yield page
+        offset = page['next_offset']
 
 
 def _normalized_paths(raw):
@@ -499,8 +509,8 @@ def run(ctx, args):
                                               (bool(ctx.projects) and ctx.client != 'workbuddy'))
     ctx.include_recent_injection = args.action == 'locate'
     ctx.memory_targets = _normalized_paths(args.path) if args.action == 'read' else []
-    if getattr(args, 'format', 'json') == 'jsonl' and len(ctx.memory_targets) != 1:
-        raise ReaderError('single_path_required: JSONL 正文流使用 memory read --path 指定一个文件')
+    if getattr(args, 'format', 'json') == 'jsonl' and args.action != 'files' and len(ctx.memory_targets) != 1:
+        raise ReaderError('single_path_required: JSONL 支持 memory files 或 memory read --path 单个文件')
     if args.action == 'read':
         if len(ctx.memory_targets) > 1 and (args.section is not None or args.text_offset):
             raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
@@ -567,7 +577,9 @@ def render_files(ctx, args, selected):
         try:
             if ctx.file_only:
                 raw = read_file_bytes(entry)
-                text = redact(describe_file(ctx, entry['_file_store'], entry, raw, args.outline))
+                text = redact(describe_file(ctx, entry['_file_store'], entry, raw, False))
+                if args.outline:
+                    entry['outline'] = outline(text)
                 if reading and ctx.projects and ctx.client == 'codex' and not selected_project(entry, ctx.projects):
                     raise ReaderError('not_in_store: 记忆文件未归属所选项目')
             else:
@@ -595,7 +607,7 @@ def render_files(ctx, args, selected):
                 continue
             start = max(0, pos - args.max_chars // 3)
         if args.section is not None:
-            headings = outline(text)
+            headings = entry['outline'] if ctx.file_only and args.outline else outline(text)
             if args.section >= len(headings):
                 raise ReaderError('section_not_found')
             start = headings[args.section]['text_offset']
@@ -623,10 +635,14 @@ def text_pages(first, text, width):
         return
     item = first['items'][0]
     start = item.get('next_text_offset')
+    if start is None:
+        return
+    # 保留每页的原件身份和偏移。目录、文件头、查重关系只随第一页传输。
+    source = {key: item[key] for key in ('path', 'role', 'source_ref', 'sha256', 'text_chars', 'section_end')}
     while start is not None:
         end = item['section_end']
         stop = min(start + width, end)
         following = stop if stop < end else None
-        page = dict(item, text=text[start:stop], text_offset=start, next_text_offset=following, truncated=True)
+        page = dict(source, text=text[start:stop], text_offset=start, next_text_offset=following, truncated=True)
         yield dict(first, items=[page])
         start = following

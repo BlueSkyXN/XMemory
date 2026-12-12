@@ -346,22 +346,28 @@ def sqlite_summaries(client, path, args, warnings):
             field = f"replace({cwd}, '/', char(92))" if os.name == 'nt' else cwd
             where.append(f'({field} = ? COLLATE BINARY OR instr({field}, ?) = 1)')
             params.extend((wanted, wanted + os.sep))
-        order = f'{updated} DESC, {sid}'
+        order = f'{updated} DESC, {sid} DESC'
         if args.action == 'list' and args.query:
             # SQLite 的内建 lower 只折叠 ASCII。与 JSONL 的标题和 ID 查找使用同一 Unicode 语义。
             con.create_function('reader_casefold', 1, lambda value: '' if value is None else str(value).casefold())
             where.append(f'(instr(reader_casefold(title), ?) > 0 OR instr(reader_casefold({sid}), ?) > 0)')
             params.extend([args.query.casefold()] * 2)
-        if args.action == 'list' and args.time_basis == 'activity' and (args.since is not None or args.until is not None):
+        if args.action != 'read' and (args.since is not None or args.until is not None):
             con.create_function('reader_epoch', 1, lambda value: epoch(value, None))
-            known = []
+            overlap, known = [], []
             for column, op, bound in ((updated, '>=', args.since), (created, '<=', args.until)):
                 if bound is not None:
-                    # 时间缺失的候选仍交给 select() 标明覆盖缺口。
-                    where.append(f'coalesce(reader_epoch({column}) {op} ?, 1)')
+                    overlap.append(f'reader_epoch({column}) {op} ?')
                     params.append(bound)
                     known.append(f'reader_epoch({column}) IS NOT NULL')
+            possible = f'coalesce(({" AND ".join(overlap)}), 1)'
             order = f'({" AND ".join(known)}) DESC, reader_epoch({updated}) DESC, {sid} DESC'
+            if args.action == 'list' and args.time_basis == 'activity':
+                where.append(possible)
+            else:
+                # 继承的消息可能早于会话创建，活动索引也可能滞后。优先核对相交和未知
+                # 的会话，其余仍参与扫描并计入限额，实际命中由正文时间决定。
+                order = f'{possible} DESC, {order}'
         condition = ' WHERE ' + ' AND '.join(where) if where else ''
         rows = con.execute(f'SELECT {", ".join(fields)} FROM {table}{condition} '
                            f'ORDER BY {order} LIMIT ?', (*params, args.max_sessions + 1))
@@ -484,8 +490,8 @@ def file_metadata(client, path, index, *, thread_metadata=False):
     if updated is None:
         updated = iso(path.stat().st_mtime)
         basis = 'file_mtime'
-        if epoch(meta.get('title_updated_at')) > epoch(updated):
-            updated, basis = meta['title_updated_at'], 'title_index'
+    if meta.get('title_updated_at') is not None and epoch(meta['title_updated_at']) > epoch(updated):
+        updated, basis = meta['title_updated_at'], 'title_index'
     item = summary(client, 'jsonl', sid, path, title=meta.get('title'), title_origin=meta.get('title_origin'),
                    project=project, projects=[project] if project else [], parent_session_id=None,
                    created_at=meta.get('created_at'), created_basis='native' if meta.get('created_at') else None,
@@ -549,8 +555,9 @@ def read_metadata_header(item, warnings, *, lookup_project=False):
 
 
 def activity_files(client, paths, index, args, warnings, source_warnings, families):
-    """索引中可判定的条件先于扫描限额。仅回退到有界文件头，不解析中段正文。"""
+    """先按索引收窄候选，限额内再核对必要的文件头或时间冲突的文件尾。"""
     candidates = []
+    stale = set()
     query = (args.query or '').casefold()
     active = {}
     for sid, parts in families.items():
@@ -581,15 +588,23 @@ def activity_files(client, paths, index, args, warnings, source_warnings, famili
                 continue
             if args.project and item['project'] and not project_matches(item['project'], args.project):
                 continue
-        if args.since is not None and epoch(item['updated_at']) < args.since:
-            continue
         if args.until is not None and item['created_at'] and epoch(item['created_at']) > args.until:
             continue
+        if args.since is not None and epoch(item['updated_at']) < args.since:
+            if client != 'codex' or item['updated_basis'] == 'file_mtime':
+                continue
+            try:
+                if path.stat().st_mtime < args.since:
+                    continue
+            except OSError as exc:
+                warnings.append(f'source_error: {path}; {type(exc).__name__}')
+                continue
+            stale.add(path)
         candidates.append(item)
     ordered = sorted(candidates, key=lambda s: (args.session in (s['session_id'], s['session_ref']),
                      epoch(s['updated_at']), s['session_ref'], s['source']), reverse=True)
     # 已定位的分段直接从线程索引或文件名列出，分页不消耗额外的正文扫描预算。
-    indexed_parts = args.session and all(
+    indexed_parts = args.session and not stale and all(
         item.get('segment_sources') and item['metadata_scan'] in ('thread_index', 'segment_filename') and
         (not args.project or item['projects']) and (args.until is None or item['created_at'] is not None)
         for item in ordered)
@@ -600,6 +615,10 @@ def activity_files(client, paths, index, args, warnings, source_warnings, famili
     missing_backend = 0
     for item in ordered[:limit]:
         path = Path(item['source'])
+        if path in stale:
+            from .clients import codex
+            stamp = codex.recent_activity(path, args.since)
+            item.update(updated_at=stamp, updated_basis='record_time' if stamp else None)
         filename_only = item['metadata_scan'] == 'filename'
         native_name = bool(UUID_PLAIN.fullmatch(item['session_id'])) and 'subagents' not in path.parts
         needs_header = ((args.project and not item['projects']) or
@@ -1212,8 +1231,13 @@ def normalize_session(client, value):
     return value
 
 
-@database_request()
 def run(client, args):
+    warnings = []
+    with database_request(warnings):
+        return _run(client, args, warnings)
+
+
+def _run(client, args, warnings):
     role, kinds, view_name = selected_filter(args)
     args.session = normalize_session(client, args.session)
     single_file = (len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file() and
@@ -1223,7 +1247,6 @@ def run(client, args):
         raise ReaderError('unsupported_source: sessions 需要原生会话。记忆用 memory read --path，导出的 Markdown 可直接读文件')
     if args.action == 'read' and not args.session and not single_file:
         raise ReaderError('read_requires_session: 提供 --session 或用 --root 指定一个会话正文文件')
-    warnings = []
     source_warnings = {} if args.action == "list" else None
     compressed_twins = {}
     sessions = catalogue(client, args, warnings, source_warnings, compressed_twins)

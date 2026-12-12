@@ -17,13 +17,18 @@
 
 ## 选择会话内容
 
-用户指定原生记忆时，处理 `memory` 的文件或直接读 Markdown。摘要是摘要作者的转述。按近期实际问答筛选会话时用 `sessions list --time-basis dialogue`。时间窗口中的 `time_filter_status=match` 可作为已确认命中，`unknown` 留作待核日期。
+用户指定原生记忆时，处理 `memory` 的文件或直接读 Markdown。摘要是摘要作者的转述。按请求区分两种时间范围。
+
+- “最近一次聊到什么时候”用 `sessions list --time-basis dialogue` 核对最后一次问答。
+- “整理上周的对话”先用 `sessions list --time-basis activity --since 起点 --until 终点` 查找会话，再对相关候选用 `sessions read --session 引用 --view dialogue` 带相同起止时间逐条核对。沿用用户指定的时区。活动跨度相交只表示可能有对话。后续又聊过的会话仍需核对窗口内的发言。已知原件可直接读，分段会话逐段核对。
+
+保留时间未知的候选，未核实的消息不计入指定日期。检查每页的 `warnings` 和 `coverage`。出现 `session_scan_limit` 时缩小来源或提高 `--max-sessions` 后重查，翻页只能继续看已检查的结果。索引与原件冲突时按需用 `--catalog-metadata` 核对。遇到 `sqlite_wal_incomplete` 时记录归档缺口，不能据空结果判定没有历史。
 
 会话抽取优先使用跨端一致的 `--view`：确认用户真实要求与手动命令用 `--view user`；查看 AI 面向用户的回复用 `--view assistant`；连贯阅读双方问答用 `--view dialogue`；核对工具请求、实际返回和有原生标记的进度用 `--view process`；展开含压缩摘要和上下文注入的全部可见事件用 `--view full`。需要更细组合时再用 `--role` 与 `--kind`。同一步调用工具的无阶段助手正文留在 `assistant` 和 `dialogue`，可通过 `with_tool_call` 与工具记录关联。工具调用只证明发起过请求，实际结果结合状态和返回内容判断。保留角色、类型和来源引用，再决定哪些内容可进入主记忆。
 
 ## 初始化和补证
 
-1. 初始化时，每个指定客户端先用 `memory files` 列出已知原生记忆，按 `next_offset` 续页。已知 WorkBuddy 工作区可传 `--project`。需要从历史记录确认或发现工作区时再加 `--resolve-project`，检查候选、告警和缺口。按清单切分互不重叠的文件批次，直读 Markdown 或用单进程 `memory read --path FILE [FILE ...]` 脱敏读取。连续阅读一篇长文时用 `memory read --path FILE --format jsonl` 一次取流，按行提取所需页。并行提炼使用已取回的文本，避免多个进程重复查询同一客户端数据库。由一个写入者整合到 XMemory。
+1. 初始化时，每个指定客户端用一次 `memory files --format jsonl` 逐行取清单，检查各页告警，读到 `next_offset=null`。仅支持单页时按返回的 `next_offset` 续页。已知 WorkBuddy 工作区可传 `--project`。需要从历史确认或发现工作区时再加 `--resolve-project`，在同一次调用中复用归属。按清单切分互不重叠的文件批次，直读 Markdown 或用单进程 `memory read --path FILE [FILE ...]` 脱敏读取。连续读一篇长文用 `memory read --path FILE --format jsonl`，保留首行元数据，按 `next_text_offset` 核对连续性。并行提炼仅使用已取回的文本，由一个写入者整合到 XMemory。
 2. 从入口和相关主题读起，按用户范围继续。把同一会话的索引、摘要、正文和过程产物关联起来。仅在结论需要追溯时，按原生 ID 或正文路径补读。未安装读取器且只拿到项目哈希或有损编码名时保留原键，不反猜工作区路径。
 3. 已知 JSONL 或压缩会话用对应技能的 `sessions read --root FILE`，纯数据库会话按 ID 原地只读查询。遇到 `ambiguous_session` 时用 `sessions list --session ID` 列出候选，再按范围用 `--root FILE` 核对各段。缺少安全读事务所需的日志或读取能力时记录具体缺口。禁止为读取而复制客户端数据库、WAL、SHM 或整份来源文件。
 4. 按实际安装的 `read-codex`、`read-claude`、`read-zcode`、`read-qodercn`、`read-workbuddy` 或 `read-antigravity` 技能查看命令。旧版本或缺少读取器时，普通文件仍可用宿主直接处理，专有格式按支持情况报告。

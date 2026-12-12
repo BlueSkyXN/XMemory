@@ -4,7 +4,7 @@
 
 ## 验证范围速查
 
-0.4.0 的合成回归覆盖离线 WAL 的已提交与未提交数据、读取时来源变化、SQLite 历史会话筛选和单次打开长文件的多页输出。解压技能包的样本规模和结果见[仓库验证记录](https://github.com/BlueSkyXN/XMemory/blob/main/docs/validation.md)。
+0.4.0 的合成回归覆盖离线 WAL 的提交、回滚、截断与复用，读取期间的来源变化，Codex 续聊与时间未知候选，SQLite 历史问答查询，以及单次解析目录归属和长文件连续分章。macOS 上 Python 3.11 全套 254 项、Python 3.9 运行时 237 项通过。解压技能包复测的样本与边界见[仓库验证记录](https://github.com/BlueSkyXN/XMemory/blob/main/docs/validation.md)。
 
 | 层次 | 已有结果 | 仍需分别验证 |
 |---|---|---|

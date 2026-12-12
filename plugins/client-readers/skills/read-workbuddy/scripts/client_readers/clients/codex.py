@@ -1,5 +1,6 @@
 """Codex V1/V2 与自动化记忆；按 rollout 首行归属项目。"""
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -146,6 +147,32 @@ def session_index(root, ids, warnings, *, include_metadata=False, report_unmappe
         except (OSError, sqlite3.Error):
             warnings.append('title_index_unavailable: ' + str(db))
     return result
+
+
+def recent_activity(path, since):
+    """仅在索引会排除较新原件时找续聊证据。改写时间与无法核实的尾部都不能证明命中。"""
+    if path.suffix == '.zst':
+        return None
+    try:
+        with path.open('rb') as stream:
+            start = max(0, stream.seek(0, 2) - 64 * 1024)
+            stream.seek(start)
+            lines = stream.read(64 * 1024).splitlines()
+    except OSError:
+        return None
+    if start:
+        lines = lines[1:]  # 第一段可能从某条记录中间开始。
+    latest = None
+    for line in lines[-32:]:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        stamp = row.get('timestamp') if isinstance(row, dict) else None
+        instant = epoch(stamp, None)
+        if instant is not None and instant >= since and (latest is None or instant > epoch(latest)):
+            latest = iso(stamp)
+    return latest
 
 
 def project_activity_index(root):

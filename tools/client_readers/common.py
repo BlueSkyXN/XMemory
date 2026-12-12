@@ -186,22 +186,49 @@ def require_same_files(path, before):
         raise sqlite3.OperationalError('source_changed_during_read: 数据库或事务日志已变化，请重读')
 
 
-def check_detached_wal_header(wal):
-    # SQLite 把无效 WAL 头当作空日志。对于单独提供的日志应报告缺口，避免返回陈旧主库。
+def _wal_checksum(pairs, data, state=(0, 0)):
+    first, second = state
+    for a, b in pairs.iter_unpack(data):
+        first = (first + a + second) & 0xffffffff
+        second = (second + b + first) & 0xffffffff
+    return first, second
+
+
+def check_detached_wal(wal):
+    """SQLite 遇到坏帧时只恢复有效前缀。离线归档按帧核对，避免把旧视图报为完整。"""
     with wal.open('rb') as stream:
         header = stream.read(32)
-    if len(header) == 32:
-        magic, version, page_size, _, _, _, check1, check2 = struct.unpack('>8I', header)
-        valid_size = 512 <= page_size <= 65536 and (page_size & (page_size - 1)) == 0
-        if magic in (0x377f0682, 0x377f0683) and version == 3007000 and valid_size:
-            pairs = struct.iter_unpack('<II' if magic == 0x377f0682 else '>II', header[:24])
-            s1 = s2 = 0
-            for first, second in pairs:
-                s1 = (s1 + first + s2) & 0xffffffff
-                s2 = (s2 + second + s1) & 0xffffffff
-            if (s1, s2) == (check1, check2):
-                return
-    raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 离线 WAL 文件头不完整或校验失败')
+        if len(header) != 32:
+            raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 离线 WAL 文件头不完整')
+        magic, version, size, sequence, salt1, salt2, c1, c2 = struct.unpack('>8I', header)
+        pairs = struct.Struct('<II' if magic == 0x377f0682 else '>II')
+        state = _wal_checksum(pairs, header[:24])
+        if (magic not in (0x377f0682, 0x377f0683) or version != 3007000 or
+                not 512 <= size <= 65536 or size & (size - 1) or state != (c1, c2)):
+            raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 离线 WAL 文件头校验失败')
+
+        # WAL 在 RESTART 后可原地复用，文件尾可能仍是旧代帧。只验证当前代，
+        # 完整的未提交帧也参与滚动校验，事务是否提交仍由 SQLite 判断。
+        committed = False
+        length = os.fstat(stream.fileno()).st_size
+        for _ in range(32, length, size + 24):
+            frame = stream.read(24)
+            if len(frame) != 24:
+                return '离线 WAL 帧头被截断'
+            number, commit, s1, s2, c1, c2 = struct.unpack('>6I', frame)
+            if (s1, s2) != (salt1, salt2):
+                if committed and 0 < ((salt1 - s1) & 0xffffffff) <= sequence and s2 != salt2:
+                    return
+                return '离线 WAL 帧代次不匹配'
+            page = stream.read(size)
+            if len(page) != size:
+                return '离线 WAL 页面被截断'
+            state = _wal_checksum(pairs, frame[:8], state)
+            state = _wal_checksum(pairs, page, state)
+            if not number or state != (c1, c2):
+                return '离线 WAL 帧校验失败或含回滚后残留的帧'
+            if commit:
+                committed = True
 
 
 @contextmanager
@@ -221,14 +248,19 @@ def read_transaction(uri, *, detached_wal=False):
 
 
 @contextmanager
-def open_readonly_database(path):
+def open_readonly_database(path, *, warnings=None):
     from . import readonly_vfs
     before = database_files(path)
     wal, shm = (Path(str(path) + suffix) for suffix in ('-wal', '-shm'))
     empty_wal = wal in before and shm not in before and before[wal][2] == 0
     detached_wal = wal in before and shm not in before and not empty_wal
     if detached_wal:
-        check_detached_wal_header(wal)
+        issue = check_detached_wal(wal)
+        if issue:
+            message = f'sqlite_wal_incomplete: {wal}；{issue}，只使用 SQLite 可恢复的提交，请核对归档'
+            if warnings is None:
+                raise sqlite3.OperationalError(message)
+            warnings.append(message)
     uri = path.as_uri() + '?mode=ro'
     verify_source = detached_wal
     active_wal = wal in before and not empty_wal
@@ -265,10 +297,10 @@ _request_databases = ContextVar("client_reader_databases", default=None)
 
 
 @contextmanager
-def database_request():
+def database_request(warnings=None):
     """同一检索命令可以逐个读取数百个会话，每个来源只打开一个读事务。"""
     with ExitStack() as stack:
-        token = _request_databases.set((stack, {}))
+        token = _request_databases.set((stack, {}, warnings))
         try:
             yield
         finally:
@@ -283,9 +315,9 @@ def database(path):
         with open_readonly_database(path) as con:
             yield con
     else:
-        stack, connections = request
+        stack, connections, warnings = request
         if path not in connections:
-            connections[path] = stack.enter_context(open_readonly_database(path))
+            connections[path] = stack.enter_context(open_readonly_database(path, warnings=warnings))
         yield connections[path]
 
 
