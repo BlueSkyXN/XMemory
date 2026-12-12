@@ -10,6 +10,8 @@ XMemory 1.9.0 包含三个记忆技能，随附 Client Readers 0.4.0。单独安
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 
+从 XMemory 1.8.3 升级时，如果使用了 Client Readers，请同时将读取器更新到 0.4.0。旧版读取器查询 SQLite 时会复制主库和日志。仅更新三个 XMemory 技能会保留旧版读取器的行为。已有 Markdown 记忆可直接沿用。
+
 完整市场包：Codex、Claude Code 将解压根作为市场来源；ZCode 使用其下的 plugins/。市场名 xmemory-marketplace，插件 ID xmemory@xmemory-marketplace，读取器独立安装。采用宿主当前支持的市场添加、安装或更新流程。
 
 独立技能包：将 skills/ 下三个 xmemory-动作 入口目录与 xmemory/ 共享资源目录一起放入宿主技能目录，保留相对位置。xmemory/ 没有 SKILL.md，不是第四个技能。

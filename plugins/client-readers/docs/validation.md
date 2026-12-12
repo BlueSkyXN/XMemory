@@ -1,6 +1,6 @@
 # Client Readers 验证记录
 
-本分支为 **0.4.0**。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.3.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.8.3) · [读取器指南](../README.md)
+Client Readers **0.4.0** 随 XMemory 1.9.0 分发。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.0 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.0) · [读取器指南](../README.md)
 
 ## 验证范围速查
 
@@ -8,10 +8,10 @@
 
 | 层次 | 已有结果 | 仍需分别验证 |
 |---|---|---|
-| 程序与分发 | 0.4.0 候选在 macOS 上通过 Python 3.11 全套测试、Python 3.9 运行时测试、六份副本与包检查 | 跨平台结果按提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml) |
+| 程序与分发 | 0.4.0 在 macOS 上通过 Python 3.11 全套测试、Python 3.9 运行时测试、六份副本与包检查 | 跨平台结果按提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml) |
 | 原生数据读取 | 五端 locate 只读样本、分页与归属回归；Antigravity CLI 1.5.16 会话的本机只读核对 | 其他客户端版本、未适配布局及完整历史覆盖 |
 | 模型整理 | 一个独立代理在两个隔离库中按指定技能采集，包含 40 页原生记忆、分段对话和时间窗口内的更正 | 真实宿主自动选用技能、转换迁移的语义关联 |
-| 实际宿主使用 | 0.3.1 已发布，0.4.0 为本地候选 | 客户端升级、新会话自然触发和定时调度 |
+| 实际宿主使用 | 0.4.0 解压后的六个读取器入口已在隔离目录执行 | 客户端升级、新会话自然触发和定时调度 |
 
 历史章节保留当时的插件名、测试数和安装状态；源码仓库的完整证据见[验证报告](https://github.com/BlueSkyXN/XMemory/blob/main/docs/validation.md)。
 
