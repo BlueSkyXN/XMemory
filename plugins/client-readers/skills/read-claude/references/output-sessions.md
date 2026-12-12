@@ -6,7 +6,7 @@
 
 已知单个正文文件可直接 `sessions read --root FILE`，从该文件的客户端格式确定会话身份。Codex 的 `.jsonl.zst` 从原件流式解压。按 ID 读取或检索时先核对匹配文件名的正文，失配才在扫描限额内展开其他文件。多个显式来源都参与核对。Qoder CN 默认来源中，裸 ID 命中 CLI 正文后即返回，完整的 `qodercn:desktop:<ID>` 直接定位桌面库。ZCode 的数据库会话使用 `--session` 指定 ID。
 
-`coverage.source_scope=specified_file` 指选定文件，`targeted_session` 指已定位的会话。要检查改名副本、其他来源中的相同 ID 或索引字段，使用 `--catalog-metadata`。Codex 从 `session_index.jsonl` 取标题，活动目录可从已有的线程表取原生工作区及时间。纯标题查询命中文件索引时无需打开线程库。定向读取正文无需标题索引。
+`coverage.source_scope=specified_file` 指选定文件，`targeted_session` 指已定位的会话。要检查改名副本、其他来源中的相同 ID 或索引字段，使用 `--catalog-metadata`。Codex 从 `session_index.jsonl` 取标题，活动目录可从已有的线程表取原生工作区及时间。单段标题已命中日志时无需为该线程打开线程库。多段线程还会查询当前段的路径。定向读取正文无需标题索引。
 
 Codex 的分段文件以 `<线程 UUID>_<段 UUID>.jsonl[.zst]` 结尾。原生线程索引确认当前段后，普通活动列表每个线程占一项，`segment_sources` 给出各段路径。`sessions list --session ID` 按来源列出分段，`indexed_current` 标记索引指向的段。按 ID 读或搜遇到多个来源会返回 `ambiguous_session` 和 `candidates`，用 `--root FILE` 选择要展开的原件。完整编目和问答时间按各段的留存记录核对。
 
@@ -17,15 +17,19 @@ Codex 的分段文件以 `<线程 UUID>_<段 UUID>.jsonl[.zst]` 结尾。原生�
 | 字段 | 含义 |
 |---|---|
 | `project`、`projects` | 会话关联的主工作区（或最后已知目录）及当前读取范围内已知的工作区列表；未知时为 `null` 与 `[]` |
-| `session_id`、`session_ref` | 客户端原生会话 ID，以及带来源载体的唯一引用 `<client>:<variant>:<id>` |
+| `session_id`、`session_ref` | 客户端原生会话 ID，以及可由多段原件共用的会话引用 `<client>:<variant>:<id>` |
 | `title`、`title_origin` | 客户端原生保存的标题及来源（`native`、`native_index`、`custom-title`、`ai-title`）；无标题为 `null` |
 | `created_at`、`created_basis` | 会话创建时间及依据。原生值为 `native`，有界文件头的首个有效记录时间为 `first_visible_record`，完整流的最早记录时间为 `earliest_visible_record` |
 | `updated_at` | 最近活动时间，`updated_basis` 标明 `native`、`title_index`、`record_time` 或文件 `file_mtime` |
 | `last_message_at` | 最近问答时间：最后一次人类真实发言（`user` 的 `message`/`user_command`）或可见助手正文（`assistant` 的 `message`）的时间；无可见问答时间时为 `null` |
 
-普通 `list` 按活动时间排序。ZCode 和 Qoder CN 桌面版直接查询会话表，SQL 在扫描限额前按项目路径边界和删除状态筛选。Antigravity CLI 使用会话索引，并检查正文文件是否存在。Codex 匹配原生索引与 rollout 文件名。无可用索引的 JSONL 从文件属性定位，普通翻页按需读取当页文件开头，最多 32 行、总计 64 KiB 解压后数据。身份、工作区和创建时间齐全即停止。按项目查 Claude、Qoder CLI、WorkBuddy 的普通 JSONL 时，48 KiB 用于最多 24 行文件头，另外 16 KiB 可检查末尾 8 行。仅采用与已核实会话 ID 一致的尾部 cwd，尾部时间不参与创建时间推算。Claude Code 原生项目目录按工作区编码缩小候选，再用记录中的 cwd 核对。按项目、标题或 ID 筛选时可能需核对多份候选文件的开头。文件中段的标题与工作区可通过 `--catalog-metadata` 完整核对。普通列表的 `body_format=not_checked`（文件来源）和 `dialogue_time_status=not_checked` 表示尚未核查正文。
+普通 `list` 按活动时间排序。ZCode 和 Qoder CN 桌面版直接查询会话表，SQL 在扫描限额前按删除状态、项目路径和指定的原生 ID 筛选。列表的标题或 ID 关键词同样先筛选，支持 Unicode 大小写折叠和字面匹配。查询活动时间窗口时先筛最近活动和创建时间，已知命中优先，时间不明的候选随后计入限额。即使省略时间条件，SQLite 也会先把秒、毫秒和带时区日期换算到同一时间轴再排序和截取。Antigravity CLI 在候选限额前按索引标题、ID 和可确认的活动起点筛选，并核对正文文件。Codex 活动列表的已索引无标题会话仅按 ID 匹配关键词。完整编目及问答时间查询在预算不足时优先核对标题或 ID 命中，改名原件仍计入待检查范围。Codex 匹配原生索引与 rollout 文件名。无可用索引的 JSONL 从文件属性定位，普通翻页按需读取当页文件开头，最多 32 行、总计 64 KiB 解压后数据。身份、工作区和创建时间齐全即停止。按项目查 Claude、Qoder CLI、WorkBuddy 的普通 JSONL 时，48 KiB 用于最多 24 行文件头，另外 16 KiB 可检查末尾 8 行。仅采用与已核实会话 ID 一致的尾部 cwd，尾部时间不参与创建时间推算。Claude Code 原生项目目录按工作区编码缩小候选，再用记录中的 cwd 核对。按项目、标题或 ID 筛选时可能需核对多份候选文件的开头。文件中段的标题与工作区可通过 `--catalog-metadata` 完整核对。普通列表的 `body_format=not_checked`（文件来源）和 `dialogue_time_status=not_checked` 表示尚未核查正文。
 
 `--time-basis activity` 的起点按最近活动判断，终点按已知创建时间判断，用于找活动跨度与窗口相交的会话。按最后一次问答筛选用 `--time-basis dialogue`，它从原件核对人类和助手的可见正文，同样支持起止时间。工具、进度、标题和摘要不计问答。核对后的 `dialogue_time_status` 为 `known`、`no_dialogue`（已确认无问答）或 `unknown`（缺时间或记录不全）。时间未定的候选保留，`last_message_at=null`，以 `coverage.unknown_dialogue_times` 计数，问答时间列表同时报告缺口。原生创建时间优先，只有缺少原生值才从留存记录推算。指定活动截止时间但索引缺少创建时间时，Antigravity CLI 也按同一预算读 transcript 开头。时间筛选中，已确认命中的条目为 `time_filter_status=match`，无法判定的条目标为 `unknown` 并排在其后。`coverage.unknown_creation_times` 统计无法核对活动截止日期的候选，此时 `scan_complete=false`。
+
+Codex 会话列表比较线程索引与标题更新时间。Codex 和 Antigravity CLI 按 `--since` 查活动时，若索引过旧而原件可能有续聊，在候选预算内核对普通 JSONL 末尾至多 64 KiB、32 行。能核实新时间时采用记录时间。压缩原件或尾部无法核实时保留时间未知的候选，报告 `activity_time_unknown`，可用 `--catalog-metadata` 逐条核对。
+
+查一段时间内发生过的问答，先用 `list --time-basis activity` 选取跨度相交和时间未知的候选，再用 `read --view dialogue` 带相同起止时间逐条核对。之后继续聊过的会话，其最后问答可能已在窗口外。ZCode 与 Qoder CN 桌面版在带时间条件的 `search` 和 `list --time-basis dialogue` 中优先检查跨度相交、时间未知的会话。其他会话仍可能含继承的消息，预算允许时继续检查。出现 `session_scan_limit` 时，缩小来源或提高 `--max-sessions` 后重新查询，单独增加 `--offset` 只能翻阅已检查的结果。
 
 ## 选择抽取视图、作者与事件
 
@@ -78,6 +82,8 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 
 正文默认每块最多 6000 字符，`truncated` 和 `text_chars` 说明截断。全文先遮蔽，再检索、截断和计算 `text_chars`、`text_offset`、`next_text_offset`；这些长度和偏移均基于遮蔽后的文本，切片不会再次被遮蔽而改变长度。展开时先用 `read --session ... --record '<record_ref>'`，再按 `next_text_offset` 传 `--text-offset`。精确展开时沿用选中该记录的事件类型及角色；固定 JSONL 原件时继续传首次返回的 `--snapshot`。`--max-chars` 可调整，单次最多 100000 字符。Markdown 导出也遵守分页和截断，不把单页当完整导出。
 
+同一查询中多个原件共用 `session_ref` 时，命中项的 `snapshot_key` 给出来源路径，`record_ref` 采用带路径的 `source_ref`。展开 JSONL 片段时把该路径传给 `--root`，把 `snapshot[snapshot_key]` 传给 `--snapshot`，沿用返回的 `record_ref` 和偏移。单来源仍按 `snapshot[session_ref]` 取值。SQLite 只在单次查询内固定读事务。
+
 ## 覆盖与格式状态
 
 先检查记录结构，再按工具、角色、时间和关键词筛选。`coverage.content_status` 区分：`matches`（有结果）、`no_match`（支持的内容无关键词命中）、`filtered_out`（被读取条件或偏移排除）、`metadata_only`（只有元事件或没有可见正文）、`unsupported`（来源或正文格式不支持）、`partial`（存在解析或来源缺口）；`list` 为 `not_requested`，没有读取正文结果。
@@ -88,9 +94,10 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 
 ## 活文件与格式边界
 
-- JSONL 按打开时文件长度逐行核对元数据、原生身份和正文形状，不再采用头尾采样；中段标题和跨越旧采样窗口的长消息时间均参与检查。逐条处理，不缓存整段历史正文，也不将全历史正文输出给模型。单条超过 8 MiB、末尾不完整或读取期间变化时报告缺口；不完整元数据不用于按时间排除整个会话，正文查询按逐条时间筛选。`snapshot` 是原件指纹，后续 JSONL 分页可传 `--snapshot`；文件变化则重新定位，不假装分页稳定。
+- 完整编目、问答时间核对和正文查询逐行读取 JSONL，检查元数据、原生身份和正文形状。普通活动列表按前述预算读取元数据。单条超过 8 MiB、末尾不完整或读取期间变化时，逐行读取会报告缺口。正文查询按逐条时间筛选。`snapshot` 是原件指纹，后续 JSONL 分页可传 `--snapshot`，文件变化则重新定位。
 - Codex `local_thread_store_compression` 会把冷 rollout 从 `.jsonl` 改写为 `.jsonl.zst`。同目录同主干两份同时存在时视作同一来源，优先明文，恢复后追加内容也可见；不同主干的相同 ID 仍不合并。`compressed_twin: <压缩文件>; 优先读取 <明文>` 只附在 list 当前页返回、或 read/search 实际读取的会话上。它是提示类前缀，计算 `metadata_complete`、`scan_complete`、`content_status` 和 list 的 `warnings_outside_filter` 时排除。解压依次使用已有 compression.zstd、backports.zstd、支持 `read_across_frames=True` 的 zstandard、PATH 上 zstd、常见安装前缀 zstd；全部缺失才报 zstd_missing 与未读数量，脚本不安装依赖。`byte` 偏移基于解压后字节流，重放需按序解压。`token_usage_record`、`world_state`、`inter_agent_communication_metadata` 为遥测/状态信封，按元数据处理。
-- 数据库原地只读。SQLite 原生事务固定本次查询视图，现有 WAL 中的已提交记录可见。文件接口禁止创建或删除来源与日志，查询临时表使用内存。已 checkpoint 且没有旁文件的孤立主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在读取前后核对文件代次与旁文件集合无变化后返回；若发生变化，丢弃结果并报 `source_changed_during_read`。非空活跃 WAL 缺少所需 `-shm`、遇到锁或运行时无法提供安全读事务时报读取缺口。一次会话命令对同库复用一个事务，跨页重新定位。
+- 数据库原地只读。SQLite 原生事务固定本次查询视图，现有 WAL 中的已提交记录可见。文件接口禁止创建或删除来源与日志，查询临时表使用内存。已 checkpoint 且没有旁文件的孤立主库，或客户端以 `PERSIST_WAL` 正常关闭留下的 0 字节 `-wal`（无 `-shm`），在读取前后核对文件代次与旁文件集合。首次无法检查旁文件时报告 `sqlite_sidecar_unavailable`。读取期间来源变化或无法复核时，丢弃结果并报 `source_changed_during_read`。一次会话命令对同库复用一个事务，跨页重新定位。
+- 离线归档需要来自同一时点的主库和 WAL。非空 WAL 缺少 `-shm` 时，先校验日志头和当前代帧的滚动校验和，再由 SQLite 在内存中恢复已提交记录，返回前复核来源代次。无效日志头会阻止读取。帧截断、校验失败或代次不明时，会话查询仅返回 SQLite 可恢复的内容，同时报告 `sqlite_wal_incomplete` 和 `scan_complete=false`。回滚残留也可能触发此提示。校验只能检查现存字节，归档缺少整个提交或主库与日志取自不同时点时，仍需核对原件。
 - SQLite 消息、内容块和需要使用的嵌套结构逐项检查；异常记录带来源位置警告，能继续时保留其余正常内容。无法继续时返回包含 `error` 和 `warnings` 的 JSON。Qoder `parts` 按原数组顺序输出文字与工具；缺少相应投影时才使用顶层 `text`／`tools`，回退文字位于 parts 前，回退工具位于 parts 后，不声称恢复了未保存的交错顺序。
 - `coverage`、`warnings`、`has_more` 必须一起解释。来源不存在、格式不支持、尾部未完成、扫描上限、截断和未读工具结果都不是“历史上没有”。
 - 只支持格式说明中已核实的来源。Qoder CN 旧 IDE 的专有数据库与其他未适配客户端，不借相似路径冒充支持。

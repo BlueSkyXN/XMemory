@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 
@@ -157,13 +158,40 @@ def epoch(value, default=0):
         return default
 
 
+def recent_activity(path, since, field):
+    """仅在索引会排除较新原件时找续聊证据。改写时间与无法核实的尾部都不能证明命中。"""
+    if path.suffix == '.zst':
+        return None
+    try:
+        with path.open('rb') as stream:
+            start = max(0, stream.seek(0, 2) - 64 * 1024)
+            stream.seek(start)
+            lines = stream.read(64 * 1024).splitlines()
+    except OSError:
+        return None
+    if start:
+        lines = lines[1:]  # 第一段可能从某条记录中间开始。
+    latest = None
+    for line in lines[-32:]:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        stamp = row.get(field) if isinstance(row, dict) else None
+        instant = epoch(stamp, None)
+        if instant is not None and instant >= since and (latest is None or instant > epoch(latest)):
+            latest = iso(stamp)
+    return latest
+
+
 def fingerprint(path):
+    path = path.resolve()
     s = path.stat()
     return hashlib.sha256(f"{path}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}".encode()).hexdigest()[:24]
 
 
 def database_files(path):
-    """记录原件代次及旁文件存在性，用于检测无日志单文件读取期间的切换。"""
+    """记录主库和旁文件的代次，识别读取期间的替换、恢复或写入。"""
     files = {}
     for source in (path, Path(str(path) + "-wal"), Path(str(path) + "-journal"), Path(str(path) + "-shm")):
         try:
@@ -172,69 +200,139 @@ def database_files(path):
             if source == path:
                 raise
             continue
+        except PermissionError as exc:
+            if source == path:
+                raise
+            raise sqlite3.OperationalError(
+                f'sqlite_sidecar_unavailable: 无法核对 {source.name}，请确认读取权限或稍后重试') from exc
         files[source] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     return files
 
 
+def require_same_files(path, before):
+    try:
+        unchanged = database_files(path) == before
+    except (FileNotFoundError, PermissionError, sqlite3.OperationalError):
+        unchanged = False
+    if not unchanged:
+        raise sqlite3.OperationalError('source_changed_during_read: 数据库或日志已变化或无法复核，请重读')
+
+
+def _wal_checksum(pairs, data, state=(0, 0)):
+    first, second = state
+    for a, b in pairs.iter_unpack(data):
+        first = (first + a + second) & 0xffffffff
+        second = (second + b + first) & 0xffffffff
+    return first, second
+
+
+def check_detached_wal(wal):
+    """SQLite 遇到坏帧时只恢复有效前缀。离线归档按帧核对，避免把旧视图报为完整。"""
+    with wal.open('rb') as stream:
+        header = stream.read(32)
+        if len(header) != 32:
+            raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 离线 WAL 文件头不完整')
+        magic, version, size, sequence, salt1, salt2, c1, c2 = struct.unpack('>8I', header)
+        pairs = struct.Struct('<II' if magic == 0x377f0682 else '>II')
+        state = _wal_checksum(pairs, header[:24])
+        if (magic not in (0x377f0682, 0x377f0683) or version != 3007000 or
+                not 512 <= size <= 65536 or size & (size - 1) or state != (c1, c2)):
+            raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 离线 WAL 文件头校验失败')
+
+        # WAL 在 RESTART 后可原地复用，文件尾可能仍是旧代帧。只验证当前代，
+        # 完整的未提交帧也参与滚动校验，事务是否提交仍由 SQLite 判断。
+        committed = False
+        length = os.fstat(stream.fileno()).st_size
+        for _ in range(32, length, size + 24):
+            frame = stream.read(24)
+            if len(frame) != 24:
+                return '离线 WAL 帧头被截断'
+            number, commit, s1, s2, c1, c2 = struct.unpack('>6I', frame)
+            if (s1, s2) != (salt1, salt2):
+                if committed and 0 < ((salt1 - s1) & 0xffffffff) <= sequence and s2 != salt2:
+                    return
+                return '离线 WAL 帧代次不匹配'
+            page = stream.read(size)
+            if len(page) != size:
+                return '离线 WAL 页面被截断'
+            state = _wal_checksum(pairs, frame[:8], state)
+            state = _wal_checksum(pairs, page, state)
+            if not number or state != (c1, c2):
+                return '离线 WAL 帧校验失败或含回滚后残留的帧'
+            if commit:
+                committed = True
+
+
 @contextmanager
-def read_transaction(uri):
+def read_transaction(uri, *, detached_wal=False):
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as con:
         con.row_factory = sqlite3.Row
         con.execute('PRAGMA query_only=ON')
         con.execute('PRAGMA temp_store=MEMORY')
+        if detached_wal:
+            con.execute('PRAGMA mmap_size=0')
         con.execute('BEGIN')
         # 在交给调用者前取得原生读锁和一致视图，失败时结果尚未交付。
         con.execute('PRAGMA schema_version').fetchone()
+        if detached_wal and con.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
+            raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 主库未使用 WAL 模式')
         yield con
 
 
 @contextmanager
-def open_readonly_database(path):
+def open_readonly_database(path, *, warnings=None):
     from . import readonly_vfs
     before = database_files(path)
     wal, shm = (Path(str(path) + suffix) for suffix in ('-wal', '-shm'))
     empty_wal = wal in before and shm not in before and before[wal][2] == 0
-    if wal in before and shm not in before and not empty_wal:
-        raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 缺少已有的 -shm，请在客户端建立索引后重读')
+    detached_wal = wal in before and shm not in before and not empty_wal
+    if detached_wal:
+        issue = check_detached_wal(wal)
+        if issue:
+            message = f'sqlite_wal_incomplete: {wal}；{issue}，只使用 SQLite 可恢复的提交，请核对归档'
+            if warnings is None:
+                raise sqlite3.OperationalError(message)
+            warnings.append(message)
     uri = path.as_uri() + '?mode=ro'
-    verify_single_file = False
+    verify_source = detached_wal
     active_wal = wal in before and not empty_wal
     with ExitStack() as stack:
-        if os.name == 'nt' and active_wal:
+        if os.name == 'nt' and active_wal and not detached_wal:
             # Windows 原生 VFS 的部分版本用 OPEN_ALWAYS 打开 SHM。在读事务期间保留
             # 一个已存在文件的只读句柄，避免文件消失后被映射入口重新创建。
             try:
                 stack.enter_context(shm.open('rb'))
             except OSError as exc:
                 raise sqlite3.OperationalError('sqlite_wal_index_unavailable: 无法打开已有的 -shm') from exc
-        vfs = readonly_vfs.name(allow_wal=active_wal)
+        vfs = readonly_vfs.name(allow_wal=active_wal, detached_wal=detached_wal)
         probe = readonly_vfs.wal_open_denied.set(False)
         try:
-            con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs))
-        except sqlite3.OperationalError as exc:
+            con = stack.enter_context(read_transaction(uri + '&readonly_shm=1&vfs=' + vfs, detached_wal=detached_wal))
+        except sqlite3.OperationalError:
             # 已 checkpoint 的 WAL 模式主库（或 PERSIST_WAL 正常退出留下的 0 字节 -wal）
             # 首次 SELECT 仍会要求创建 WAL。仅在无未落盘日志时直接读取主库并校验前后代次。
             if not ((len(before) == 1 or (len(before) == 2 and empty_wal)) and readonly_vfs.wal_open_denied.get()):
                 raise
-            if database_files(path) != before:
-                raise sqlite3.OperationalError('source_changed_during_read: 数据库已变化，请重读') from exc
+            require_same_files(path, before)
             con = stack.enter_context(read_transaction(uri + '&immutable=1'))
-            verify_single_file = True
+            verify_source = True
         finally:
             readonly_vfs.wal_open_denied.reset(probe)
+        if verify_source:
+            require_same_files(path, before)
         yield con
-    if verify_single_file and database_files(path) != before:
-        raise sqlite3.OperationalError('source_changed_during_read: 数据库或事务日志已变化，请重读')
+    if verify_source:
+        require_same_files(path, before)
 
 
 _request_databases = ContextVar("client_reader_databases", default=None)
 
 
 @contextmanager
-def database_request():
+def database_request(warnings=None):
     """同一检索命令可以逐个读取数百个会话，每个来源只打开一个读事务。"""
     with ExitStack() as stack:
-        token = _request_databases.set((stack, {}))
+        token = _request_databases.set((stack, {}, warnings))
         try:
             yield
         finally:
@@ -249,9 +347,9 @@ def database(path):
         with open_readonly_database(path) as con:
             yield con
     else:
-        stack, connections = request
+        stack, connections, warnings = request
         if path not in connections:
-            connections[path] = stack.enter_context(open_readonly_database(path))
+            connections[path] = stack.enter_context(open_readonly_database(path, warnings=warnings))
         yield connections[path]
 
 

@@ -363,12 +363,12 @@ class MemoryTests(MemoryFixture):
         self.assertTrue(empty['warnings'][0].startswith('source_unavailable:'))
         self.assertEqual(self.snapshot(), before)
         backup = self.put('.workbuddy/memory/fixture_memory.md.bak', 'Do not read by default')
-        read_bytes = Path.read_bytes
-        def guarded(path):
-            if path == backup:
+        read_bytes = memory.read_file_bytes
+        def guarded(entry):
+            if Path(entry['path']) == backup:
                 raise AssertionError('default list must not read backup content')
-            return read_bytes(path)
-        with mock.patch.object(Path, 'read_bytes', guarded):
+            return read_bytes(entry)
+        with mock.patch.object(memory, 'read_file_bytes', guarded):
             _, entries = memory.catalogue(self.ctx('workbuddy'))
         self.assertIsNone(entries[0]['sha256'])
 
@@ -507,14 +507,14 @@ metadata:
 
     def test_read_failure_remains_a_visible_gap(self):
         path = self.put(self.session('claude') / 'topic.md', 'Clean')
-        real_read, reads = Path.read_bytes, []
-        def fail_second(target):
-            if target == path:
-                reads.append(target)
+        real_read, reads = memory.read_file_bytes, []
+        def fail_second(entry):
+            if Path(entry['path']) == path:
+                reads.append(path)
                 if len(reads) == 2:
                     raise OSError('synthetic changed permissions')
-            return real_read(target)
-        with mock.patch.object(Path, 'read_bytes', fail_second):
+            return real_read(entry)
+        with mock.patch.object(memory, 'read_file_bytes', fail_second):
             output = self.run_memory('claude', 'read', '--catalog-metadata', '--path', path)
         self.assertFalse(output['coverage']['scan_complete'])
         self.assertEqual(output['warnings'], ['memory_read_error: ' + str(path)])
@@ -607,7 +607,7 @@ class ReleaseFixTests(MemoryFixture):
             self.assertTrue(output['warnings'][0].startswith(prefix))
             self.assertFalse(output['coverage']['scan_complete'])
 
-    def test_read_and_search_hash_the_returned_source_bytes(self):
+    def test_catalogue_changes_drop_body_until_read_again(self):
         path = self.put(self.session('claude') / 'topic.md', 'Initial')
         raw = '更新正文\r\n'.encode('utf-8')
         catalogue = memory.catalogue
@@ -619,18 +619,24 @@ class ReleaseFixTests(MemoryFixture):
             path.write_text('Initial', encoding='utf-8')
             with self.subTest(action=args[0]), mock.patch.object(memory, 'catalogue', side_effect=change_after_catalogue):
                 output = self.run_memory('claude', *args)
-            self.assertEqual(output['items'][0]['text'], raw.decode('utf-8'))
-            self.assertEqual(output['items'][0]['sha256'], hashlib.sha256(raw).hexdigest())
+            if args[0] == 'read':
+                self.assertNotIn('text', output['items'][0])
+                self.assertNotIn('sha256', output['items'][0])
+            else:
+                self.assertEqual(output['items'], [])
+            reread = self.run_memory('claude', *args)['items'][0]
+            self.assertEqual(reread['text'], raw.decode('utf-8'))
+            self.assertEqual(reread['sha256'], hashlib.sha256(raw).hexdigest())
             self.assertEqual(output['warnings'], ['source_changed_during_read: ' + str(path)])
             self.assertEqual(output['warnings_outside_filter'], 0)
             self.assertFalse(output['coverage']['scan_complete'])
 
-    def test_changed_search_file_outside_query_or_page_is_counted_locally(self):
+    def test_changed_search_file_cannot_be_excluded_by_old_or_new_text(self):
         folder = self.session('claude')
         self.put(folder / 'a.md', 'matching unchanged')
         changed = self.put(folder / 'z.md', 'Initial')
         catalogue = memory.catalogue
-        for text, limit, more in [('no hit', 40, False), ('matching changed', 1, True)]:
+        for text, limit in [('no hit', 40), ('matching changed', 1)]:
             changed.write_text('Initial', encoding='utf-8')
             def change_after_catalogue(*args, **kwargs):
                 result = catalogue(*args, **kwargs)
@@ -639,10 +645,10 @@ class ReleaseFixTests(MemoryFixture):
             with self.subTest(text=text), mock.patch.object(memory, 'catalogue', side_effect=change_after_catalogue):
                 output = self.run_memory('claude', 'search', '--catalog-metadata', '--query', 'matching', '--limit', limit)
             self.assertEqual([e['rel'] for e in output['items']], ['a.md'])
-            self.assertEqual(output['warnings'], [])
-            self.assertEqual(output['warnings_outside_filter'], 1)
-            self.assertEqual(output['has_more'], more)
-            self.assertEqual(output['coverage']['scan_complete'], not more)
+            self.assertEqual(output['warnings'], ['source_changed_during_read: ' + str(changed)])
+            self.assertEqual(output['warnings_outside_filter'], 0)
+            self.assertFalse(output['has_more'])
+            self.assertFalse(output['coverage']['scan_complete'])
 
     def test_projects_since_keeps_old_session_memory_distinct_from_no_sessions(self):
         from client_readers.common import epoch
@@ -1013,17 +1019,18 @@ class MemorySecondFixTests(MemoryFixture):
         folder = self.session('claude')
         failed = self.put(folder / 'a.md', 'Needle')
         good = self.put(folder / 'b.md', 'Needle')
-        real_read = Path.read_bytes
+        real_read = memory.read_file_bytes
         for action in ('search', 'read'):
             reads = []
-            def fail_second(path):
+            def fail_second(entry):
+                path = Path(entry['path'])
                 if path == failed:
                     reads.append(path)
                     if len(reads) == 2:
                         raise OSError('synthetic changed permissions')
-                return real_read(path)
+                return real_read(entry)
             args = ['--catalog-metadata', '--query', 'Needle'] if action == 'search' else ['--catalog-metadata', '--path', failed]
-            with mock.patch.object(Path, 'read_bytes', fail_second):
+            with mock.patch.object(memory, 'read_file_bytes', fail_second):
                 output = self.run_memory('claude', action, *args)
             self.assertEqual([e['path'] for e in output['items']], [str(good if action == 'search' else failed)])
             self.assertEqual(output['warnings'], ['memory_read_error: ' + str(failed)])

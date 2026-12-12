@@ -6,10 +6,11 @@ Python 3.9+；只读本机，不联网、不调用模型、不写客户端、缓
 
 ```text
 read.py projects [--since DATE] [--project PATH ...]
-read.py memory files [--store PATH | --project PATH ...] [--resolve-project] [--role ROLE ...]
+read.py memory files [--store PATH | --project PATH ...] [--resolve-project] [--role ROLE ...] [--format jsonl]
 read.py memory locate [--project PATH ...]
 read.py memory list (--store PATH | --project PATH) [--role ROLE ...] [--outline]
 read.py memory read --path FILE [FILE ...] [--section N | --text-offset N] [--max-chars N] [--catalog-metadata]
+read.py memory read --path FILE --format jsonl [--section N | --text-offset N] [--max-chars N]
 read.py memory search --query TEXT [--store PATH | --project PATH] [--role ROLE ...] [--catalog-metadata]
 read.py doctor [--candidates]
 ```
@@ -27,6 +28,10 @@ read.py doctor [--candidates]
 `memory read --path FILE [FILE ...]` 按输入顺序校验全部路径的 store 边界与角色，然后只打开当页的 Markdown。已知路径的 `coverage.total_items` 计入整批，续页携带相同路径与返回的 `next_offset`。按项目读取 Codex 会话摘要时，在文件所在页核对头部 cwd。`--section` 与 `--text-offset` 仅用于单文件分段展开。`memory search --store DIR --query TEXT` 在选定目录按角色逐份检查正文，按实际命中分页。`memory search --project` 对按目录归属的客户端先限定工作区，再读符合条件的 Markdown。Codex 的全局摘要按文件头部归属项目，按项目检索仍需编目。Claude Code 多路径读取只核对这些文件所在目录的会话归属。省略 store 的检索会枚举已知目录。纯文件读取返回 `metadata_scope=file`，解析目录归属时为 `store`。两者都保留文件自身的 SHA256、frontmatter、原生会话线索及其自带的归属。此范围的 `indexed`、`migrated` 为 null，`duplicate_of`、`same_session_as` 为空数组，尚未计算跨文件关系。读取时文件被替换或变更会报告 `source_changed_during_read` 并丢弃该次正文。
 
 需要跨文件查重、索引链接关系、Codex 文件级项目归属或迁移记录时，使用 `locate/list`，或在 `read/search` 加 `--catalog-metadata`。下表的会话扫描与范围外告警描述编目模式。
+
+连续取清单用 `memory files --format jsonl`。一次枚举后从 `--offset` 起逐行输出，每行至多 `--limit` 项，空清单也输出一页。需要目录归属时加 `--resolve-project`，同一进程只解析一次。Claude Code、Qoder CN 和 WorkBuddy 的归属解析可能需要遍历会话记录。每页检查告警，读到 `next_offset=null` 结束。单独重启命令会重新枚举。
+
+连续读取单个长文件用 `memory read --path FILE --format jsonl`，每行是一个 JSON 页，`--max-chars` 控制每页字符数。文件模式一次读取完整原件，计算 SHA256、解析元数据并脱敏。首项提供完整文件元数据，后续项只带 `path`、`role`、`source_ref`、`sha256`、正文和长度、偏移、截断及章节边界。指定 `--section` 时在章节结尾停止，围栏内的标题不分章。指定 `--text-offset` 时从该位置读到文件结尾。读到 `next_text_offset=null` 即到本次范围末尾，也可提前关闭管道。单独启动数字偏移查询会重新校验当时的完整文件。
 
 ## 共同信封
 
@@ -47,9 +52,11 @@ read.py doctor [--candidates]
 
 Claude 编目按编码目录在当前调用内复用扫描结果，不访问全量会话缓存。编目指定单文件或 store 时，其他 store 仍枚举文件并计算 SHA256，以保留 `duplicate_of`，但不计算其项目归属、不进入输出。`projects` 仍扫描全部会话；来源告警挂到该文件涉及 cwd 的项目行，没有产出任何 cwd 的来源告警保留为全局缺口。
 
-`read` 的文件在正文读取期间失败时，保留文件元数据和告警，不返回 `text`；`search` 遇到同类失败时不返回该文件，改为一条全局 `memory_read_error: <path>`，使 `scan_complete=false`，且不重复计入 `warnings_outside_filter`。
+`read` 初次编目失败时只返回文件定位信息和告警，编目后正文无法读取时保留已取得的元数据和告警，两种情况都不返回 `text`。所选范围内未能编目的文件会降低 `list/search` 覆盖率。无法读到 Codex 摘要头部时，无法按项目排除该文件，也要报告缺口。`search` 跳过不可读文件并在全局报告 `memory_read_error: <path>`，使 `scan_complete=false`，且不重复计入 `warnings_outside_filter`。
 
-`read/search` 的 `sha256` 对应本次正文读取所用的完整原始字节，计算发生在遮蔽与分页之前；与编目值不同时加局部告警 `source_changed_during_read: <path>`。变化条目在当前页返回时计入缺口，`scan_complete=false`；search 中因关键词或分页未返回的变化条目计入 `warnings_outside_filter`。
+`read/search` 的 `sha256` 对应本次正文读取所用的完整原始字节，计算发生在遮蔽与分页之前。编目或正文读取期间文件版本或内容变化时，丢弃这次正文和过期归属，报告 `source_changed_during_read`。read 仅保留定位信息，search 跳过变化文件并报告全局缺口，`scan_complete=false`。重新定位后再读。
+
+项目目录撞名时，文件条目保留 `store_status=ambiguous` 和 `candidates`。指定 `--project` 时，read 不返回归属未定的正文，search 跳过此目录并报告 `ambiguous_project`。先用清单核对候选，确认来源后可按明确路径读取。Codex 自动化显式配置的多个工作区按配置匹配。
 
 `coverage.total_items` 是筛选后的总项数；`scan_complete` 仅在本页无缺口告警、全局无缺口且无下一页时为 true。`compressed_twin:` 为提示类前缀，不参与缺口判定；范围外局部告警也不降低本页覆盖率。`has_more`、`next_offset` 描述项目或文件分页，长正文继续使用 `next_text_offset`。
 
@@ -90,7 +97,9 @@ Codex V1/V2 正规 store 另有 `last_written`。仅 `memory locate` 计算 `rec
 
 每项含 `path`、`aliases`、`exists`（true / false / `unmounted`）、`sessions={count,first,last}`、`memory={stores,files}`、`flags`、`parent`、`children`。按最近会话使用时间排序。未唯一归属的记忆不计入某一候选的文件数。
 
-`--since` 只过滤会话计数、first/last 和排序依据；`memory_without_sessions` 按全部会话判断，含同 inode 的别名。保留已有行选择规则：有记忆的项目继续显示，仅有旧会话且未由其他条件引入的项目不显示。
+同项目内，文件名有不同原生段标识且与 Codex 线程 ID 一致的分段按一个会话计数，改名或同段副本仍单独统计。ZCode 排除已删除会话，目录归属也使用相同范围。
+
+按日期筛选时，项目中无法核实时间的会话报告 `session_time_unknown`，不计入已确认数量。Antigravity CLI 在旧索引与较新原件冲突时会核对文件尾部。`--since` 只过滤会话计数、first/last 和排序依据。`memory_without_sessions` 按全部会话判断，含同 inode 的别名。保留已有行选择规则：有记忆的项目继续显示，仅有旧会话且未由其他条件引入的项目不显示。
 
 `parent` 为最近祖先项目行的主路径，比较时同时检查主路径及 aliases；宽根不参与父子关系，没有祖先时为 null。`children` 为 parent 指向本行的直接子项目数。两项均在 --project 筛选与分页之前计算，筛选后保留原值，供调用方按父项目分组。
 

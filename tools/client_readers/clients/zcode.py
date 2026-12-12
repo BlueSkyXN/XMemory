@@ -43,9 +43,10 @@ def sessions(ctx):
         with database(path) as con:
             names = columns(con, 'session', ['id', 'directory', 'time_created', 'time_updated'])
             identity = 'workspace_id' if 'workspace_id' in names else 'NULL AS workspace_id'
+            active = ' WHERE time_deleted IS NULL' if 'time_deleted' in names else ''
             return [dict(id=r['id'], source=str(path), cwds=[r['directory']],
                          workspace_id=r['workspace_id'], first=iso(r['time_created']), last=iso(r['time_updated']))
-                    for r in con.execute('SELECT id,directory,time_created,time_updated,' + identity + ' FROM session')
+                    for r in con.execute('SELECT id,directory,time_created,time_updated,' + identity + ' FROM session' + active)
                     if isinstance(r['directory'], str) and r['directory']]
     except (sqlite3.Error, ReaderError):
         ctx.warnings.append('session_metadata_unreadable: ' + str(path))
@@ -60,8 +61,9 @@ def workspace_owners(ctx):
         with database(path) as con:
             names = columns(con, 'session', ['id', 'directory', 'time_created', 'time_updated'])
             identity = 'workspace_id' if 'workspace_id' in names else 'NULL AS workspace_id'
+            active = ' WHERE time_deleted IS NULL' if 'time_deleted' in names else ''
             return [(r['directory'], r['workspace_id']) for r in con.execute(
-                'SELECT DISTINCT directory, ' + identity + ' FROM session')
+                'SELECT DISTINCT directory, ' + identity + ' FROM session' + active)
                 if isinstance(r['directory'], str) and r['directory']]
     except (sqlite3.Error, ReaderError):
         ctx.warnings.append('session_metadata_unreadable: ' + str(path))

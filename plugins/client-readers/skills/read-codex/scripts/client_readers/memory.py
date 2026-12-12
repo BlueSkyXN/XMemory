@@ -143,15 +143,15 @@ def outline(text):
     """字符偏移基于完整遮蔽后的文本；代码围栏内的 # 不算标题。"""
     result, offset, fence = [], 0, None
     for line in text.splitlines(keepends=True):
-        stripped = line.lstrip()
-        marker = re.match(r'(`{3,}|~{3,})', stripped)
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)', line.rstrip('\r\n'))
         if marker:
-            if fence is None:
-                fence = marker[1][0]
-            elif marker[1][0] == fence:
+            token, suffix = marker.groups()
+            if fence is None and (token[0] == '~' or '`' not in suffix):
+                fence = token
+            elif fence and token.startswith(fence) and not suffix.strip(' \t'):
                 fence = None
         elif fence is None:
-            match = re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line.rstrip('\r\n'))
+            match = re.match(r'^ {0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$', line.rstrip('\r\n'))
             if match:
                 result.append(dict(section=len(result), level=len(match[1]), title=match[2], text_offset=offset))
         offset += len(line)
@@ -249,6 +249,11 @@ class FileChanged(OSError):
     pass
 
 
+def read_warning(path, exc):
+    reason = 'source_changed_during_read' if isinstance(exc, FileChanged) else 'memory_read_error'
+    return reason + ': ' + str(path)
+
+
 def read_file_bytes(entry):
     path = Path(entry['path'])
     with path.open('rb') as stream:
@@ -264,12 +269,19 @@ def read_file_bytes(entry):
 
 def file_entry(ctx, item, path):
     stat = path.stat()
-    return dict(path=str(path), rel=path.relative_to(item['path']).as_posix(),
+    entry = dict(path=str(path), rel=path.relative_to(item['path']).as_posix(),
                 role=ctx.adapter.role(item, path), size=stat.st_size, mtime=iso(stat.st_mtime),
                 sha256=None, frontmatter={}, frontmatter_partial=[], native_session=None,
                 project=item['project'], indexed=None, duplicate_of=[], same_session_as=[], migrated=None,
-                _store=item['path'], _version=file_version(stat), _candidates=item['candidates'],
+                _store=item['path'], _version=file_version(stat),
                 _warnings=list(item.get('_session_warnings', [])))
+    if item['candidates']:
+        entry.update(candidates=item['candidates'], store_status=item['status'])
+        # Codex 自动化可显式配置多个工作区，其他项目目录的多个候选表示归属未定。
+        if ctx.projects and item['layout'] != 'codex-automation' and getattr(ctx, 'command', None) == 'memory':
+            entry['_ambiguous'] = True
+            entry['_warnings'].append('ambiguous_project: ' + item['path'] + '；请核对候选目录后按原件读取')
+    return entry
 
 
 def describe_file(ctx, item, entry, raw, include_outline):
@@ -303,8 +315,9 @@ def catalogue(ctx, include_outline=False, include_backups=False):
             try:
                 entry = file_entry(ctx, item, path)
                 text = ''
-                if path.suffix.lower() == '.md' or (entry['role'] == 'backup' and include_backups):
-                    text = describe_file(ctx, item, entry, path.read_bytes(), include_outline)
+                if not entry.get('_ambiguous') and (path.suffix.lower() == '.md' or
+                                                   (entry['role'] == 'backup' and include_backups)):
+                    text = describe_file(ctx, item, entry, read_file_bytes(entry), include_outline)
                 if entry['role'] == 'index':
                     targets = links(text, Path(item['path']), path)
                     indexes.append((entry, targets))
@@ -317,7 +330,11 @@ def catalogue(ctx, include_outline=False, include_backups=False):
                 entries.append(entry)
                 own.append(entry)
             except (OSError, UnicodeError, ValueError) as exc:
-                item['_warnings'].append('memory_read_error: ' + str(path) + '; ' + type(exc).__name__)
+                warning = read_warning(path, exc)
+                item['_warnings'].append(warning)
+                item.setdefault('_failed_files', []).append(dict(
+                    path=str(path), rel=path.relative_to(item['path']).as_posix(), role=ctx.adapter.role(item, path),
+                    _unreadable=True, _warnings=[warning]))
         if indexes:
             actual = {str(Path(e['path']).resolve()) for e in own}
             for entry in own:
@@ -349,7 +366,7 @@ def public(item):
 def selected_project(item, projects):
     if not projects:
         return True
-    candidates = ([item['project']['path']] if item.get('project') else []) + item.get('candidates', item.get('_candidates', []))
+    candidates = ([item['project']['path']] if item.get('project') else []) + item.get('candidates', [])
     return any(project_contains(path, wanted) for path in candidates for wanted in projects)
 
 
@@ -481,7 +498,17 @@ def read_files(ctx, args):
             ctx.warnings.extend(store_warnings)
     if args.action == 'search':
         return render_files(ctx, args, entries)
+    if getattr(args, 'format', 'json') == 'jsonl':
+        return inventory_pages(ctx, entries, args.offset, args.limit)
     return envelope(ctx, args.action, entries, args.offset, args.limit)
+
+
+def inventory_pages(ctx, entries, offset, limit):
+    """同一清单沿用一次定位和归属解析结果。空清单也输出一页，保留告警。"""
+    while offset is not None:
+        page = envelope(ctx, 'files', entries, offset, limit)
+        yield page
+        offset = page['next_offset']
 
 
 def _normalized_paths(raw):
@@ -499,6 +526,8 @@ def run(ctx, args):
                                               (bool(ctx.projects) and ctx.client != 'workbuddy'))
     ctx.include_recent_injection = args.action == 'locate'
     ctx.memory_targets = _normalized_paths(args.path) if args.action == 'read' else []
+    if getattr(args, 'format', 'json') == 'jsonl' and args.action != 'files' and len(ctx.memory_targets) != 1:
+        raise ReaderError('single_path_required: JSONL 支持 memory files 或 memory read --path 单个文件')
     if args.action == 'read':
         if len(ctx.memory_targets) > 1 and (args.section is not None or args.text_offset):
             raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
@@ -519,6 +548,19 @@ def run(ctx, args):
                            (inode(requested) is not None and inode(s['path']) == inode(requested))]
         if not selected_stores:
             raise ReaderError('not_in_store: 未知的客户端存储位置')
+    # 编目失败的文件没有正文，无法进入命中页。按本次范围保留缺口，不能据此断言无匹配。
+    failed = []
+    for item in selected_stores:
+        for entry in item.get('_failed_files', ()):
+            if args.role and entry['role'] not in args.role:
+                continue
+            # Codex 摘要要读到文件头才能排除其他项目。
+            if not selected_project(item, ctx.projects) and not (ctx.client == 'codex' and entry['role'] == 'session_summary'):
+                continue
+            if args.action == 'read':
+                failed.append(entry)
+            elif args.action in ('list', 'search') or (args.action == 'locate' and ctx.projects and ctx.client == 'codex'):
+                ctx.warnings.extend(entry['_warnings'])
     selected_stores = [s for s in selected_stores if selected_project(s, ctx.projects) or
                        (ctx.client == 'codex' and s['layout'] in ('codex-v1', 'codex-v2') and
                         any(e['_store'] == s['path'] and selected_project(e, ctx.projects) for e in files))]
@@ -534,6 +576,8 @@ def run(ctx, args):
         matched_entries = []
         for requested in ctx.memory_targets:
             matches = [e for e in selected if Path(e['path']).resolve() == requested]
+            if not matches:
+                matches = [e for e in failed if Path(e['path']).resolve() == requested]
             if not matches and inode(requested) is not None:
                 matches = [e for e in selected if inode(e['path']) == inode(requested) and
                            project_contains(str(requested), str(Path(e['_store']).resolve()))]
@@ -554,7 +598,14 @@ def render_files(ctx, args, selected):
     total = len(selected) if reading else None
     page = selected[args.offset:args.offset + args.limit] if reading else selected
     results = []
+    text = ''
     for entry in page:
+        if entry.get('_ambiguous') or entry.get('_unreadable'):
+            if reading:
+                results.append(entry)
+            else:
+                ctx.warnings.extend(entry['_warnings'])
+            continue
         if entry['role'] == 'backup' and not args.include_backups:
             continue
         if entry['role'] == 'unknown':
@@ -562,28 +613,30 @@ def render_files(ctx, args, selected):
                 raise ReaderError('unsupported_memory_file')
             continue
         try:
+            raw = read_file_bytes(entry)
             if ctx.file_only:
-                raw = read_file_bytes(entry)
-                text = redact(describe_file(ctx, entry['_file_store'], entry, raw, args.outline))
+                text = redact(describe_file(ctx, entry['_file_store'], entry, raw, False))
+                if args.outline:
+                    entry['outline'] = outline(text)
                 if reading and ctx.projects and ctx.client == 'codex' and not selected_project(entry, ctx.projects):
                     raise ReaderError('not_in_store: 记忆文件未归属所选项目')
             else:
-                raw = Path(entry['path']).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != entry['sha256']:
+                    raise FileChanged()
                 text = redact(raw.decode('utf-8'))
-                digest = hashlib.sha256(raw).hexdigest()
-                if digest != entry['sha256']:
-                    entry['_warnings'].append('source_changed_during_read: ' + entry['path'])
-                entry['sha256'] = digest
             ctx._memory_warnings.update(entry['_warnings'])
         except (OSError, UnicodeError) as exc:
-            reason = 'source_changed_during_read' if isinstance(exc, FileChanged) else 'memory_read_error'
-            warning = reason + ': ' + entry['path']
+            warning = read_warning(entry['path'], exc)
             if args.action == 'search':
                 ctx.warnings.append(warning)
             else:
                 entry['_warnings'].append(warning)
                 ctx._memory_warnings.add(warning)
-                results.append(dict(entry))
+                if isinstance(exc, FileChanged):
+                    # 编目时的项目、同源关系和目录不能用于替换后的文件。
+                    results.append({k: entry[k] for k in ('path', 'rel', 'role', '_warnings')})
+                else:
+                    results.append(dict(entry))
             continue
         start, end = args.text_offset, len(text)
         if args.action == 'search':
@@ -592,7 +645,7 @@ def render_files(ctx, args, selected):
                 continue
             start = max(0, pos - args.max_chars // 3)
         if args.section is not None:
-            headings = outline(text)
+            headings = entry['outline'] if ctx.file_only and args.outline else outline(text)
             if args.section >= len(headings):
                 raise ReaderError('section_not_found')
             start = headings[args.section]['text_offset']
@@ -608,4 +661,26 @@ def render_files(ctx, args, selected):
     for item, original in zip(output['items'], results if reading else results[args.offset:args.offset + args.limit]):
         if 'text' in original:
             item['text'] = original['text']
+    if getattr(args, 'format', 'json') == 'jsonl':
+        return text_pages(output, text, args.max_chars)
     return output
+
+
+def text_pages(first, text, width):
+    """从同一次校验、脱敏后的单文件读取中逐页输出，沿用第一页的来源与章节边界。"""
+    yield first
+    if not first['items']:
+        return
+    item = first['items'][0]
+    start = item.get('next_text_offset')
+    if start is None:
+        return
+    # 保留每页的原件身份和偏移。目录、文件头、查重关系只随第一页传输。
+    source = {key: item[key] for key in ('path', 'role', 'source_ref', 'sha256', 'text_chars', 'section_end')}
+    while start is not None:
+        end = item['section_end']
+        stop = min(start + width, end)
+        following = stop if stop < end else None
+        page = dict(source, text=text[start:stop], text_offset=start, next_text_offset=following, truncated=True)
+        yield dict(first, items=[page])
+        start = following

@@ -15,6 +15,8 @@ import threading
 PTR = c.c_void_p
 INT = c.c_int
 READONLY, CANTOPEN, IOERR_SHMMAP = 8, 14, 10 | (21 << 8)
+READONLY_CANTINIT = READONLY | (5 << 8)
+SHM_EXCLUSIVE = 8
 OPEN_READONLY, OPEN_READWRITE, OPEN_CREATE, OPEN_DELETEONCLOSE, OPEN_EXCLUSIVE = 1, 2, 4, 8, 16
 OPEN_MAIN_DB, OPEN_WAL = 0x100, 0x80000
 wal_open_denied = ContextVar("client_reader_wal_open_denied", default=False)
@@ -39,19 +41,39 @@ Open = c.CFUNCTYPE(INT, PTR, PTR, PTR, INT, c.POINTER(INT))
 Close = c.CFUNCTYPE(INT, PTR)
 Delete = c.CFUNCTYPE(INT, PTR, PTR, INT)
 ShmMap = c.CFUNCTYPE(INT, PTR, INT, INT, INT, c.POINTER(PTR))
+ShmLock = c.CFUNCTYPE(INT, PTR, INT, INT, INT)
+ShmBarrier = c.CFUNCTYPE(None, PTR)
 ShmUnmap = c.CFUNCTYPE(INT, PTR, INT)
 
 
-def read_only_methods(original):
+def read_only_methods(original, detached_wal):
     """复制固定大小的方法表；数据库页面仍由系统 SQLite 直接读取。"""
     source = c.cast(original, c.POINTER(Methods)).contents
     if source.iVersion not in (1, 2, 3):
         raise sqlite3.OperationalError('不支持当前 SQLite 文件接口版本')
     if source.iVersion == 1 or not source.xShmMap:
+        if detached_wal:
+            raise sqlite3.OperationalError('当前 SQLite 文件接口无法只读恢复 WAL 索引')
         return None
     methods = Methods()
     size = c.sizeof(Methods) if source.iVersion >= 3 else Methods.xFetch.offset
     c.memmove(c.byref(methods), original, size)
+    if detached_wal:
+        # SQLite 收到 READONLY_CANTINIT 后会在连接私有内存中恢复最后一次已提交事务。
+        # 没有共享索引可加锁。主库仍走原生锁，调用方在交付结果前核对主库和日志代次。
+        @ShmMap
+        def missing_index(file, page, size, extend, result):
+            result[0] = None
+            return READONLY_CANTINIT
+
+        lock = ShmLock(lambda file, offset, count, flags: READONLY if flags & SHM_EXCLUSIVE else 0)
+        barrier = ShmBarrier(lambda file: None)
+        unmap = ShmUnmap(lambda file, delete: 0)
+        for field, callback in (('xShmMap', missing_index), ('xShmLock', lock),
+                                ('xShmBarrier', barrier), ('xShmUnmap', unmap)):
+            setattr(methods, field, c.cast(callback, PTR).value)
+        return methods, missing_index, lock, barrier, unmap
+
     native_map = ShmMap(source.xShmMap)
     native_unmap = ShmUnmap(source.xShmUnmap)
 
@@ -72,7 +94,7 @@ def read_only_methods(original):
 
 
 class ReadOnlyVFS:
-    def __init__(self, allow_wal):
+    def __init__(self, allow_wal, detached_wal):
         import _sqlite3
         if os.name == 'nt':
             # 只使用当前解释器已加载的 SQLite，避免另行查找或加载同名 DLL。
@@ -117,7 +139,7 @@ class ReadOnlyVFS:
                 try:
                     with self.method_lock:
                         if original not in self.methods:
-                            self.methods[original] = read_only_methods(original)
+                            self.methods[original] = read_only_methods(original, detached_wal)
                         wrapper = self.methods[original]
                     if wrapper is not None:
                         pointer[0] = c.addressof(wrapper[0])
@@ -141,14 +163,15 @@ class ReadOnlyVFS:
 _lock = threading.Lock()
 
 
-@lru_cache(maxsize=2)
-def _registered(allow_wal):
-    return ReadOnlyVFS(allow_wal)
+# SQLite 在整个进程内保留已注册的 VFS 指针，三种模式的回调需要同样的生命周期。
+@lru_cache(maxsize=None)
+def _registered(allow_wal, detached_wal):
+    return ReadOnlyVFS(allow_wal, detached_wal)
 
 
-def name(*, allow_wal):
+def name(*, allow_wal, detached_wal=False):
     with _lock:
         try:
-            return _registered(allow_wal).name
+            return _registered(allow_wal, detached_wal).name
         except (AttributeError, OSError) as exc:
             raise sqlite3.OperationalError('当前 SQLite 无法提供只读文件接口') from exc

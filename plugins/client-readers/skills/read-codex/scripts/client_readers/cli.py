@@ -21,7 +21,9 @@ def parser(client):
         command.add_argument('--project', nargs='+', action='extend', default=[])
         command.add_argument('--offset', type=sessions.nonnegative, default=0)
         command.add_argument('--limit', type=sessions.positive, default=40)
-        command.add_argument('--format', choices=('json', 'markdown'), default='json')
+        formats = ('json', 'markdown', 'jsonl') if name == 'memory' else ('json', 'markdown')
+        command.add_argument('--format', choices=formats, default='json',
+                             help='jsonl 按行连续输出文件清单或单篇正文的各页' if name == 'memory' else None)
         if name == 'projects':
             command.add_argument('--since', type=sessions.date_arg)
         else:
@@ -86,7 +88,17 @@ def main(client, argv=None):
             error['object_type'] = 'memory'
         print(json.dumps(error, ensure_ascii=False))
         return 2
-    if getattr(args, 'format', 'json') == 'json':
+    if getattr(args, 'format', 'json') == 'jsonl':
+        try:
+            for page in output:
+                print(json.dumps(page, ensure_ascii=False), flush=True)
+        except BrokenPipeError:
+            # 下游已取够正文。关闭管道，避免退出时重复刷新已关闭的接收端。
+            try:
+                sys.stdout.close()
+            except BrokenPipeError:
+                pass
+    elif getattr(args, 'format', 'json') == 'json':
         print(json.dumps(output, ensure_ascii=False, indent=2))
     else:
         print(f'# {client} · {args.command}\n')
