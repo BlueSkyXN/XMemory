@@ -1,0 +1,77 @@
+name: Release
+run-name: ${{ inputs.publish && '正式发布' || '只读演练' }} · ${{ github.ref_name }} · ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 正式发布清单中的版本（默认仅演练）
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.publish && 'xmemory-publish' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  reject-other-refs:
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::请从 main 手动发起演练或发布"
+          exit 1
+
+  validate:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/validate.yml
+
+  preview:
+    needs: validate
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified
+      - name: Compare with published releases without writing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ needs.validate.outputs.bundle }}
+        shell: bash
+        run: python3 -B tools/publish_release.py "$RUNNER_TEMP/verified" --bundle "$BUNDLE" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified
+      - name: Publish verified files and check Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ needs.validate.outputs.bundle }}
+        shell: bash
+        run: python3 -B tools/publish_release.py "$RUNNER_TEMP/verified" --bundle "$BUNDLE" --publish | tee -a "$GITHUB_STEP_SUMMARY"

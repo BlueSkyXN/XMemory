@@ -55,4 +55,6 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tools/build_release.py --output dist/new-build
 ```
 
-构建仅生成本地归档。许可证：[GNU GPL v3](LICENSE)。
+本地构建只生成归档。PR 和主分支由 [Validate](.github/workflows/validate.yml) 自动验证。维护者从 [Release](https://github.com/BlueSkyXN/XMemory/actions/workflows/release.yml) 手动发起演练或正式发布，详见[发布与重试](docs/development.md#发布与重试)。
+
+许可证：[GNU GPL v3](LICENSE)。

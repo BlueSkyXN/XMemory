@@ -4,6 +4,10 @@
 
 本分支为 XMemory 1.9.0 / Client Readers 0.4.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
 
+## 发行工作流验证（2026-12-12）
+
+以 `bbe19b5` 为基线，`tests.test_release` 离线模拟草稿创建、上传中断、标签冲突、重复执行、版本回退及发布后的回读。用 `python3 -B tools/verify_release.py <构建目录>` 核对三个 ZIP、同名校验文件和包内清单。解压后的读取器执行文件优先和来源范围回归，并验证读取 70 页合成 Markdown 期间不打开相邻的 4 GiB 稀疏库。只读演练对照 GitHub 现有附件的大小和摘要，正式写入由[手动发布工作流](development.md#发布与重试)单独触发。
+
 ## 1.9.0 候选的历史查询、来源归属与独立采集（2026-12-12）
 
 基线为 `422ee0e`。在 macOS 上，Python 3.11.9 全套 267 项、系统 Python 3.9.6 运行时六组 250 项、Python 3.15.2 的 `tests.test_file_first` 和 `tests.test_reader_scope` 共 60 项通过，均无跳过。命令见[开发指南](development.md)。[本轮新增的 13 项回归](../tests/test_reader_scope.py)使用虚构来源。

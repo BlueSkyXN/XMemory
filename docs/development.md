@@ -78,6 +78,7 @@ python3 -B -m unittest discover -s tests -v
 
 ```bash
 python3 -B tools/build_release.py --output dist/release-check
+python3 -B tools/verify_release.py dist/release-check
 ```
 
 | 当前产物 | 内容与文档位置 |
@@ -110,7 +111,7 @@ python3 -B tools/build_client_readers.py --output dist/readers-check
 
 | 环境 | 执行内容 |
 |---|---|
-| Ubuntu / Python 3.11 | 包检查、全套 unittest、整套与读取器归档构建 |
+| Ubuntu / Python 3.11 | 包检查、全套 unittest、构建三份发行包、解压验收并保留产物。PR 和主分支推送还检查读取器独立构建 |
 | Ubuntu / Python 3.9 | status、会话、原生记忆、运行环境、文件优先读取和来源范围六组测试 |
 | Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的六组运行时测试 |
 | Ubuntu / Python 3.11 + zstandard | 在 CI runner 安装可选后端，执行 `tests.ci_zstandard_backend` |
@@ -124,6 +125,27 @@ python3 -B evals/v1.7.0/make_fixture.py /absolute/path/to/new-evaluation --repo 
 ```
 
 实验目录放在任何 Git 仓库之外：客户端会沿工作目录向上加载 `AGENTS.md`，放在源码 worktree 内时基线也会读到候选的仓库说明。基线源码用 `git archive <提交>` 导出到新目录。生成器拒绝覆盖已有目录，不调用模型。模型评测按对应 README 的场景、授权与判据执行，保留失败轮及原始产物；夹具预检、程序测试和模型评分分别记录。
+
+## 发布与重试
+
+PR 和推送到 `main` 自动运行 Validate。构建任务将三个 ZIP 和三个同名校验文件保存到本次运行的 Artifacts，保留 7 天。产物名称包含提交 SHA、运行编号和尝试次数。是否通过全部检查要看四个任务的结果。
+
+1. 在版本 PR 中更新两个插件各自的清单、对应市场条目和安装说明。XMemory 版本决定整套发行标签。读取器包内容保持一致时可沿用其版本，技能、README 或验证文档导致独立读取器包变化时需要升级读取器版本。工作流不会替维护者修改版本号。
+2. 合并后打开 [Actions → Release](https://github.com/BlueSkyXN/XMemory/actions/workflows/release.yml)，选择 `main`。默认执行只读演练。确认要对外发布时，勾选正式发布并运行。也可以在仓库中使用下列命令，按目的选择其中一条。
+
+```bash
+# 只读演练
+gh workflow run release.yml --ref main -f publish=false
+
+# 正式发布
+gh workflow run release.yml --ref main -f publish=true
+```
+
+[Release 工作流](../.github/workflows/release.yml) 固定触发时的提交，复用 Validate 的四个任务。构建任务核对内外 SHA256、ZIP 目录及逐文件内容，在隔离目录执行打包后的入口和读取器回归。验证通过后，后续任务按同次运行的 artifact ID 取得附件，复核提交和六个文件的摘要。正式发布串行执行，只有发布任务有 `contents: write` 权限，使用 GitHub 自动签发的临时令牌。
+
+演练只读 GitHub 元数据。已发布版本与当前提交不同、六份附件相同时，会提示该版本已发布及标签所指的提交。正式发布遇到标签指向其他提交、旧版本回退或同名包内容冲突时停止。新版本自动生成发布说明，建立草稿，逐个核对 GitHub 返回的附件名、状态、大小及摘要，再创建标签并公开，最后检查标签、发行页和 Latest。
+
+上传中断时在原运行中重试失败任务。若产物已过期，重新运行原工作流的全部任务。流程仅接续提交与附件摘要一致、带本工作流标记的草稿，跳过已匹配的附件。若公开成功后回读中断，重试会核对已发布版本。遇到重复草稿、未完成的同名附件或摘要冲突，先核对对应草稿和日志，流程不会删除附件、移动标签或覆盖正式版。发布完成后，客户端升级和正式记忆采集仍需分别执行。
 
 ## 验证记录与交付
 
