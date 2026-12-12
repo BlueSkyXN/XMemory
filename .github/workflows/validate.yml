@@ -5,6 +5,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      artifact_id:
+        description: 本次运行的发行附件 ID
+        value: ${{ jobs.validate.outputs.artifact_id }}
+      bundle:
+        description: 绑定提交和六份附件的 SHA256
+        value: ${{ jobs.validate.outputs.bundle }}
 
 permissions:
   contents: read
@@ -12,15 +20,20 @@ permissions:
 jobs:
   validate:
     name: Package checks, tests and builds
+    outputs:
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      bundle: ${{ steps.verify.outputs.bundle }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: "3.11"
       - name: Check XMemory package
@@ -31,8 +44,21 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Build XMemory archives
         run: python -B tools/build_release.py --output "$RUNNER_TEMP/xmemory-release"
+      - name: Verify archives and run packaged readers
+        id: verify
+        run: python -B tools/verify_release.py "$RUNNER_TEMP/xmemory-release"
       - name: Build Client Readers archives
+        if: github.event_name != 'workflow_dispatch'
         run: python -B tools/build_client_readers.py --output "$RUNNER_TEMP/client-readers-release"
+      - name: Save verified release files
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xmemory-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/xmemory-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   runtime-python39:
     # 技能运行时要能在 macOS 自带的 python3（3.9）上跑；Ubuntu 26.04 无预编译 3.9，固定 24.04。
@@ -43,9 +69,11 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: "3.9"
       - name: Run runtime and reader tests
@@ -59,9 +87,11 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: "3.11"
       - name: Run reader and memory tests
@@ -75,9 +105,11 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: "3.11"
       - name: Install optional backend on CI runner
