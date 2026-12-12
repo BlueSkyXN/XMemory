@@ -29,16 +29,23 @@ def run(ctx, args):
         return rows[path]
     for path in ctx.projects:
         ensure(path)
-    sessions = ctx.adapter.project_sessions(ctx, args.since) if ctx.client == 'codex' else ctx.sessions
+    sessions = ctx.adapter.project_sessions(ctx, args.since) if hasattr(ctx.adapter, 'project_sessions') else ctx.sessions
     for session in sessions:
-        if args.since and epoch(session.get('last')) < args.since:
+        last = epoch(session.get('last'), None)
+        if args.since is not None and last is None:
+            warning = f"session_time_unknown: {session['source']}；无法核对最近活动，未计入时间范围"
+            ctx._memory_warnings.add(warning)
+            for path in session['cwds']:
+                ensure(path)['_warnings'].append(warning)
+            continue
+        if args.since is not None and last < args.since:
             if ctx.client == 'codex' and ctx.session_warnings.get(session['source']):
                 for path in session['cwds']:
                     ensure(path)
             continue
         for path in session['cwds']:
             row = ensure(path)
-            row['_sessions'].add((session['source'], session.get('id')))
+            row['_sessions'].add((session.get('count_source', session['source']), session.get('id')))
             for field, operation in (('first', min), ('last', max)):
                 values = [v for v in (row['sessions'][field], session.get(field)) if v]
                 row['sessions'][field] = operation(values, key=epoch) if values else None

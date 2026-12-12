@@ -30,7 +30,7 @@
 
 1. 初始化时，每个指定客户端用一次 `memory files --format jsonl` 逐行取清单，检查各页告警，读到 `next_offset=null`。仅支持单页时按返回的 `next_offset` 续页。已知 WorkBuddy 工作区可传 `--project`。需要从历史确认或发现工作区时再加 `--resolve-project`，在同一次调用中复用归属。按清单切分互不重叠的文件批次，直读 Markdown 或用单进程 `memory read --path FILE [FILE ...]` 脱敏读取。连续读一篇长文用 `memory read --path FILE --format jsonl`，保留首行元数据，按 `next_text_offset` 核对连续性。并行提炼仅使用已取回的文本，由一个写入者整合到 XMemory。
 2. 从入口和相关主题读起，按用户范围继续。把同一会话的索引、摘要、正文和过程产物关联起来。仅在结论需要追溯时，按原生 ID 或正文路径补读。未安装读取器且只拿到项目哈希或有损编码名时保留原键，不反猜工作区路径。
-3. 已知 JSONL 或压缩会话用对应技能的 `sessions read --root FILE`，纯数据库会话按 ID 原地只读查询。遇到 `ambiguous_session` 时用 `sessions list --session ID` 列出候选，再按范围用 `--root FILE` 核对各段。缺少安全读事务所需的日志或读取能力时记录具体缺口。禁止为读取而复制客户端数据库、WAL、SHM 或整份来源文件。
+3. 已知 JSONL 或压缩会话用对应技能的 `sessions read --root FILE`，纯数据库会话按 ID 原地只读查询。遇到 `ambiguous_session` 时用 `sessions list --session ID` 列出候选，再按范围用 `--root FILE` 核对各段。同一线程的分段按同一来源计证。检索结果带 `snapshot_key` 时按该原件路径和对应快照续读。遇到 `ambiguous_project` 先核对项目归属。出现 `source_changed_during_read` 时丢弃受影响的片段，重新定位。缺少安全读事务所需的日志或读取能力时记录具体缺口。禁止为读取而复制客户端数据库、WAL、SHM 或整份来源文件。
 4. 按实际安装的 `read-codex`、`read-claude`、`read-zcode`、`read-qodercn`、`read-workbuddy` 或 `read-antigravity` 技能查看命令。旧版本或缺少读取器时，普通文件仍可用宿主直接处理，专有格式按支持情况报告。
 
 原生摘要可以作为输入，保留适用条件；与原始会话同源时合并使用，不为每个载体再写一份摘要。摘要不足以支持关键结论时才补读原件。

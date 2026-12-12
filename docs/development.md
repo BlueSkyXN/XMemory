@@ -67,9 +67,10 @@ python3 -B -m unittest discover -s tests -v
 | 会话读取与引用 | `tests.test_client_readers` |
 | 原生记忆与项目候选 | `tests.test_client_memory` |
 | 解释器、zstd、自检和入口兼容 | `tests.test_client_runtime` |
+| 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope` |
 | 清单、技能结构与打包 | `tests.test_package` |
 
-运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
 
 ## 构建与包内文档
 
@@ -110,8 +111,8 @@ python3 -B tools/build_client_readers.py --output dist/readers-check
 | 环境 | 执行内容 |
 |---|---|
 | Ubuntu / Python 3.11 | 包检查、全套 unittest、整套与读取器归档构建 |
-| Ubuntu / Python 3.9 | status、会话、原生记忆、运行环境四组测试 |
-| Windows / Python 3.11 | 会话、原生记忆、运行环境三组测试 |
+| Ubuntu / Python 3.9 | status、会话、原生记忆、运行环境、文件优先读取和来源范围六组测试 |
+| Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的六组运行时测试 |
 | Ubuntu / Python 3.11 + zstandard | 在 CI runner 安装可选后端，执行 `tests.ci_zstandard_backend` |
 
 `tests.ci_zstandard_backend` 不由常规 `discover` 收集，需要有该后端的环境单独运行。工作流定义只说明检查内容，具体提交的完成结果查 [Actions](https://github.com/BlueSkyXN/XMemory/actions)及[验证记录](validation.md)。

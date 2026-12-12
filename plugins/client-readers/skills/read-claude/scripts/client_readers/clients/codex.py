@@ -1,6 +1,5 @@
 """Codex V1/V2 与自动化记忆；按 rollout 首行归属项目。"""
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import re
 import sqlite3
@@ -95,7 +94,7 @@ def state_database(root):
     return max(versions, key=lambda path: int(path.stem[6:]), default=None)
 
 
-def session_index(root, ids, warnings, *, include_metadata=False, report_unmapped=False):
+def session_index(root, ids, warnings, *, include_metadata=False, report_unmapped=False, segmented=()):
     """标题日志优先。一次读取所需线程元数据，限制在本次发现的 ID 内。"""
     result = {}
     index = root / 'session_index.jsonl'
@@ -118,7 +117,8 @@ def session_index(root, ids, warnings, *, include_metadata=False, report_unmappe
                 warnings.append(f'index_entries_without_source: {len(unmatched)} 个标题索引 ID 未匹配当前来源文件名')
         except OSError:
             warnings.append('title_index_unavailable: ' + str(index))
-    missing = sorted(ids if include_metadata else ids - result.keys())
+    # 标题日志不能确定当前分段。单段命中标题时仍然无需查询线程库。
+    missing = sorted(ids if include_metadata else (ids - result.keys()) | ids.intersection(segmented))
     db = state_database(root) if missing else None
     if db is not None:
         try:
@@ -149,32 +149,6 @@ def session_index(root, ids, warnings, *, include_metadata=False, report_unmappe
     return result
 
 
-def recent_activity(path, since):
-    """仅在索引会排除较新原件时找续聊证据。改写时间与无法核实的尾部都不能证明命中。"""
-    if path.suffix == '.zst':
-        return None
-    try:
-        with path.open('rb') as stream:
-            start = max(0, stream.seek(0, 2) - 64 * 1024)
-            stream.seek(start)
-            lines = stream.read(64 * 1024).splitlines()
-    except OSError:
-        return None
-    if start:
-        lines = lines[1:]  # 第一段可能从某条记录中间开始。
-    latest = None
-    for line in lines[-32:]:
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeError):
-            continue
-        stamp = row.get('timestamp') if isinstance(row, dict) else None
-        instant = epoch(stamp, None)
-        if instant is not None and instant >= since and (latest is None or instant > epoch(latest)):
-            latest = iso(stamp)
-    return latest
-
-
 def project_activity_index(root):
     index = state_database(root)
     if index is None:
@@ -196,6 +170,9 @@ def project_activity_index(root):
 def project_sessions(ctx, since):
     if not ctx.sessions:
         return
+    from ..sessions import filename_id, rollout_families
+    families = rollout_families(Path(s['source']) for s in ctx.sessions
+                                if s['id'] == filename_id('codex', Path(s['source'])))
     activity = project_activity_index(ctx.root)
     for session in ctx.sessions:
         source = session['source']
@@ -210,9 +187,9 @@ def project_sessions(ctx, since):
             warnings.append(f'session_metadata_unreadable: {path}; {type(exc).__name__}')
             last = None
         stamp = max(epoch(session['first']), last or 0)
-        if not stamp and since:
-            warnings.append(f'session_time_unknown: {path}; 无法按最近活动时间筛选')
-        yield dict(session, last=iso(stamp) if stamp else None)
+        # 同一线程的不同段共享计数身份。普通迁移副本和改名文件仍独立统计。
+        key = None if path in families.get(session['id'], {}) else source
+        yield dict(session, last=iso(stamp) if stamp else None, count_source=key)
 
 
 def recent_injection(ctx):

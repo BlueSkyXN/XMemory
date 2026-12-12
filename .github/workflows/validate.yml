@@ -49,7 +49,7 @@ jobs:
         with:
           python-version: "3.9"
       - name: Run runtime and reader tests
-        run: python -B -m unittest tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first -v
+        run: python -B -m unittest tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope -v
 
   runtime-windows:
     name: Memory checks and readers on Windows
@@ -65,7 +65,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Run reader and memory tests
-        run: python -B -m unittest tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first -v
+        run: python -B -m unittest tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope -v
 
   runtime-zstandard:
     name: Optional zstandard backend

@@ -158,7 +158,34 @@ def epoch(value, default=0):
         return default
 
 
+def recent_activity(path, since, field):
+    """仅在索引会排除较新原件时找续聊证据。改写时间与无法核实的尾部都不能证明命中。"""
+    if path.suffix == '.zst':
+        return None
+    try:
+        with path.open('rb') as stream:
+            start = max(0, stream.seek(0, 2) - 64 * 1024)
+            stream.seek(start)
+            lines = stream.read(64 * 1024).splitlines()
+    except OSError:
+        return None
+    if start:
+        lines = lines[1:]  # 第一段可能从某条记录中间开始。
+    latest = None
+    for line in lines[-32:]:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        stamp = row.get(field) if isinstance(row, dict) else None
+        instant = epoch(stamp, None)
+        if instant is not None and instant >= since and (latest is None or instant > epoch(latest)):
+            latest = iso(stamp)
+    return latest
+
+
 def fingerprint(path):
+    path = path.resolve()
     s = path.stat()
     return hashlib.sha256(f"{path}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}".encode()).hexdigest()[:24]
 
@@ -173,6 +200,11 @@ def database_files(path):
             if source == path:
                 raise
             continue
+        except PermissionError as exc:
+            if source == path:
+                raise
+            raise sqlite3.OperationalError(
+                f'sqlite_sidecar_unavailable: 无法核对 {source.name}，请确认读取权限或稍后重试') from exc
         files[source] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     return files
 
@@ -180,10 +212,10 @@ def database_files(path):
 def require_same_files(path, before):
     try:
         unchanged = database_files(path) == before
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError, sqlite3.OperationalError):
         unchanged = False
     if not unchanged:
-        raise sqlite3.OperationalError('source_changed_during_read: 数据库或事务日志已变化，请重读')
+        raise sqlite3.OperationalError('source_changed_during_read: 数据库或日志已变化或无法复核，请重读')
 
 
 def _wal_checksum(pairs, data, state=(0, 0)):

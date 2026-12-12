@@ -15,7 +15,9 @@ XMemory 按[来源表](../../plugins/xmemory/skills/xmemory/references/sources.m
 
 `memory` 的对象是客户端原生记忆文件，`sessions` 的对象是会话。两者分别返回 `object_type=memory` 与 `object_type=session`。会话列表统一区分 `updated_at`（最近活动时间）与 `last_message_at`（最近一次人类发言或 AI 回复正文时间）。抽取可通过 `--view` 直接选择 `user`、`assistant`、`dialogue`、`process`、`full`，或用底层 `--role` 与 `--kind` 组合。缺少原生阶段标记的客户端在同一步骤伴随工具调用时标注 `with_tool_call=true`，保留在 `assistant` 和 `dialogue` 视图。`process` 提取有原生标记的进度、工具事件和代理通信。旧 `--include-tools` 保留原有的宽范围。
 
-按一段时间内发生的交流选材，先用活动跨度找候选，再用 `sessions read --view dialogue` 按消息时间核实。`--time-basis dialogue` 只查最后一次问答。SQLite 的正文检索与最后问答查询优先核验和时间范围相交的会话，保留扫描限额告警。Codex 活动索引与较新原件冲突时，按需核对普通 JSONL 尾部，无法证实的日期保留为未知。
+按一段时间内发生的交流选材，先用活动跨度找候选，再用 `sessions read --view dialogue` 按消息时间核实。`--time-basis dialogue` 只查最后一次问答。SQLite 的正文检索与最后问答查询优先核验和时间范围相交的会话，保留扫描限额告警。Codex 和 Antigravity CLI 的活动索引与较新原件冲突时，按需核对普通 JSONL 尾部，无法证实的日期保留为未知。
+
+同一 Codex 线程的分段在项目内按一个会话计数。标题查询按线程索引确认当前段。跨文件检索时，若同一会话引用对应多份原件，按命中项的 `snapshot_key` 指定文件与快照。编目后文件变化时丢弃本次正文，项目归属存在歧义时保留候选，限定项目的查询跳过未确认的正文。
 
 ## SQLite 的读取边界
 

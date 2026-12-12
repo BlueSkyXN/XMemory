@@ -113,7 +113,7 @@ python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --qu
 
 常用角色包括 `index`、`topic`、`session_summary`、`profile`、`activity`。索引用于导航，实际内容按文件角色读取；备份默认只列元数据，显式 `--include-backups` 才读取正文。
 
-`duplicate_of` 标注同客户端字节相同的文件，`same_session_as` 标注同一原生会话的摘要，`migrated` 标注迁移状态。读取器保留各文件，AI 根据正文差异决定如何整理和计证。`orphan`、`ambiguous` 或 `project=null` 保留未定归属，`near` 只提供查找线索。
+`duplicate_of` 标注同客户端字节相同的文件，`same_session_as` 标注同一原生会话的摘要，`migrated` 标注迁移状态。读取器保留各文件，AI 根据正文差异决定如何整理和计证。`--project` 下遇到 `ambiguous_project` 时跳过该目录的正文，先核实候选。`orphan`、`ambiguous` 或 `project=null` 保留未定归属，`near` 只提供查找线索。
 
 ## 分页与覆盖怎么读
 
@@ -121,8 +121,8 @@ python3 -B "$reader_script" memory search --store "/absolute/path/to/store" --qu
 |---|---|---|
 | 列表、检索或总览还有下一页 | `has_more`、`next_offset` | 原条件不变，将返回值传给 `--offset` |
 | 会话某条正文被截断 | `truncated`、`record_ref`、`next_text_offset` | 用 `sessions read --record` 定位，再以 `--text-offset` 展开；沿用相同的事件类型和角色 |
-| 记忆正文尚未读完 | `next_text_offset` | 连续阅读用单次 `--format jsonl` 逐行取页。单独跳转用同一 `--path` 和 `--text-offset` |
-| JSONL 活文件变化 | 首次 `snapshot` 映射、变化错误 | 后续 read 传该会话对应的 `--snapshot`；发生变化后重新定位 |
+| 记忆正文尚未读完 | `next_text_offset` | 连续阅读用单次 `--format jsonl` 逐行取页，直到 `next_text_offset=null`。末页只含全文的一部分时仍有 `truncated=true`。单独跳转用同一 `--path` 和 `--text-offset` |
+| JSONL 活文件变化 | 首次 `snapshot` 映射、变化错误 | 后续 read 传 `snapshot[session_ref]`。若命中项有 `snapshot_key`，用其路径作为 `--root`，改传 `snapshot[snapshot_key]`。发生变化后重新定位 |
 | 记忆文件读取中变化 | `sha256`、`source_changed_during_read` | 重新列出并核对版本，避免拼接不同版本的正文 |
 | 结果中存在读取缺口 | `coverage`、`warnings` | 按具体来源、格式或上限处理，保留未读范围 |
 | 已扫描告警未在本页返回 | `warnings_outside_filter` | 结合筛选和分页定位范围外告警 |

@@ -52,9 +52,11 @@ read.py doctor [--candidates]
 
 Claude 编目按编码目录在当前调用内复用扫描结果，不访问全量会话缓存。编目指定单文件或 store 时，其他 store 仍枚举文件并计算 SHA256，以保留 `duplicate_of`，但不计算其项目归属、不进入输出。`projects` 仍扫描全部会话；来源告警挂到该文件涉及 cwd 的项目行，没有产出任何 cwd 的来源告警保留为全局缺口。
 
-`read` 的文件在正文读取期间失败时，保留文件元数据和告警，不返回 `text`；`search` 遇到同类失败时不返回该文件，改为一条全局 `memory_read_error: <path>`，使 `scan_complete=false`，且不重复计入 `warnings_outside_filter`。
+`read` 初次编目失败时只返回文件定位信息和告警，编目后正文无法读取时保留已取得的元数据和告警，两种情况都不返回 `text`。所选范围内未能编目的文件会降低 `list/search` 覆盖率。无法读到 Codex 摘要头部时，无法按项目排除该文件，也要报告缺口。`search` 跳过不可读文件并在全局报告 `memory_read_error: <path>`，使 `scan_complete=false`，且不重复计入 `warnings_outside_filter`。
 
-`read/search` 的 `sha256` 对应本次正文读取所用的完整原始字节，计算发生在遮蔽与分页之前；与编目值不同时加局部告警 `source_changed_during_read: <path>`。变化条目在当前页返回时计入缺口，`scan_complete=false`；search 中因关键词或分页未返回的变化条目计入 `warnings_outside_filter`。
+`read/search` 的 `sha256` 对应本次正文读取所用的完整原始字节，计算发生在遮蔽与分页之前。编目或正文读取期间文件版本或内容变化时，丢弃这次正文和过期归属，报告 `source_changed_during_read`。read 仅保留定位信息，search 跳过变化文件并报告全局缺口，`scan_complete=false`。重新定位后再读。
+
+项目目录撞名时，文件条目保留 `store_status=ambiguous` 和 `candidates`。指定 `--project` 时，read 不返回归属未定的正文，search 跳过此目录并报告 `ambiguous_project`。先用清单核对候选，确认来源后可按明确路径读取。Codex 自动化显式配置的多个工作区按配置匹配。
 
 `coverage.total_items` 是筛选后的总项数；`scan_complete` 仅在本页无缺口告警、全局无缺口且无下一页时为 true。`compressed_twin:` 为提示类前缀，不参与缺口判定；范围外局部告警也不降低本页覆盖率。`has_more`、`next_offset` 描述项目或文件分页，长正文继续使用 `next_text_offset`。
 
@@ -95,7 +97,9 @@ Codex V1/V2 正规 store 另有 `last_written`。仅 `memory locate` 计算 `rec
 
 每项含 `path`、`aliases`、`exists`（true / false / `unmounted`）、`sessions={count,first,last}`、`memory={stores,files}`、`flags`、`parent`、`children`。按最近会话使用时间排序。未唯一归属的记忆不计入某一候选的文件数。
 
-`--since` 只过滤会话计数、first/last 和排序依据；`memory_without_sessions` 按全部会话判断，含同 inode 的别名。保留已有行选择规则：有记忆的项目继续显示，仅有旧会话且未由其他条件引入的项目不显示。
+同项目内，文件名有不同原生段标识且与 Codex 线程 ID 一致的分段按一个会话计数，改名或同段副本仍单独统计。ZCode 排除已删除会话，目录归属也使用相同范围。
+
+按日期筛选时，项目中无法核实时间的会话报告 `session_time_unknown`，不计入已确认数量。Antigravity CLI 在旧索引与较新原件冲突时会核对文件尾部。`--since` 只过滤会话计数、first/last 和排序依据。`memory_without_sessions` 按全部会话判断，含同 inode 的别名。保留已有行选择规则：有记忆的项目继续显示，仅有旧会话且未由其他条件引入的项目不显示。
 
 `parent` 为最近祖先项目行的主路径，比较时同时检查主路径及 aliases；宽根不参与父子关系，没有祖先时为 null。`children` 为 parent 指向本行的直接子项目数。两项均在 --project 筛选与分页之前计算，筛选后保留原值，供调用方按父项目分组。
 

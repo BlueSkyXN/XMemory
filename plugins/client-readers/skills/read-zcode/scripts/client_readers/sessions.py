@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
@@ -16,7 +17,7 @@ import sys
 
 from .common import (CLIENTS, MAX_LINE, TEXT_TYPES, ReaderError, columns, database, database_request,
                      epoch, fingerprint, iso, json_rows, jsonl_stem, metadata_rows, parse_iso,
-                     redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
+                     recent_activity, redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
 from . import runtime
 
 
@@ -346,14 +347,15 @@ def sqlite_summaries(client, path, args, warnings):
             field = f"replace({cwd}, '/', char(92))" if os.name == 'nt' else cwd
             where.append(f'({field} = ? COLLATE BINARY OR instr({field}, ?) = 1)')
             params.extend((wanted, wanted + os.sep))
-        order = f'{updated} DESC, {sid} DESC'
+        # 混合秒、毫秒和带时区文本时，须在 LIMIT 之前统一为同一时间轴。
+        con.create_function('reader_epoch', 1, lambda value: epoch(value, None))
+        order = f'reader_epoch({updated}) DESC, {sid} DESC'
         if args.action == 'list' and args.query:
             # SQLite 的内建 lower 只折叠 ASCII。与 JSONL 的标题和 ID 查找使用同一 Unicode 语义。
             con.create_function('reader_casefold', 1, lambda value: '' if value is None else str(value).casefold())
             where.append(f'(instr(reader_casefold(title), ?) > 0 OR instr(reader_casefold({sid}), ?) > 0)')
             params.extend([args.query.casefold()] * 2)
         if args.action != 'read' and (args.since is not None or args.until is not None):
-            con.create_function('reader_epoch', 1, lambda value: epoch(value, None))
             overlap, known = [], []
             for column, op, bound in ((updated, '>=', args.since), (created, '<=', args.until)):
                 if bound is not None:
@@ -361,7 +363,7 @@ def sqlite_summaries(client, path, args, warnings):
                     params.append(bound)
                     known.append(f'reader_epoch({column}) IS NOT NULL')
             possible = f'coalesce(({" AND ".join(overlap)}), 1)'
-            order = f'({" AND ".join(known)}) DESC, reader_epoch({updated}) DESC, {sid} DESC'
+            order = f'({" AND ".join(known)}) DESC, {order}'
             if args.action == 'list' and args.time_basis == 'activity':
                 where.append(possible)
             else:
@@ -428,6 +430,11 @@ def match_start(text, folded_query):
 
 def fast_activity_list(args):
     return args.action == 'list' and args.time_basis == 'activity' and not args.catalog_metadata
+
+
+def matches_title_or_id(query, title, sid):
+    """query 已做 casefold。无标题时仍能按原生 ID 命中。"""
+    return not query or query in str(title or '').casefold() or query in sid.casefold()
 
 
 UUID_TEXT = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -584,7 +591,7 @@ def activity_files(client, paths, index, args, warnings, source_warnings, famili
         if item['id_origin'] == 'index':
             if args.session and args.session not in (item['session_id'], item['session_ref']):
                 continue
-            if query and item['title'] and query not in item['title'].casefold() and query not in item['session_id'].casefold():
+            if not matches_title_or_id(query, item['title'], item['session_id']):
                 continue
             if args.project and item['project'] and not project_matches(item['project'], args.project):
                 continue
@@ -602,6 +609,7 @@ def activity_files(client, paths, index, args, warnings, source_warnings, famili
             stale.add(path)
         candidates.append(item)
     ordered = sorted(candidates, key=lambda s: (args.session in (s['session_id'], s['session_ref']),
+                     matches_title_or_id(query, s['title'], s['session_id']),
                      epoch(s['updated_at']), s['session_ref'], s['source']), reverse=True)
     # 已定位的分段直接从线程索引或文件名列出，分页不消耗额外的正文扫描预算。
     indexed_parts = args.session and not stale and all(
@@ -616,8 +624,7 @@ def activity_files(client, paths, index, args, warnings, source_warnings, famili
     for item in ordered[:limit]:
         path = Path(item['source'])
         if path in stale:
-            from .clients import codex
-            stamp = codex.recent_activity(path, args.since)
+            stamp = recent_activity(path, args.since, 'timestamp')
             item.update(updated_at=stamp, updated_basis='record_time' if stamp else None)
         filename_only = item['metadata_scan'] == 'filename'
         native_name = bool(UUID_PLAIN.fullmatch(item['session_id'])) and 'subagents' not in path.parts
@@ -725,11 +732,15 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
 
     quick = fast_activity_list(args)
     native_index = {}
-    if quick and codex_root:
+    # 完整编目仍须核对改名来源。预算不足时只调整检查顺序，保留未读范围。
+    title_query = (args.query or '').casefold() if args.action == 'list' else ''
+    prioritize_titles = bool(codex_root and not quick and title_query and len(paths) > args.max_sessions)
+    if codex_root and (quick or prioritize_titles):
         from .clients import codex
-        title_only = args.query and not args.project and args.since is None and args.until is None
+        title_only = quick and args.query and not args.project and args.since is None and args.until is None
         native_index = codex.session_index(codex_root, {filename_id(client, p) for p in paths}, warnings,
-                                           include_metadata=not title_only, report_unmapped=not args.session)
+                                           include_metadata=not title_only, report_unmapped=not args.session,
+                                           segmented=families)
     if quick and paths and (args.project or any(filename_id(client, p) not in native_index for p in paths)) and not any(
             w.startswith('file_metadata_partial:') for w in warnings):
         warnings.append('file_metadata_partial: 文件清单和有界文件头仅覆盖已定位的身份、标题与工作区；'
@@ -740,7 +751,13 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         if packed and not runtime.backend():
             warnings.append(f'zstd_missing: {len(packed)} 个 .jsonl.zst 会话未读；' + runtime.REGISTRY['zstd']['missing'])
             candidates = candidates - packed
-        ordered = sorted(candidates, key=lambda p: (p in named, p.stat().st_mtime_ns, str(p)), reverse=True)
+        def priority(path):
+            match = False
+            if prioritize_titles:
+                key = filename_id(client, path)
+                match = matches_title_or_id(title_query, native_index.get(key, {}).get('title'), key)
+            return path in named, match, path.stat().st_mtime_ns, str(path)
+        ordered = sorted(candidates, key=priority, reverse=True)
         if len(ordered) > limit:
             warnings.append('session_scan_limit: JSONL 仍有未检查的会话；缩小来源或增大 --max-sessions')
         for path in ordered[:limit]:
@@ -784,8 +801,10 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
             warnings.append(f"source_error: {p}: {exc}")
     if codex_root and not quick and (args.action == 'list' or args.catalog_metadata):
         from .clients import codex
-        index = codex.session_index(codex_root, {s['session_id'] for s in result}, warnings,
-                                    include_metadata=args.action == 'list')
+        index = native_index
+        if not prioritize_titles or any(s['session_id'] != filename_id(client, Path(s['source'])) for s in result):
+            index = codex.session_index(codex_root, {s['session_id'] for s in result}, warnings,
+                                        include_metadata=args.action == 'list')
         for item in result:
             meta = index.get(item['session_id'], {})
             if meta.get('title'):
@@ -1267,7 +1286,7 @@ def _run(client, args, warnings):
     snapshots = {}
     examined = eligible = completed_sessions = 0
     if args.action == "list":
-        candidates = [s for s in sessions if not query or query in str(s.get("title") or "").casefold() or query in s["session_id"].casefold()]
+        candidates = [s for s in sessions if matches_title_or_id(query, s.get('title'), s['session_id'])]
         unknown_times = sum(s.get('dialogue_time_status') == 'unknown' for s in candidates)
         unknown_creation = 0
         if args.time_basis == 'activity' and args.until is not None:
@@ -1301,12 +1320,19 @@ def _run(client, args, warnings):
             if source in compressed_twins:
                 warnings.append(f"compressed_twin: {compressed_twins[source]}; 优先读取 {source}")
     else:
+        references = Counter(s['session_ref'] for s in sessions)
         for s in sessions:
             path = Path(s["source"])
             if s['source'] in compressed_twins:
                 warnings.append(f"compressed_twin: {compressed_twins[s['source']]}; 优先读取 {s['source']}")
             fp = fingerprint(path)
-            snapshots[s["session_ref"]] = fp
+            # 同一线程的不同段可能连字节偏移都相同。只在引用冲突时改用原件路径，
+            # 使按 --root FILE 续读能直接使用返回的来源定位符。
+            shared = references[s['session_ref']] > 1
+            if shared:
+                s = dict(s, source=str(path.resolve()))
+            snapshot_key = redact(s['source']) if shared else s['session_ref']
+            snapshots[snapshot_key] = fp
             if args.snapshot and (s["variant"] in {"sqlite", "desktop"} or args.snapshot != fp):
                 raise ReaderError("snapshot_changed_or_unsupported: JSONL 已变化，或 SQLite 不支持跨请求冻结；重新定位后读取")
             # 先解析形状，再按工具、角色、时间、查询条件筛选，不能隐藏解析缺口。
@@ -1343,6 +1369,9 @@ def _run(client, args, warnings):
                     e["text_chars"] = len(text)
                     e["truncated"] = begin > 0 or len(text) > args.max_chars
                     e["next_text_offset"] = begin + len(e["text"]) if begin + len(e["text"]) < len(text) else None
+                    if shared:
+                        e['snapshot_key'] = snapshot_key
+                        e['record_ref'] = e['source_ref']
                     data.append(e)
                 matched += 1
             if fingerprint(path) != fp:

@@ -12,8 +12,8 @@ import time
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ..common import ReaderError, columns, database, epoch, iso, json_rows, metadata_rows
-from ..sessions import event, fast_activity_list, project_matches, record_dialogue_time, summary
+from ..common import ReaderError, columns, database, epoch, iso, json_rows, metadata_rows, recent_activity
+from ..sessions import event, fast_activity_list, matches_title_or_id, project_matches, record_dialogue_time, summary
 
 INDEX = 'conversation_summaries.db'
 FULL, TRUNCATED = 'transcript_full.jsonl', 'transcript.jsonl'
@@ -224,6 +224,8 @@ def catalogue(args, warnings, source_warnings=None):
         [Path.home() / '.gemini/antigravity-cli']
     sid = args.session.split(':')[-1] if args.session else None
     candidates, indexes = {}, {}
+    query = (args.query or '').casefold() if args.action == 'list' else ''
+    activity = fast_activity_list(args)
     for root in roots:
         if not root.exists():
             warnings.append(f'source_unavailable: {root}')
@@ -248,6 +250,9 @@ def catalogue(args, warnings, source_warnings=None):
             # 子会话只在列表范围内默认隐藏；按 ID 点名或直接指定来源时照常读取。
             if row and row.get('parent_conversation_id') and not (explicit or sid or args.include_subagents):
                 continue
+            matched = matches_title_or_id(query, (row or {}).get('title'), directory.name)
+            if row and not matched:
+                continue
             local = []
             path = path or transcript(directory, row, local)
             if path is None:
@@ -268,18 +273,31 @@ def catalogue(args, warnings, source_warnings=None):
                 owners = workspace_paths(row.get('workspace_uris'), f'{INDEX}#{directory.name}', project_warnings)
                 if not project_warnings and owners and not any(project_matches(p, args.project) for p in owners):
                     continue
-            stamp = epoch(row.get('last_modified_time')) if row else 0
-            candidates[path] = (stamp or path.stat().st_mtime, str(path), directory, path, row, meta is not None, file_only)
+            stamp = epoch(row.get('last_modified_time'), None) if row else None
+            try:
+                if stamp is None:
+                    stamp = path.stat().st_mtime
+                if activity and args.since is not None and stamp < args.since and path.stat().st_mtime < args.since:
+                    continue
+            except OSError as exc:
+                warnings.append(f'source_error: {path}; {type(exc).__name__}')
+                continue
+            candidates[path] = (matched, stamp, str(path), directory, path, row, meta is not None, file_only)
     if len(candidates) > args.max_sessions:
         warnings.append('session_scan_limit: Antigravity 仍有未检查的会话；缩小 --root 或增大 --max-sessions')
     result = []
-    for _, _, directory, path, row, indexed, file_only in sorted(candidates.values(), reverse=True)[:args.max_sessions]:
+    for _, stamp, _, directory, path, row, indexed, file_only in sorted(candidates.values(), reverse=True)[:args.max_sessions]:
         local = []
         if indexed and row is None:
             local.append(f'index_entry_missing: {directory.name}; 标题、项目与父会话未知')
         try:
-            item = session_summary(directory, path, row, local, file_only, activity_only=fast_activity_list(args),
+            item = session_summary(directory, path, row, local, file_only, activity_only=activity,
                                    need_creation=args.until is not None)
+            if activity and args.since is not None and stamp < args.since:
+                verified = recent_activity(path, args.since, 'created_at')
+                item.update(updated_at=verified, updated_basis='record_time' if verified else None)
+                if verified is None:
+                    item['metadata_complete'] = False
         except (OSError, ValueError, ReaderError) as exc:
             warnings.extend(local)
             warnings.append(f'source_error: {path}: {exc}')
@@ -363,6 +381,19 @@ def sessions(ctx):
             result.append(dict(source=source, container=str(ctx.root / 'brain'), cwds=cwds, id=sid,
                                first=first, last=iso(row.get('last_modified_time'))))
     return result
+
+
+def project_sessions(ctx, since):
+    for session in ctx.sessions:
+        last = epoch(session['last'], None)
+        if since is not None and last is not None and last < since:
+            path = Path(session['source'])
+            try:
+                if path.is_file() and path.stat().st_mtime >= since:
+                    session = dict(session, last=recent_activity(path, since, 'created_at'))
+            except OSError:
+                session = dict(session, last=None)
+        yield session
 
 
 def locate(ctx):
