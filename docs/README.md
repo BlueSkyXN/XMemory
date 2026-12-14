@@ -1,6 +1,6 @@
 # 文档导航
 
-本分支版本为 XMemory 1.9.0，Client Readers 0.4.0。
+本分支版本为 XMemory 1.9.1，Client Readers 0.4.1。
 
 - [安装与首次使用](../plugins/xmemory/docs/install.md)
 - [使用指南](../plugins/xmemory/docs/usage.md)
