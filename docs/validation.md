@@ -2,7 +2,13 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.9.0 / Client Readers 0.4.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.9.1 / Client Readers 0.4.1。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.9.1 与 Client Readers 0.4.1 宿主工具选择（2026-12-14）
+
+基于 `e8d7f34` 修改六个读取技能的指引。在 macOS 上按[开发指南](development.md)用 Python 3.11.9 做包检查、构建和解包验证。全套 280 项、解包后 61 项均通过，无跳过。独立包中的六个技能目录与源码一致。
+
+按[只读查阅场景](../evals/source-adaptation/README.md#client-readers-只读查阅)手工演练当前对话、已提供记忆和模拟的 Codex 会话工具。另用解包脚本读取隔离的 Maple 原件，核对了完整批次失败的工具结果、指定日期内用户原话的位置和 ZCode 中仅适用于 Maple 的更正。三次查询均无告警，夹具的 11 个文件内容和修改时间不变。未在各客户端换装或验证新会话自动选用工具。
 
 ## 发行工作流验证（2026-12-12）
 

@@ -1,8 +1,10 @@
 # Client Readers 验证记录
 
-Client Readers **0.4.0** 随 XMemory 1.9.0 分发。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.0 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.0) · [读取器指南](../README.md)
+Client Readers **0.4.1** 随 XMemory 1.9.1 分发。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
 
 ## 验证范围速查
+
+0.4.1 更新六个技能的读取顺序。使用模拟的宿主工具手工演练近期和指定会话查阅，再用隔离的 Codex 和 ZCode 原件核对工具返回、用户原话和项目范围。未验证各客户端新会话的自动选择行为。
 
 0.4.0 的合成回归覆盖离线 WAL 的提交、回滚、截断与复用，编目和读取期间的来源变化，跨端历史筛选、分段续读、项目归属与长文件分页。macOS 上 Python 3.11 全套 267 项、Python 3.9 运行时 250 项通过。解压技能包复测的样本与边界见[仓库验证记录](https://github.com/BlueSkyXN/XMemory/blob/main/docs/validation.md)。
 

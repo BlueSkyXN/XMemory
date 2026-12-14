@@ -1,4 +1,4 @@
-# Client Readers 0.4.0
+# Client Readers 0.4.1
 
 只读地读取 Codex、Claude Code、ZCode、Qoder CN、WorkBuddy 和 Antigravity CLI 留在本机的会话与原生记忆。每个客户端有一个技能及自包含 `scripts/read.py`，可独立用于历史查阅、工作接续或为 XMemory 提供来源。
 
@@ -26,23 +26,27 @@
 
 ## 安装
 
-需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
+运行读取脚本需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
 
-独立技能包为 `ClientReaders-0.4.0-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
+独立技能包为 `ClientReaders-0.4.1-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
 
 从 Conversation Readers 升级时，通过宿主移除旧 `conversation-readers` 插件并保留需要的数据，再安装本插件。独立技能安装需处理旧的五个 `read-*-conversations` 目录。同一客户端避免同时启用插件和同名独立技能。
 
 ## 最短读取路径
 
+按要查的数据选择技能。例如，在 Codex 中查 ZCode 会话用 `read-zcode`。查当前客户端的资料时，先看当前对话和宿主已提供的原生记忆，遵循宿主的记忆使用与引用规则。信息足够时无需再运行脚本。
+
 | 手头的信息 | 读取方式 |
 |---|---|
+| 查阅近期或指定会话 | 优先用本轮能访问目标会话的原生只读工具。例如，Codex 提供 `list_threads` 时可用它定位会话，已有线程 ID 且提供 `read_thread` 时可直接读取 |
+| 宿主没有相应工具、结果不全，或需要核对本机原件 | 用对应技能的 `sessions read --root FILE` 或 `sessions read --session ID` 按需补读 |
+| 跨会话检索正文、按时间或角色批量提取 | 直接用 `sessions search`，或用 `sessions list` 选出候选后按需 `sessions read`，见[读取会话](#读取会话) |
 | 已知原生记忆路径 | 直接读 Markdown，或 `memory read --path FILE [FILE ...]` 批量读取并遮蔽 |
 | 需要记忆文件清单及目录归属 | `memory files --format jsonl` 一次枚举多页，需要从历史核对目录归属时加 `--resolve-project` |
-| 已知会话正文或 ID | `sessions read --root FILE` 或 `sessions read --session ID` |
-| 需要查跨文件查重、同源摘要或索引链接 | `memory locate/list`，或给 `memory read/search` 加 `--catalog-metadata` |
-| 需要发现近期问答会话或项目 | `sessions list --time-basis dialogue`、`sessions search` 或 `projects` |
+| 需要跨文件查重、同源摘要或索引链接 | `memory locate/list`，或给 `memory read/search` 加 `--catalog-metadata` |
+| 需要按最后问答时间筛选会话或统计本机项目 | `sessions list --time-basis dialogue` 或 `projects` |
 
-已知会话都按客户端格式读取。Codex 冷会话流式解压，ZCode 和 Qoder CN 桌面版的数据库正文直接查询原库。
+读取本机原件时，Codex 冷会话流式解压，ZCode 和 Qoder CN 桌面版的数据库正文直接查询原库。
 
 以下示例使用 Codex 脚本，其他客户端替换 Skill 目录即可。路径、会话引用和偏移均须来自实际结果。示例采用 Bash / Zsh；其他 shell 可直接把脚本绝对路径写在 `python3` 后。
 
