@@ -4,6 +4,12 @@
 
 本分支为 XMemory 1.9.0 / Client Readers 0.4.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
 
+## Client Readers 宿主工具选择（2026-12-14，本地候选）
+
+基于 `e8d7f34` 修改六个读取技能的指引。在 macOS 上按[开发指南](development.md)用 Python 3.11.9 做包检查、构建和解包验证。全套 280 项、解包后 61 项均通过，无跳过。独立包中的六个技能目录与源码一致。
+
+按[只读查阅场景](../evals/source-adaptation/README.md#client-readers-只读查阅)手工演练当前对话、已提供记忆和模拟的 Codex 会话工具。另用解包脚本读取隔离的 Maple 原件，核对了完整批次失败的工具结果、指定日期内用户原话的位置和 ZCode 中仅适用于 Maple 的更正。三次查询均无告警，夹具的 11 个文件内容和修改时间不变。未在各客户端换装或验证新会话自动选用工具。
+
 ## 发行工作流验证（2026-12-12）
 
 以 `bbe19b5` 为基线，`tests.test_release` 离线模拟草稿创建、上传中断、标签冲突、重复执行、版本回退及发布后的回读。用 `python3 -B tools/verify_release.py <构建目录>` 核对三个 ZIP、同名校验文件和包内清单。解压后的读取器执行文件优先和来源范围回归，并验证读取 70 页合成 Markdown 期间不打开相邻的 4 GiB 稀疏库。只读演练对照 GitHub 现有附件的大小和摘要，正式写入由[手动发布工作流](development.md#发布与重试)单独触发。
