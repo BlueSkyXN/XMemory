@@ -4,7 +4,7 @@ import json
 import sys
 
 from . import sessions
-from .common import ReaderError, redact, scrub
+from .common import PreflightError, ReaderError, redact, scrub
 from . import memory, projects, runtime
 from .clients import Context
 
@@ -45,13 +45,25 @@ def parser(client):
 
 
 def main(client, argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return _main(client, argv)
+    except (PreflightError, RecursionError):
+        # JSONL 逐页生成，错误路径上的元数据也必须通过预检。
+        error = dict(error=str(PreflightError()), client=client, warnings=[])
+        if argv and argv[0] in ('memory', 'sessions'):
+            error['object_type'] = 'memory' if argv[0] == 'memory' else 'session'
+        print(json.dumps(error, ensure_ascii=False))
+        return 2
+
+
+def _main(client, argv):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8')
     if sys.version_info < (3, 9):
         print(json.dumps({'error': 'python_requires_3_9', 'client': client}))
         return 2
-    argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "sessions":
         return sessions.main(client, argv[1:])
     args = parser(client).parse_args(argv)
@@ -82,6 +94,8 @@ def main(client, argv=None):
                 if args.path and len(args.path) > 1 and (args.section is not None or args.text_offset):
                     raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
                 output = memory.run(ctx, args)
+    except PreflightError:
+        raise
     except (ReaderError, OSError, ValueError) as exc:
         error = {'error': redact(str(exc)), 'client': client, 'warnings': scrub(ctx.warnings), 'runtime': runtime.describe()}
         if args.command == 'memory':

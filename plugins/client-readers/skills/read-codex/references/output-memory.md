@@ -33,6 +33,12 @@ read.py doctor [--candidates]
 
 连续读取单个长文件用 `memory read --path FILE --format jsonl`，每行是一个 JSON 页，`--max-chars` 控制每页字符数。文件模式一次读取完整原件，计算 SHA256、解析元数据并脱敏。首项提供完整文件元数据，后续项只带 `path`、`role`、`source_ref`、`sha256`、正文和长度、偏移、截断及章节边界。指定 `--section` 时在章节结尾停止，围栏内的标题不分章。指定 `--text-offset` 时从该位置读到文件结尾。读到 `next_text_offset=null` 即到本次范围末尾，也可提前关闭管道。单独启动数字偏移查询会重新校验当时的完整文件。
 
+## 单文件上限与本地预检
+
+- Client Readers 0.4.2 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
+- 生成章节、检索、分页前，统一遮蔽密码、口令、密钥、令牌等已知中英文赋值和常见凭据，内联图片、音频数据 URL 替换为 `[媒体已省略]`。结构化敏感字段的值整体遮蔽，包括嵌套值。路径、标题和告警同样检查。已遮蔽的定位字段不可当作原路径使用。
+- 遇到敏感赋值引号未闭合等无法安全分段的情况，停止读取，返回 `privacy_precheck_failed` 并以 2 退出。JSONL 已发出的页不表示后续成功。不要退回直接读原件。规则识别范围有限，已知无法分离的敏感材料应排除。
+
 ## 共同信封
 
 原生记忆返回 `object_type=memory`，文件的 `role` 是用途（如 `index`、`topic`、`session_summary`）。某篇摘要仍是记忆文件，追溯说话人时按其原生会话引用进入 `sessions`。记忆 `schema=client-readers/memory-v1`，总览 `schema=client-readers/projects-v1`，自检 `schema=client-readers/doctor-v1`。

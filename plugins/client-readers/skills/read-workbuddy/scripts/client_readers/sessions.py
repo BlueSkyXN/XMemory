@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 
-from .common import (CLIENTS, MAX_LINE, TEXT_TYPES, ReaderError, columns, database, database_request,
+from .common import (CLIENTS, MAX_LINE, MEDIA_PLACEHOLDER, TEXT_TYPES, ReaderError, columns, database, database_request,
                      epoch, fingerprint, iso, json_rows, jsonl_stem, metadata_rows, parse_iso,
                      recent_activity, redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
 from . import runtime
@@ -1211,6 +1211,17 @@ def read_events(s, warnings):
     return json_events(s, warnings)
 
 
+def _content_key(value):
+    """媒体占位后仍按原始内容区分事件。只留本次读取的键，不序列化或输出载荷。"""
+    if isinstance(value, dict):
+        return tuple((k, _content_key(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return tuple(map(_content_key, value))
+    if isinstance(value, str):
+        return hashlib.sha256(value.encode('utf-8', 'surrogatepass')).digest()
+    return value
+
+
 def render_event(item, seen):
     """只处理已选中的事件。原生记录可能重复，保留不同作者、不同内容块。"""
     raw = item['text']
@@ -1220,6 +1231,8 @@ def render_event(item, seen):
     block = item['record_ref'].partition('/block:')[2]
     key = (item['record_id'], item['role'], item['kind'], item['call_id'], block,
            hashlib.sha256(item['text'].encode()).digest())
+    if MEDIA_PLACEHOLDER in item['text']:
+        key += (_content_key(raw),)
     if key in seen:
         return False
     seen.add(key)

@@ -2,7 +2,15 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.9.1 / Client Readers 0.4.1。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.10.0 / Client Readers 0.4.2。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.10.0 与 Client Readers 0.4.2（2026-12-16）
+
+在 macOS 上基于 `b711559` 验证本地候选。Python 3.11.9 全套 292 项，Python 3.9.6 运行时 262 项，解包后 73 项通过。`check_package.py` 和 `build_client_readers.py --check` 通过。`verify_release.py` 核对三个 ZIP、内外校验及解压后的入口。不同套件有重叠，计数分别报告。
+
+[合成来源](../evals/v1.10.0/README.md)覆盖单端抽取、同线程摘要、跨端补充和维护转述排除。在隔离 home 中通过三个客户端的读取脚本手工演练，Codex 两版摘要返回相同线程，ZCode 的内部导入例外并入原主题，Claude Code 的建议保留为待核实。重复读取后未重复写入。另一个只含共享库的目录可从入口和主记忆查到外发规则、原因和内部例外。以上是同一上下文的演练，独立会话、双端自然触发、维护线程生成开关和真实材料抽查需分别验证。
+
+程序回归见 `tests/test_reader_scope.py`。检查六端文件读取与会话访问边界、工具媒体占位、跨页脱敏、超限及增长中的文件。ZCode 565 篇合成笔记的 15 页清单不读正文，点读只打开指定的 4 篇。两步均未连接数据库，另行启用归属解析才查询一次。
 
 ## 1.9.1 与 Client Readers 0.4.1 宿主工具选择（2026-12-14）
 

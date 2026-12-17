@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from ..common import ReaderError, columns, database, epoch, iso, json_rows, metadata_rows, recent_activity
+from ..common import ReaderError, columns, database, epoch, iso, json_rows, metadata_rows, recent_activity, scrub
 from ..sessions import event, fast_activity_list, matches_title_or_id, project_matches, record_dialogue_time, summary
 
 INDEX = 'conversation_summaries.db'
@@ -342,7 +342,7 @@ def events(s, warnings):
         elif key == TOOL_RESULT:
             # 工具结果按步骤顺序跟随调用，原件不保存 call_id，不补造关联。
             item = event(s, loc, 'tool', content, kind='tool_result', **base)
-            item['status'] = row.get('status')
+            item['status'] = scrub(row.get('status'))
             if media:
                 item['attachments'] = len(media)
             yield item
