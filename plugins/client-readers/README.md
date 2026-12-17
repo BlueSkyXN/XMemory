@@ -1,4 +1,4 @@
-# Client Readers 0.4.2
+# Client Readers 0.4.3
 
 只读地读取 Codex、Claude Code、ZCode、Qoder CN、WorkBuddy 和 Antigravity CLI 留在本机的会话与原生记忆。每个客户端有一个技能及自包含 `scripts/read.py`，可独立用于历史查阅、工作接续或为 XMemory 提供来源。
 
@@ -28,7 +28,7 @@
 
 运行读取脚本需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
 
-独立技能包为 `ClientReaders-0.4.2-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
+独立技能包为 `ClientReaders-0.4.3-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
 
 从 Conversation Readers 升级时，通过宿主移除旧 `conversation-readers` 插件并保留需要的数据，再安装本插件。独立技能安装需处理旧的五个 `read-*-conversations` 目录。同一客户端避免同时启用插件和同名独立技能。
 
@@ -46,7 +46,7 @@
 | 需要跨文件查重、同源摘要或索引链接 | `memory locate/list`，或给 `memory read/search` 加 `--catalog-metadata` |
 | 需要按最后问答时间筛选会话或统计本机项目 | `sessions list --time-basis dialogue` 或 `projects` |
 
-单份原生记忆上限为 8 MiB。超过上限时检查 `memory_file_too_large`，不拼接未读取的内容。脚本会遮蔽已识别的中英文凭据并省略内联媒体。`privacy_precheck_failed` 表示无法安全判断边界，应停止读取。
+单份原生记忆上限为 8 MiB。超过上限时检查 `memory_file_too_large`，不拼接未读取的内容。脚本会遮蔽已识别的中英文凭据并省略内联媒体。遇到 `privacy_isolated` 或 `privacy_skipped`，查看 `coverage.privacy` 和缺口位置，可继续读独立内容。出现 `privacy_precheck_failed` 时停止，禁止改用原文。
 
 读取本机原件时，Codex 冷会话流式解压，ZCode 和 Qoder CN 桌面版的数据库正文直接查询原库。
 

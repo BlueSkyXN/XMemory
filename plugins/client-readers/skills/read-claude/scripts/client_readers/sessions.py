@@ -15,8 +15,8 @@ import sqlite3
 import subprocess
 import sys
 
-from .common import (CLIENTS, MAX_LINE, MEDIA_PLACEHOLDER, TEXT_TYPES, ReaderError, columns, database, database_request,
-                     epoch, fingerprint, iso, json_rows, jsonl_stem, metadata_rows, parse_iso,
+from .common import (CLIENTS, MAX_LINE, MEDIA_PLACEHOLDER, TEXT_TYPES, PrivacyReport, ReaderError, columns,
+                     database, database_request, epoch, fingerprint, iso, json_rows, jsonl_stem, metadata_rows, parse_iso,
                      recent_activity, redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
 from . import runtime
 
@@ -867,7 +867,7 @@ def event(s, locator, role, text, *, kind="message", native_id=None, parent_id=N
     if s["client"] == "codex":
         result.update(scrub({key: s.get(key) for key in ("thread_source", "parent_session_id", "agent_path")}))
     if phase is not None and kind in ("message", "commentary"):
-        result["phase"] = phase
+        result["phase"] = scrub(phase)
     if with_tool_call and role == "assistant" and kind == "message":
         result["with_tool_call"] = True
     result["text"] = text
@@ -1222,10 +1222,12 @@ def _content_key(value):
     return value
 
 
-def render_event(item, seen):
+def render_event(item, seen, privacy, location):
     """只处理已选中的事件。原生记录可能重复，保留不同作者、不同内容块。"""
     raw = item['text']
-    item['text'] = tool_text(raw) if item['kind'] in TOOL_KINDS else redact(raw)
+    item['text'] = privacy.check(raw, location, tool_text if item['kind'] in TOOL_KINDS else redact)
+    if item['text'] is None:
+        return False
     if item['record_id'] is None:
         return True
     block = item['record_ref'].partition('/block:')[2]
@@ -1333,8 +1335,9 @@ def _run(client, args, warnings):
             if source in compressed_twins:
                 warnings.append(f"compressed_twin: {compressed_twins[source]}; 优先读取 {source}")
     else:
+        privacy = PrivacyReport()
         references = Counter(s['session_ref'] for s in sessions)
-        for s in sessions:
+        for source_number, s in enumerate(sessions, 1):
             path = Path(s["source"])
             if s['source'] in compressed_twins:
                 warnings.append(f"compressed_twin: {compressed_twins[s['source']]}; 优先读取 {s['source']}")
@@ -1350,11 +1353,16 @@ def _run(client, args, warnings):
                 raise ReaderError("snapshot_changed_or_unsupported: JSONL 已变化，或 SQLite 不支持跨请求冻结；重新定位后读取")
             # 先解析形状，再按工具、角色、时间、查询条件筛选，不能隐藏解析缺口。
             seen = set()
-            for e in read_events(s, warnings):
+            for number, e in enumerate(read_events(s, warnings), 1):
                 examined += 1
                 if e['kind'] not in kinds or (role and e['role'] != role):
                     continue
-                if not render_event(e, seen):
+                target = not args.record or args.record in {e["record_ref"], e["source_ref"]}
+                # 精确展开已命中的记录时仍核对来源形状，但不再渲染后续无关正文。
+                # 命中前的预检和去重照常进行，不能用偏移或指定记录绕过先前风险。
+                if matched and not target:
+                    continue
+                if not render_event(e, seen, privacy, f'source:{source_number}/event:{number}'):
                     continue
                 if args.since is not None or args.until is not None:
                     instant = epoch(e['timestamp'], None)
@@ -1366,7 +1374,7 @@ def _run(client, args, warnings):
                 eligible += 1
                 if query and query not in e["text"].casefold():
                     continue
-                if args.record and args.record not in {e["record_ref"], e["source_ref"]}:
+                if not target:
                     continue
                 if matched >= args.offset:
                     if len(data) == args.limit:
@@ -1392,9 +1400,10 @@ def _run(client, args, warnings):
             if has_more:
                 break
             completed_sessions += 1
+        warnings.extend(privacy.warnings)
     gaps = [warning for warning in warnings if not is_notice(warning)]
     metadata_complete = all(s.get("metadata_complete", True) for s in (data if args.action == "list" else sessions)) and not any(
-        not warning.startswith("unsupported_body:") for warning in gaps)
+        not warning.startswith(("unsupported_body:", "privacy_isolated:", "privacy_skipped:")) for warning in gaps)
     body_formats = {s.get("body_format") for s in sessions}
     if args.action == "list":
         content_status = "not_requested"
@@ -1440,6 +1449,8 @@ def _run(client, args, warnings):
         result["warnings_outside_filter"] = warnings_outside_filter
         result["coverage"]["unknown_dialogue_times"] = unknown_times
         result["coverage"]["unknown_creation_times"] = unknown_creation
+    else:
+        result['coverage']['privacy'] = privacy.counts
     if single_file:
         result['coverage']['source_scope'] = 'specified_file'
     elif (args.session and args.action in ('read', 'search') and not args.catalog_metadata

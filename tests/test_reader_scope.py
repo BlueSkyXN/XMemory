@@ -156,7 +156,7 @@ class ReaderScopeTests(MemoryFixture):
             self.assertEqual(part['text'], '# 保留\n结论\n')
             self.assertFalse(self.run_memory('codex', 'search', '--query', 'SYNTHETIC_', *extra)['items'])
 
-    def test_embedded_tool_json_and_broken_media(self):
+    def test_embedded_tool_json_and_inline_media(self):
         inner = dict(source=dict(type='base64', data='SYNTHETIC_IMAGE'), text='说明',
                      password=['SYNTHETIC_PASSWORD'])
         result = json.loads(common.tool_text(dict(content=json.dumps(inner))))
@@ -166,10 +166,249 @@ class ReaderScopeTests(MemoryFixture):
         self.assertEqual(common.tool_text('data:image/png;base64,QUJD. End'), common.MEDIA_PLACEHOLDER + '. End')
         self.assertEqual(common.tool_text('图 data:image/png;base64,QUJD，结束'),
                          '图 ' + common.MEDIA_PLACEHOLDER + '，结束')
-        for value in ('data:image/png;base64,QUJD\nREVGRw==', 'data:image/png;base64,',
-                      '{"type":"input_audio","data":"SYNTHETIC_CLIP'):
-            with self.subTest(value=value), self.assertRaises(common.PreflightError):
-                common.tool_text(value)
+
+    def test_explanations_and_tool_output_are_not_media(self):
+        plain = ('示例 data:image/png;base64,... 或 data:audio/ogg;base64,…\n'
+                 'docs: data:image/png;base64,\n'
+                 'fixture.py:18: {"type": "input_image"}\n'
+                 '图标使用 data:image/ 前缀')
+        self.assertEqual(common.redact(plain), plain)
+        self.assertEqual(common.tool_text(plain), plain)
+        self.assertEqual(json.loads(common.tool_text({'text': plain}))['text'], plain)
+        self.assertEqual(common.tool_text(plain + '\nclient_secret: DEMO_TAIL'), plain + '\nclient_secret: [REDACTED]')
+        self.assertEqual(common.tool_text('QWJj' * 1000), 'QWJj' * 1000)
+        self.assertEqual(common.redact('修改密码：进入设置页后点击安全，按提示操作'),
+                         '修改密码：进入设置页后点击安全，按提示操作')
+
+    def test_secret_fields_yaml_and_resource_ids(self):
+        for key in ('秘钥', '私钥', 'secret', 'client_secret', 'clientSecret', 'client-secret', 'private_key'):
+            with self.subTest(key=key):
+                self.assertNotIn('DEMO_', common.redact(key + ': DEMO_ONE'))
+                self.assertEqual(json.loads(common.tool_text({key: [{'text': 'DEMO_ONE'}, 'DEMO_TWO']})),
+                                 {key: '[REDACTED]'})
+        self.assertEqual(common.redact('token: document-demo'), 'token: document-demo')
+        self.assertEqual(json.loads(common.tool_text({'token': 'document-demo', 'access_token': 'DEMO_ONE'})),
+                         {'token': 'document-demo', 'access_token': '[REDACTED]'})
+        for marker in ('', '|', '>', '|-', '>+ # 合成值', '|2-', 'DEMO_FIRST'):
+            text = ('说明\r\n  client_secret: ' + marker + '\r\n    DEMO_HEAD\r\n\r\n'
+                    '    DEMO_TAIL\r\n  id: safe\r\n后文')
+            with self.subTest(marker=marker):
+                clean = common.redact(text)
+                self.assertNotIn('DEMO_', clean)
+                self.assertIn('id: safe', clean)
+                self.assertIn('后文', clean)
+        self.assertNotIn('DEMO_', common.redact('密钥:\n- DEMO_ONE\n- DEMO_TWO\nnext: safe'))
+        self.assertNotIn('DEMO_', common.redact('password:\nDEMO_UNINDENTED\nnext: safe'))
+        self.assertNotIn('DEMO_', common.redact('secret:\n  a: DEMO_ONE\n  b: DEMO_TWO'))
+        self.assertIn('next: safe', common.redact('password:\nnext: safe'))
+        self.assertNotIn('DEMO_', common.tool_text({'content': json.dumps({'client_secret': 'DEMO_ONE'})}))
+
+    def test_folded_media_never_reaches_body_search_or_expansion(self):
+        tail = 'YWJj' * 500
+        for ending in ('，后文', '。后文', '：后文', '" 后文', "' 后文", ') 后文', '”后文'):
+            raw = '前文 data:image/png;base64,QUJD\r\n  QUJD\n' + tail + ending
+            with self.subTest(ending=ending):
+                self.assertNotIn(tail, common.redact(raw))
+                self.assertIn('后文', common.tool_text(raw))
+        for raw in ('data:audio/wav;base64,\n' + tail, 'data:image/png;base64,QUJD\nRA==',
+                    'data:image/png;base64,QUJD!BAD' + tail):
+            self.assertEqual(common.redact(raw), common.MEDIA_PLACEHOLDER)
+        raw = '前文 data:image/png;base64,QUJD\n' + tail + '，后文'
+        source = self.codex_session('folded', extra=[
+            dict(type='response_item', payload=dict(type='message', role='user', content=raw)),
+            dict(type='response_item', payload=dict(type='function_call_output', call_id='c', output=raw))])
+        for view, count in [('full', 2), ('dialogue', 1)]:
+            flags = ['--root', source, '--view', view]
+            result = self.query('codex', 'read', *flags)
+            self.assertEqual(len(result['items']), count)
+            self.assertEqual(result['coverage']['privacy']['isolated'], count)
+            self.assertFalse(result['coverage']['scan_complete'])
+            self.assertTrue(all('privacy_isolated:' in w and 'event:' in w for w in result['warnings']))
+            for item in result['items']:
+                self.assertEqual(item['text'], '前文 [媒体已省略]，后文')
+                page = self.query('codex', 'read', *flags, '--record', item['record_ref'], '--text-offset', 3)
+                self.assertEqual(page['items'][0]['text'], item['text'][3:])
+            for term, hits in [('YWJj', 0), ('后文', count)]:
+                found = self.query('codex', 'search', *flags, '--query', term)
+                self.assertEqual(len(found['items']), hits)
+                self.assertNotIn('YWJj', json.dumps(found))
+                self.assertEqual(found['coverage']['content_status'], 'partial')
+
+    def test_bounded_bad_record_retains_adjacent_records_and_safe_receipt(self):
+        bad = 'prefix {"type":"input_audio","data":"DEMO_CLIP'
+        source = self.codex_session('damaged', extra=[
+            dict(type='response_item', payload=dict(type='message', role='user', content=text))
+            for text in ('第一条', bad, '第三条 secret: DEMO_VALUE')])
+        for view in ('full', 'dialogue'):
+            flags = ['--root', source, '--view', view]
+            first = self.query('codex', 'read', *flags, '--limit', 1)
+            second = self.query('codex', 'read', *flags, '--offset', first['next_offset'])
+            self.assertEqual([e['text'] for e in first['items'] + second['items']],
+                             ['第一条', '第三条 secret: [REDACTED]'])
+            self.assertEqual(second['coverage']['privacy']['skipped'], 1)
+            self.assertEqual(second['coverage']['privacy']['redacted'], 1)
+            self.assertFalse(second['coverage']['scan_complete'])
+            self.assertIn('privacy_skipped:', second['warnings'][0])
+            self.assertNotIn('damaged', str(second['warnings']))
+            for term, hits in [('DEMO_', 0), ('第三条', 1)]:
+                result = self.query('codex', 'search', *flags, '--query', term)
+                self.assertEqual(len(result['items']), hits)
+                self.assertEqual(result['coverage']['privacy']['skipped'], 1)
+                self.assertNotIn('DEMO_', json.dumps(result))
+
+    def test_memory_isolation_batch_metadata_and_no_match(self):
+        bad = self.put('.codex/memories/MEMORY.md', '# prefix\n{"type":"image","data":"DEMO_CLIP')
+        good = self.put('.codex/memories/memory_summary.md',
+                        '---\nclient_secret: |-\n  DEMO_HEAD\n  DEMO_TAIL\n---\n'
+                        '# 正文\n示例 data:image/png;base64,...\n'
+                        'data:audio/wav;base64,QUJD\nYWJj，后文\n# 结尾\n保留')
+        for flags in ([], ['--catalog-metadata']):
+            result = self.run_memory('codex', 'read', '--path', bad, good, '--outline', *flags)
+            self.assertNotIn('text', result['items'][0])
+            self.assertIn('保留', result['items'][1]['text'])
+            self.assertEqual(result['coverage']['privacy'], dict(skipped=1, isolated=1, media=1, redacted=1))
+            self.assertTrue(any('privacy_skipped: file:1' in w for w in result['warnings']))
+            pages = list(self.run_memory('codex', 'read', '--path', good, '--format', 'jsonl',
+                                         '--max-chars', 5, *flags))
+            self.assertEqual(''.join(p['items'][0]['text'] for p in pages), result['items'][1]['text'])
+            self.assertTrue(all(not p['coverage']['scan_complete'] for p in pages))
+            for term, hits in [('DEMO_', 0), ('YWJj', 0), ('保留', 1)]:
+                found = self.run_memory('codex', 'search', '--query', term, *flags)
+                self.assertEqual(len(found['items']), hits)
+                self.assertFalse(found['coverage']['scan_complete'])
+                self.assertEqual(found['coverage']['privacy']['skipped'], 1)
+                self.assertNotIn('DEMO_', json.dumps([result, pages, found]))
+            self.assertEqual(self.run_memory('codex', 'read', '--path', good, '--section', 1,
+                                             *flags)['items'][0]['text'], '# 结尾\n保留')
+
+    def test_expanding_a_safe_record_does_not_render_unrelated_later_values(self):
+        source = self.codex_session('expand', extra=[
+            dict(type='response_item', payload=dict(type='message', role='user', content=t))
+            for t in ('安全正文可续读', '第二条', 'password: "DEMO_OPEN', '后续条目')])
+        opts = ['--root', source, '--view', 'full']
+        first = self.query('codex', 'read', *opts, '--limit', 1, '--max-chars', 2)
+        item = first['items'][0]
+        more = self.query('codex', 'read', *opts, '--record', item['record_ref'],
+                          '--snapshot', first['snapshot'][item['session_ref']],
+                          '--text-offset', item['next_text_offset'])
+        self.assertEqual(item['text'] + more['items'][0]['text'], '安全正文可续读')
+        with self.assertRaises(common.PreflightError):
+            self.query('codex', 'read', *opts, '--offset', 3)
+        with self.assertRaises(common.PreflightError):
+            self.query('codex', 'search', *opts, '--query', '后续条目')
+
+    def test_unsafe_or_internal_failure_never_becomes_a_gap(self):
+        block = 'password: "DEMO_HEAD\nDEMO_TAIL'
+        source = self.codex_session('fatal', extra=[
+            dict(type='response_item', payload=dict(type='message', role='user', content=text))
+            for text in (block, 'DEMO_NEXT')])
+        for cmd in (['read'], ['search', '--query', 'DEMO_NEXT']):
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main('codex', ['sessions', *cmd, '--root', str(source), '--view', 'full'])
+            self.assertEqual(rc, 2)
+            self.assertFalse(json.loads(out.getvalue())['coverage']['scan_complete'])
+            self.assertNotIn('DEMO_', out.getvalue() + err.getvalue())
+            self.assertIn('privacy_precheck_failed', out.getvalue())
+
+
+    def test_plain_tool_mixes_examples_and_independent_business_objects(self):
+        business = json.dumps({'data': 'QWJj' * 500})
+        sample = 'rg:1: {"type": "input_image"}\nrg:2: ' + business
+        self.assertEqual(common.tool_text(sample), sample)
+        real = 'rg:1: {"type": "input_image", "data":"DEMO_MEDIA"}\nrg:2: ' + business
+        self.assertEqual(common.tool_text(real), 'rg:1: [媒体已省略]\nrg:2: ' + business)
+        self.assertNotIn('DEMO_', common.tool_text({'type': 'base64', 'data': 'DEMO_MEDIA'}))
+        for suffix in ('password=DEMO_VALUE', 'client_secret: DEMO_VALUE', 'Bearer DEMO_VALUE'):
+            self.assertNotIn('DEMO_', common.redact('data:image/png;base64,QUJD\n' + suffix))
+        for header in ('|- # header, more', '> # header; more', '# optional note'):
+            value = 'secret: ' + header + '\n  DEMO_HEAD\n  DEMO_TAIL\npublic: ok'
+            self.assertEqual(common.redact(value), 'secret: [REDACTED]\npublic: ok')
+        with self.assertRaises(common.PreflightError):
+            common.redact('private_key: |\nDEMO_HEAD\nDEMO_TAIL')
+
+    def test_embedded_sensitive_containers_and_fragment_boundaries(self):
+        text = "私钥: {'one': ['DEMO_}',\n  'DEMO_TWO']}\n结尾"
+        self.assertEqual(common.redact(text), '私钥: [REDACTED]\n结尾')
+        quoted = 'client_secret:\n  "DEMO_START\nDEMO_END"\n下一行'
+        self.assertEqual(common.redact(quoted), 'client_secret:"[REDACTED]"\n下一行')
+        for malformed in ('secret: {"key": "DEMO_VALUE"', 'private_key: [DEMO_ONE, DEMO_TWO}',
+                          'password:\n    "DEMO_START\nDEMO_END'):
+            with self.assertRaises(common.PreflightError):
+                common.redact(malformed)
+        sample = '文本 "type": "input_image"\n"image_url": "data:image/png;base64,..." 结尾'
+        self.assertEqual(common.tool_text(sample), sample)
+        payload = sample.replace('...', 'QUJDRA==')
+        self.assertEqual(common.tool_text(payload), '文本 "type": "input_image"\n"image_url": "[媒体已省略]" 结尾')
+        fragment = '文本 "type": "input_image", "data": {"nested":"DEMO_MEDIA"} 结尾'
+        note = self.put('.codex/memories/MEMORY.md', fragment)
+        read = self.run_memory('codex', 'read', '--path', note)
+        self.assertIn('结尾', read['items'][0]['text'])
+        self.assertNotIn('DEMO_MEDIA', json.dumps(read))
+        self.assertFalse(read['coverage']['scan_complete'])
+        self.assertEqual(read['coverage']['privacy']['isolated'], 1)
+        self.assertEqual(read['coverage']['privacy']['skipped'], 0)
+
+    def test_escaped_folded_media_and_independent_search_results(self):
+        for join in ('\\n', '\\r\\n', '\r\n', '\n'):
+            sample = '前文 data:image/png;base64,QUJD' + join + 'YWJj' * 500 + '”后文'
+            for raw in (sample, {'text': sample}, json.dumps(sample)):
+                with self.subTest(join=repr(join), kind=type(raw).__name__):
+                    clean = common.tool_text(raw)
+                    self.assertIn('后文', clean)
+                    self.assertNotIn('YWJj', clean)
+        business = json.dumps({'data': 'QUJD' * 512})
+        mixed = 'fixture.py:17: "type": "input_image"\n' + business
+        self.assertEqual(common.tool_text(mixed), mixed)
+        self.assertNotIn('DEMO_', common.redact('修改密码：进入设置页DEMO_OTHER'))
+
+    def test_file_without_isolation_boundary_stops_search_and_batch(self):
+        source = self.put('.codex/memories/MEMORY.md', 'password: "DEMO_UNFINISHED')
+        later = self.put('.codex/memories/memory_summary.md', 'DEMO_NEXT')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(memory, 'read_file_bytes', wraps=memory.read_file_bytes) as reader, \
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = cli.main('codex', ['memory', 'read', '--path', str(source), str(later)])
+        self.assertEqual(code, 2)
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(json.loads(out.getvalue())['warnings'], ['privacy_precheck_failed: file:1'])
+        self.assertNotIn('DEMO_', out.getvalue() + err.getvalue())
+        with self.assertRaises(common.PreflightError):
+            self.run_memory('codex', 'search', '--query', 'DEMO_NEXT')
+
+    def test_multiline_private_key_envelope(self):
+        header = '-----BEGIN ' + 'PRIVATE KEY-----'
+        footer = '-----END ' + 'PRIVATE KEY-----'
+        sample = '私钥: ' + header + '\nDEMO_HEAD\nDEMO_TAIL\n' + footer + '\n后文'
+        self.assertEqual(common.redact(sample), '私钥: [REDACTED]\n后文')
+        with self.assertRaises(common.PreflightError):
+            common.redact(sample.split(footer)[0])
+
+    def test_receipts_do_not_count_examples_or_duplicate_pages(self):
+        note = self.put('.codex/memories/MEMORY.md', '[REDACTED] [媒体已省略]\n'
+                        'client_secret: DEMO_FIRST\nsecret: DEMO_SECOND\n'
+                        '图 data:image/png;base64,QUJDRA== 文\n')
+        pages = list(self.run_memory('codex', 'read', '--path', note, '--format', 'jsonl', '--max-chars', 4))
+        self.assertGreater(len(pages), 3)
+        for page in pages:
+            self.assertEqual(page['coverage']['privacy'], dict(redacted=2, media=1, isolated=0, skipped=0))
+            self.assertTrue(page['coverage']['scan_complete'])
+        self.assertNotIn('DEMO_', ''.join(p['items'][0]['text'] for p in pages))
+
+    def test_preflight_internal_error_stops_tool_processing_without_echo(self):
+        source = self.codex_session('synthetic', extra=[
+            dict(type='response_item', payload=dict(type='function_call_output', call_id=str(i), output='DEMO'))
+            for i in range(2)])
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(sessions, 'tool_text', side_effect=RuntimeError('SYNTHETIC_ONLY')) as sanitize:
+            rc = cli.main('codex', ['sessions', 'read', '--root', str(source), '--view', 'full'])
+        self.assertEqual(sanitize.call_count, 1)
+        self.assertEqual(rc, 2)
+        self.assertNotIn('SYNTHETIC_', out.getvalue() + err.getvalue())
+        reply = json.loads(out.getvalue())
+        self.assertFalse(reply['coverage']['scan_complete'])
+        self.assertEqual(reply['warnings'], ['privacy_precheck_failed: source:1/event:1'])
 
     def test_markdown_secret_labels_and_error_output(self):
         for label in ('**登录密码**：', 'API Key: ', '访问令牌=', '服务器口令：'):

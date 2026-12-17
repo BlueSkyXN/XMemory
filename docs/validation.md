@@ -2,7 +2,11 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.10.0 / Client Readers 0.4.2。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.10.1 / Client Readers 0.4.3。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.10.1 与 Client Readers 0.4.3
+
+[预检回归](../tests/test_reader_scope.py)用虚构数据分别检查正常示例保留、敏感值与媒体遮蔽、独立消息或文件跳过以及预检异常停止。搜索即使无命中也要说明隔离范围。解包测试从独立包导入相同用例，完整市场包与六个读取技能按文件核对。
 
 ## 1.10.0 与 Client Readers 0.4.2（2026-12-16）
 

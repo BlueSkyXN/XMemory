@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from urllib.parse import unquote, urlsplit
 
-from .common import ReaderError, iso, redact, scrub, is_notice
+from .common import PrivacyReport, ReaderError, iso, redact, scrub, is_notice
 from .sessions import match_start, project_matches
 from . import runtime
 
@@ -297,11 +297,13 @@ def file_entry(ctx, item, path):
     return entry
 
 
-def describe_file(ctx, item, entry, raw, include_outline):
+def describe_file(ctx, item, entry, raw, include_outline, privacy, location):
     entry['sha256'] = hashlib.sha256(raw).hexdigest()
     text = ''
     if Path(entry['path']).suffix.lower() == '.md' or entry['role'] == 'backup':
-        text = raw.decode('utf-8')
+        text = privacy.check(raw.decode('utf-8'), location, redact)
+        if text is None:
+            return None
         meta = entry['frontmatter'] = frontmatter(text, entry['_warnings'], entry['path'], entry['frontmatter_partial'])
         nested = meta.get('metadata')
         native = nested.get('originSessionId') if isinstance(nested, dict) else None
@@ -313,7 +315,7 @@ def describe_file(ctx, item, entry, raw, include_outline):
     if hasattr(ctx.adapter, 'annotate'):
         ctx.adapter.annotate(ctx, item, entry, text)
     if include_outline:
-        entry['outline'] = outline(redact(text))
+        entry['outline'] = outline(text)
     return text
 
 
@@ -330,7 +332,13 @@ def catalogue(ctx, include_outline=False, include_backups=False):
                 text = ''
                 if not entry.get('_ambiguous') and (path.suffix.lower() == '.md' or
                                                    (entry['role'] == 'backup' and include_backups)):
-                    text = describe_file(ctx, item, entry, read_file_bytes(entry), include_outline)
+                    report = PrivacyReport()
+                    text = describe_file(ctx, item, entry, read_file_bytes(entry), include_outline, report,
+                                         f'file:{len(entries) + 1}')
+                    if getattr(ctx, 'memory_action', None) not in ('read', 'search'):
+                        entry['_warnings'].extend(report.warnings)
+                    if text is None:
+                        text = ''
                 if entry['role'] == 'index':
                     targets = links(text, Path(item['path']), path)
                     indexes.append((entry, targets))
@@ -540,6 +548,7 @@ def _normalized_paths(raw):
 
 def run(ctx, args):
     ctx.command = 'memory'
+    ctx.memory_action = args.action
     ctx.file_only = (args.action == 'files' or (not args.catalog_metadata and
                      (args.action == 'read' or (args.action == 'search' and (not ctx.projects or ctx.client != 'codex')))))
     if args.action == 'files' and ctx.projects and ctx.client == 'codex':
@@ -621,7 +630,9 @@ def render_files(ctx, args, selected):
     page = selected[args.offset:args.offset + args.limit] if reading else selected
     results = []
     text = ''
-    for entry in page:
+    privacy = PrivacyReport()
+    for number, entry in enumerate(page, args.offset + 1 if reading else 1):
+        location = f'file:{number}'
         if entry.get('_ambiguous') or entry.get('_unreadable'):
             if reading:
                 results.append(entry)
@@ -637,15 +648,17 @@ def render_files(ctx, args, selected):
         try:
             raw = read_file_bytes(entry)
             if ctx.file_only:
-                text = redact(describe_file(ctx, entry['_file_store'], entry, raw, False))
-                if args.outline:
-                    entry['outline'] = outline(text)
-                if reading and ctx.projects and ctx.client == 'codex' and not selected_project(entry, ctx.projects):
-                    raise ReaderError('not_in_store: 记忆文件未归属所选项目')
+                text = describe_file(ctx, entry['_file_store'], entry, raw, args.outline, privacy, location)
             else:
                 if hashlib.sha256(raw).hexdigest() != entry['sha256']:
                     raise FileChanged()
-                text = redact(raw.decode('utf-8'))
+                text = privacy.check(raw.decode('utf-8'), location, redact)
+            if text is None:
+                if reading:
+                    results.append({k: entry[k] for k in ('path', 'rel', 'role', '_warnings')})
+                continue
+            if reading and ctx.file_only and ctx.projects and ctx.client == 'codex' and not selected_project(entry, ctx.projects):
+                raise ReaderError('not_in_store: 记忆文件未归属所选项目')
             ctx._memory_warnings.update(entry['_warnings'])
         except (OSError, UnicodeError) as exc:
             warning = read_warning(entry['path'], exc)
@@ -678,7 +691,9 @@ def render_files(ctx, args, selected):
                       text_chars=len(text), truncated=start > 0 or stop < len(text),
                       next_text_offset=stop if stop < end else None, section_end=end)
         results.append(result)
+    ctx.warnings.extend(privacy.warnings)
     output = envelope(ctx, args.action, results, args.offset, args.limit, total_items=total)
+    output['coverage']['privacy'] = privacy.counts
     if getattr(args, 'format', 'json') == 'jsonl':
         return text_pages(output, text, args.max_chars)
     return output

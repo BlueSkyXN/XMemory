@@ -11,7 +11,7 @@ description: "只读查阅本机的 Antigravity CLI（agy）会话或项目总�
 - 查阅近期或指定会话时，若宿主提供能访问目标会话的原生只读工具，优先使用。
 - 跨会话检索正文、按时间或角色批量提取、核对原件或覆盖范围时，直接用本技能目录里的 [read.py](./scripts/read.py)。宿主缺少所需工具或结果不全时，只从匹配的本机来源补读。
 
-本端没有独立原生记忆来源。用户只允许查原生记忆时，报告缺口，不进入会话。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容。
+本端没有独立原生记忆来源。用户只允许查原生记忆时，报告缺口，不进入会话。在 `coverage.privacy` 核对隔离和跳过计数。`privacy_isolated` 或 `privacy_skipped` 标明缺口，可继续查其他独立内容。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容或改读原文。
 
 ## 脚本用法
 

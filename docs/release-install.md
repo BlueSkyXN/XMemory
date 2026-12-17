@@ -1,16 +1,16 @@
-# XMemory 1.10.0 安装说明
+# XMemory 1.10.1 安装说明
 
-XMemory 1.10.0 包含三个记忆技能，随附 Client Readers 0.4.2。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
+XMemory 1.10.1 包含三个记忆技能，随附 Client Readers 0.4.3。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.10.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.10.0-skills.zip | 三个技能入口、共享资源目录、可选只读脚本与许可证 |
-| ClientReaders-0.4.2-skills.zip | 可按客户端选择的六个读取技能 |
+| XMemory-1.10.1.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.10.1-skills.zip | 三个技能入口、共享资源目录、可选只读脚本与许可证 |
+| ClientReaders-0.4.3-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 
-从 XMemory 1.9.x 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.4.2，使用 Python 3.9+。该版限制记忆单文件为 8 MiB，补充中文脱敏和媒体占位。
+从 XMemory 1.9.x 或 1.10.0 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.4.3，使用 Python 3.9+。单篇记忆仍限 8 MiB。新版处理折行媒体和多行敏感值，并在隔离内容时标明未覆盖的范围。
 
 从 XMemory 1.8.3 升级时，如果使用了 Client Readers，请同时更新读取器。1.8.3 随附的读取器查询 SQLite 时会复制主库和日志，0.4.0 起改为原地只读查询。
 
