@@ -11,7 +11,7 @@ description: "只读查阅本机的 Codex 会话、原生记忆或项目总览�
 - 查阅近期或指定会话时，优先用本轮实际提供的 Codex 只读工具。例如，用 `list_threads` 查找会话，已知线程 ID 时直接用 `read_thread`。
 - 跨会话检索正文、按时间或角色批量提取、核对原件及覆盖范围、编目记忆时，直接用本技能目录里的 [read.py](./scripts/read.py)。宿主缺少所需工具或结果不全时，只从匹配的本机来源补读。
 
-读取原生记忆正文用 `memory read --path FILE [FILE ...]`。只限原生记忆时用文件清单和点读，不启用历史归属解析或全库编目。超限记为缺口，不改用文件工具绕过检查。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容。
+读取原生记忆正文用 `memory read --path FILE [FILE ...]`。只限原生记忆时用文件清单和点读，不启用历史归属解析或全库编目。超限记为缺口，不改用文件工具绕过检查。在 `coverage.privacy` 核对隔离和跳过计数。`privacy_isolated` 或 `privacy_skipped` 标明缺口，可继续查其他独立内容。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容或改读原文。
 
 ## 脚本用法
 

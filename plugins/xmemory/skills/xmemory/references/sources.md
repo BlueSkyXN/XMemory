@@ -4,7 +4,7 @@
 
 ## 按资料定位
 
-先核实用户选定的数据根。按来源使用对应的 Client Readers 0.4.2 或更新的兼容版本。脚本位于该读取技能的 `scripts/read.py`。独立安装时可核对该技能的 `references/output-memory.md` 是否包含下述预检和超限处理。
+先核实用户选定的数据根。按来源使用对应的 Client Readers 0.4.3 或更新的兼容版本。脚本位于该读取技能的 `scripts/read.py`。独立安装时可核对该技能的 `references/output-memory.md` 是否包含下述预检和超限处理。
 
 | 客户端和读取技能 | 原生记忆 Markdown | 会话正文及辅助来源 |
 |---|---|---|
@@ -20,7 +20,7 @@
 - 已知文件用 `memory read --path FILE [FILE ...]` 取经本地预检的片段。已知章节时单文件加 `--section N`。连续取长文可用 `memory read --path FILE --format jsonl`，按 `next_text_offset` 取所需范围，避免把全篇送入模型。不要用文件工具直接打开原生 Markdown，或将其复制、导出后绕过预检。
 - 盘点用 `memory files --format jsonl`，一次枚举至 `next_offset=null`。默认不加 `--resolve-project`、`--project` 或 `--catalog-metadata`。已知 WorkBuddy 工作区可用 `--project` 指定。只读原生记忆时限于文件清单和已知路径点读，不运行 `projects`、`memory locate/list` 或历史查询。缺少独立记忆时列缺口。
 - 归属优先使用已知工作区、用户明确映射和记忆自身线索。不从哈希或有损目录名反推路径。Claude Code、Qoder CN、WorkBuddy 的归属解析可能打开会话，ZCode 可能查库。只有范围允许且确实需要时才在同一次清单里解析归属。候选不明确就留待核实。
-- 检查 `warnings`、`coverage` 与续页信息。旧版、缺少读取器或遇到 `memory_file_too_large` 时报告该来源缺口，其他可读材料仍可用。`privacy_precheck_failed` 或无法安全分离敏感内容时停止后续读取，报告原因，不复述可疑值。规则无法识别所有秘密。用户提供的已脱敏资料及本库 Markdown 仍可直接使用。
+- 检查 `warnings`、`coverage` 与续页信息。旧版、缺少读取器或遇到 `memory_file_too_large` 时报告该来源缺口，其他可读材料仍可用。`privacy_isolated` 和 `privacy_skipped` 只影响所标位置。按 `coverage.privacy` 记录隔离和跳过数量，继续查独立内容。依赖缺口的决定或更正保留待核。遇到 `privacy_precheck_failed` 时停止后续读取，报告原因，不复述可疑值。规则无法识别所有秘密。用户提供的已脱敏资料及本库 Markdown 仍可直接使用。
 
 ## 定向核实会话
 
@@ -35,4 +35,4 @@
 
 使用对应 Reader 或能在交付前完成同等预检的宿主只读工具。已知 JSONL 或压缩原件用 `sessions read --root FILE`。遇到 `ambiguous_session` 时用 `sessions list --session ID` 核对候选，按选定路径和 `snapshot_key` 续读。同一线程的分段合为一个来源。单项另看 `truncated` 与 `next_text_offset`，必要时用 `--record` 和 `--text-offset` 展开。
 
-数据库原位只读，串行按指定 ID 查询。禁止为读取而复制数据库、WAL、SHM、journal 或整份来源。忙锁或缺少安全读取条件时记录缺口。`source_changed_during_read` 时丢弃受影响的片段并重新定位。遇到预检失败立即停止，禁止退回原文。
+数据库原位只读，串行按指定 ID 查询。禁止为读取而复制数据库、WAL、SHM、journal 或整份来源。忙锁或缺少安全读取条件时记录缺口。`source_changed_during_read` 时丢弃受影响的片段并重新定位。会话同样核对隔离位置和覆盖范围。预检失败立即停止，禁止退回原文。

@@ -48,9 +48,10 @@ def main(client, argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         return _main(client, argv)
-    except (PreflightError, RecursionError):
+    except (PreflightError, RecursionError) as exc:
         # JSONL 逐页生成，错误路径上的元数据也必须通过预检。
-        error = dict(error=str(PreflightError()), client=client, warnings=[])
+        error = dict(error=str(PreflightError()), client=client, warnings=getattr(exc, 'warnings', []),
+                     coverage=dict(scan_complete=False))
         if argv and argv[0] in ('memory', 'sessions'):
             error['object_type'] = 'memory' if argv[0] == 'memory' else 'session'
         print(json.dumps(error, ensure_ascii=False))

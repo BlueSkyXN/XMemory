@@ -18,18 +18,25 @@ import sys
 MAX_LINE = 8 * 1024 * 1024
 TEXT_TYPES = {"text", "input_text", "output_text"}
 CLIENTS = {"codex", "claude", "zcode", "qodercn", "workbuddy", "antigravity"}
-SENSITIVE_KEYS = {"apikey", "accesstoken", "refreshtoken", "password", "authorization"}
-SENSITIVE_SUFFIXES = ("密码", "口令", "密钥", "令牌")
+SENSITIVE_KEYS = {"apikey", "accesstoken", "refreshtoken", "password", "authorization",
+                  "secret", "clientsecret", "privatekey"}
+SENSITIVE_SUFFIXES = ("密码", "口令", "密钥", "秘钥", "私钥", "令牌")
 SENSITIVE_FIELD = re.compile(
-    r'''(?i)(?:(?<![\w-])["']?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|password|authorization)'''
+    r'''(?i)(?:(?<![\w-])["']?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|password|authorization|(?:client[ _-]?)?secret|private[ _-]?key)'''
     + '|(?:' + '|'.join(SENSITIVE_SUFFIXES) + r'''))["'”’`]?\*{0,2}[ \t]*[:：=][ \t]*''')
 # 只从一段空白的起点尝试下一个字段，避免在大段缩进上反复回溯。
 VALUE_END = re.compile(r'''[\r\n,;}\]，；。]|(?<![ \t])[ \t]+(?=[A-Za-z_][\w-]*[ \t]*[:=])''')
 MEDIA_PLACEHOLDER = "[媒体已省略]"
 MEDIA_TYPES = ("input_image", "output_image", "image", "input_audio", "output_audio", "audio")
-MEDIA_URL = re.compile(r'''(?i)data:(?:image|audio)/[^\s<>"'\\)\]}`，。；、]*''')
+MEDIA_URL = re.compile(r'''(?i)data:(?:image|audio)/[^\s<>"'\\)\]}`“”‘’，。；、！？]*''')
 MEDIA_FIELD = re.compile(r'''(?i)["']type["']\s*:\s*["'](?:''' + '|'.join(MEDIA_TYPES) + r'''|base64)["']''')
-MEDIA_CONTINUATION = re.compile(r'[ \t]*\r?\n[ \t]*[A-Za-z0-9+/_-]{4,}={0,2}(?=[ \t]*[\r\n)\]]|$)')
+MEDIA_DATA = re.compile(r'''(?i)["'](?:data|bytes|image_url|audio_url|image|audio|input_audio|base64)["']\s*:''')
+MEDIA_CONTINUATION = re.compile(r'(?:[ \t]*(?:\r\n?|\n|(?:\\r)?\\n)[ \t]*|[ \t]+)([A-Za-z0-9+/_-]+={0,2})')
+LONG_ENCODING = re.compile(r'[A-Za-z0-9+/_-]{256}')
+BASE64 = re.compile(r'[A-Za-z0-9+/_-]+={0,2}')
+PRIVATE_KEY = re.compile(r'-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----')
+LINE_END = re.compile(r'[\r\n]')
+NEXT_KEY = re.compile(r'[\w.-]+[ \t]*[:：]')
 
 
 def is_notice(warning):
@@ -43,29 +50,233 @@ class ReaderError(Exception):
         self.candidates = candidates or []
 
 
-class PreflightError(ReaderError):
-    def __init__(self):
+class PreflightError(Exception):
+    def __init__(self, location=None):
         super().__init__('privacy_precheck_failed: 无法确定敏感值或媒体边界，已停止读取')
+        self.warnings = [f'privacy_precheck_failed: {location}'] if location else []
 
 
-def _inline_media(match):
-    header, _, data = match.group().partition(',')
-    if not data:
-        raise PreflightError()
-    if ';base64' not in header.lower():
-        return MEDIA_PLACEHOLDER
-    payload = data.rstrip('.,;:!?')
-    if not re.fullmatch(r'[A-Za-z0-9+/_-]+={0,2}', payload):
-        raise PreflightError()
-    # 数据 URL 被折行后，不能只清掉首行，把可能的编码尾段交给下游。
-    if not payload.endswith('=') and MEDIA_CONTINUATION.match(match.string, match.end()):
-        raise PreflightError()
-    return MEDIA_PLACEHOLDER + data[len(payload):]
+class _SkipBody(Exception):
+    """局限在单个独立正文内的损坏对象。没有调用方接管缺口时必须停止。"""
 
 
-def redact(text):
+class PrivacyReport:
+    """按本次扫描计数。告警只含读取器生成的序号，不带正文或原始标识。"""
+
+    def __init__(self):
+        self.counts = dict(redacted=0, media=0, isolated=0, skipped=0)
+        self.warnings = []
+
+    def check(self, raw, location, clean_body):
+        counts = dict.fromkeys(self.counts, 0)
+        try:
+            clean = clean_body(raw, counts)
+        except _SkipBody:
+            self.counts['skipped'] += 1
+            self.warnings.append(f'privacy_skipped: {location}')
+            return None
+        except Exception:
+            raise PreflightError(location) from None
+        for key, value in counts.items():
+            self.counts[key] += value
+        isolated = counts['isolated']
+        if isolated:
+            self.warnings.append(f'privacy_isolated: {location}, count={isolated}')
+        return clean
+
+
+def _count(counts, key, n=1):
+    if counts is not None:
+        counts[key] += n
+
+
+def _inline_media(text, counts):
+    # 只从实际媒体前缀向后扫描。折行尾部可直接接引号或中英文标点。
+    pieces, cursor = [], 0
+    while match := MEDIA_URL.search(text, cursor):
+        header, comma, data = match.group().partition(',')
+        payload = data.rstrip('.,;:!?')
+        end = match.end() - len(data) + len(payload)
+        marker = payload in ('', '…', '……')
+        folded = False
+        if header.lower().endswith(';base64'):
+            padded = payload.endswith('=')
+            while continuation := MEDIA_CONTINUATION.match(text, end):
+                chunk = continuation[1]
+                # 下一行的独立赋值由敏感字段检查处理，不能只吞掉键名。
+                after = text[continuation.start(1):continuation.start(1) + 64]
+                separator = text[end:continuation.start(1)]
+                if SENSITIVE_FIELD.match(after) or re.match(r'(?i)Bearer\s', after):
+                    break
+                if padded and len(chunk) < 16:
+                    break
+                if len(chunk) < 16 and text[continuation.end():continuation.end() + 1] in (':', '：'):
+                    break
+                if (not separator.strip(' \t') and len(chunk) < 16 and not chunk.endswith('=')
+                        and (not marker or len(chunk) % 4)):
+                    break
+                if marker and not folded and re.match(r'\.\w', text[continuation.end():continuation.end() + 2]):
+                    break
+                folded = True
+                end = continuation.end()
+                padded = chunk.endswith('=')
+        if marker and not folded:
+            if not comma and (LONG_ENCODING.search(header) or re.search(r'(?i);base64[A-Za-z0-9+/_-]', header)):
+                raise _SkipBody()
+            pieces.append(text[cursor:match.end()])
+            cursor = match.end()
+            continue
+        if folded or (';base64' in header.lower() and not BASE64.fullmatch(payload)):
+            _count(counts, 'isolated')
+        _count(counts, 'media')
+        pieces.extend((text[cursor:match.start()], MEDIA_PLACEHOLDER))
+        cursor = end
+    if pieces:
+        pieces.append(text[cursor:])
+        return ''.join(pieces)
+    return text
+
+
+def _container_end(text, start):
+    """Markdown 内的单引号对象、列表和代码示例也要成对闭合，不能仅找到第一个逗号或行尾。"""
+    closing = {'{': '}', '[': ']'}
+    stack, quote, escaped = [], None, False
+    for pos in range(start, len(text)):
+        char = text[pos]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char in closing:
+            stack.append(closing[char])
+        elif char in (']', '}'):
+            if not stack or stack.pop() != char:
+                return None
+            if not stack:
+                return pos + 1
+    return None
+
+
+def _media_fragments(text, counts):
+    """仅有类型名的搜索结果保留。能确认对象边界时只省略对应片段。"""
+    if not MEDIA_FIELD.search(text) or not (MEDIA_DATA.search(text) or LONG_ENCODING.search(text)):
+        return _inline_media(text, counts)
+    pieces, cursor, loose = [], 0, False
+    for marker in MEDIA_FIELD.finditer(text):
+        if marker.start() < cursor:
+            continue
+        start = text.rfind('{', cursor, marker.start())
+        end = _container_end(text, start) if start != -1 else None
+        if end and end >= marker.end():
+            pieces.append(text[cursor:start])
+            if MEDIA_DATA.search(text, start, end) or LONG_ENCODING.search(text, start, end):
+                pieces.append(MEDIA_PLACEHOLDER)
+                _count(counts, 'media')
+            else:
+                pieces.append(text[start:end])
+            cursor = end
+            continue
+        # 非 JSON 工具文本中，媒体字段的值可能仍是独立的 JSON 值。
+        # 只隔离能定界的值。无法确认内层边界时跳过这条外层正文。
+        loose = True
+        break
+    pieces.append(text[cursor:])
+    result = ''.join(pieces)
+    return _loose_media(result, counts) if loose else _inline_media(result, counts)
+
+
+def _loose_media(text, counts):
+    pieces, cursor = [], 0
+
+    def plain(end):
+        fragment = _inline_media(text[cursor:end], counts)
+        if LONG_ENCODING.search(fragment):
+            raise _SkipBody()
+        pieces.append(fragment)
+
+    for field in MEDIA_DATA.finditer(text):
+        if field.start() < cursor:
+            continue
+        # 文本搜索也会并列显示其他独立 JSON 行，不把这些行的业务字段当作媒体。
+        line = text.rfind('\n', cursor, field.start()) + 1
+        if line >= cursor and text[line:field.start()].lstrip().startswith('{'):
+            stop = text.find('\n', field.end())
+            stop = len(text) if stop == -1 else stop
+            try:
+                obj = json.loads(text[line:stop])
+            except ValueError:
+                pass
+            else:
+                if isinstance(obj, dict) and not MEDIA_FIELD.search(text, line, stop):
+                    plain(line)
+                    pieces.append(_inline_media(text[line:stop], counts))
+                    cursor = stop
+                    continue
+        start = field.end()
+        while start < len(text) and text[start].isspace():
+            start += 1
+        try:
+            value, end = json.JSONDecoder().raw_decode(text, start)
+        except ValueError:
+            raise _SkipBody() from None
+        if isinstance(value, str) and (value == MEDIA_PLACEHOLDER or (
+                MEDIA_URL.fullmatch(value) and '\\' not in text[start:end])):
+            # 交给内联检查，保留省略号示例，也避免重复计数。
+            continue
+        if not isinstance(value, (dict, list, str)):
+            raise _SkipBody()
+        plain(start)
+        pieces.append(json.dumps(MEDIA_PLACEHOLDER, ensure_ascii=False))
+        _count(counts, 'isolated')
+        _count(counts, 'media')
+        cursor = end
+    plain(len(text))
+    return ''.join(pieces)
+
+
+def _block_end(text, match, end, kind):
+    """遮蔽同一 YAML 值的缩进行、空行及无缩进列表，保留下一平级字段。"""
+    start = text.rfind('\n', 0, match.start()) + 1
+    indent = len(re.match(r'[ \t]*', text[start:match.start()])[0].expandtabs())
+    empty = kind in '\r\n|>#'
+    cursor, first, sequence = end, True, False
+    while cursor < len(text) and text[cursor] in '\r\n':
+        line = cursor + (2 if text.startswith('\r\n', cursor) else 1)
+        stop = text.find('\n', line)
+        stop = len(text) if stop == -1 else stop
+        row = text[line:stop].rstrip('\r')
+        body = row.lstrip(' \t')
+        cursor = stop
+        if not body:
+            continue
+        depth = len(row[:len(row) - len(body)].expandtabs())
+        if first and empty:
+            sequence = depth == indent and body.startswith('- ')
+        if depth <= indent and not (sequence and depth == indent and body.startswith('- ')):
+            if not first or not empty or NEXT_KEY.match(body) or body == '---':
+                break
+            if kind in '|>':
+                raise PreflightError()
+            # 普通文本的键和值也可能分两行书写。
+            if body[0] in ('"', "'", '“', '‘', '\x60', '[', '{'):
+                raise PreflightError()
+        first = False
+        end = line + len(row)
+    return end
+
+
+def redact(text, counts=None):
     try:
-        return _redact_text(text)
+        return _redact_text(text, counts)
+    except _SkipBody:
+        if counts is not None:
+            raise
+        raise PreflightError() from None
     except PreflightError:
         raise
     except Exception:
@@ -73,13 +284,34 @@ def redact(text):
         raise PreflightError() from None
 
 
-def _redact_text(text):
-    text = MEDIA_URL.sub(_inline_media, text)
+def _private_keys(text, counts):
+    pieces, cursor = [], 0
+    while match := PRIVATE_KEY.search(text, cursor):
+        footer = '-----END ' + match[1] + '-----'
+        end = text.find(footer, match.end())
+        if end == -1:
+            raise PreflightError()
+        pieces.extend((text[cursor:match.start()], '[REDACTED]'))
+        _count(counts, 'redacted')
+        cursor = end + len(footer)
+    pieces.append(text[cursor:])
+    return ''.join(pieces)
+
+
+def _redact_text(text, counts):
+    text = _media_fragments(_private_keys(text, counts), counts)
     # 先按字段边界读取整个值；引号内的空格、转义及换行不能截断敏感值。
     pieces, cursor = [], 0
     while match := SENSITIVE_FIELD.search(text, cursor):
         begin = match.end()
         pieces.append(text[cursor:begin])
+        if begin < len(text) and text[begin] in '\r\n':
+            # 引号或容器从下一行开始时，按它的闭合位置处理，避免缩进不足时放出尾段。
+            following = begin
+            while following < len(text) and text[following].isspace():
+                following += 1
+            if following < len(text) and text[following] in ('"', "'", '“', '‘', '\x60', '[', '{'):
+                begin = following
         if begin == len(text):
             cursor = begin
             continue
@@ -87,8 +319,12 @@ def _redact_text(text):
             pieces.append("[REDACTED]")
             cursor = begin + len("[REDACTED]")
             continue
-        if text[begin] in "\r\n" or text.startswith(('|', '>'), begin):
-            raise PreflightError()
+        if (text[max(0, match.start() - 2):match.start()] in ('修改', '重置', '更改') and
+                re.match(r'(?:进入|打开|点击|选择)[\u4e00-\u9fff]{1,12}(?:页|菜单|设置)[\u4e00-\u9fff]{0,12}(?=[，。；\n]|$)',
+                         text[begin:begin + 32])):
+            cursor = begin
+            continue
+        _count(counts, 'redacted')
         quote = {'"': '"', "'": "'", '“': '”', '‘': '’', '`': '`'}.get(text[begin])
         if quote:
             end = begin + 1
@@ -105,49 +341,53 @@ def _redact_text(text):
                 continue
             raise PreflightError()
         elif text[begin] in '[{':
-            # Markdown 内的对象或列表可能含有多个值，不能在首个逗号处停止遮蔽。
-            try:
-                _, end = json.JSONDecoder().raw_decode(text, begin)
-            except (ValueError, RecursionError):
-                end = text.find('\n', begin)
-                if end == -1:
-                    end = len(text)
-                if not text[begin:end].rstrip().endswith(']' if text[begin] == '[' else '}'):
-                    raise PreflightError() from None
+            end = _container_end(text, begin)
+            if end is None:
+                raise PreflightError()
             pieces.append("[REDACTED]")
         else:
             # 无引号的字段以行、分隔符或下一个赋值字段为界，允许值内含空格。
-            stop = VALUE_END.search(text, begin)
+            stop = (LINE_END if text[begin] in '|>#' else VALUE_END).search(text, begin)
             end = stop.start() if stop else len(text)
+            if end < len(text) and text[end] in '\r\n':
+                end = _block_end(text, match, end, text[begin])
             pieces.append("[REDACTED]")
         cursor = end
     pieces.append(text[cursor:])
     text = "".join(pieces)
-    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,})\b", "[REDACTED]", text)
-    return re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    text, keys = re.subn(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,})\b", "[REDACTED]", text)
+    text, bearers = re.subn(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    _count(counts, 'redacted', keys + bearers)
+    return text
 
 
-def scrub(value, *, tool=False):
+def scrub(value, *, tool=False, counts=None):
     """递归处理输出字段。工具内容在序列化前剔除隐藏块、折叠媒体、遮蔽敏感值。"""
     if isinstance(value, str):
-        if tool and MEDIA_FIELD.search(value):
-            # 个别工具在结构化返回里又嵌了一层 JSON 字符串。
+        if tool and (MEDIA_FIELD.search(value) or SENSITIVE_FIELD.search(value)):
             try:
                 embedded = json.loads(value)
             except ValueError:
-                raise PreflightError() from None
-            return json.dumps(scrub(embedded, tool=True), ensure_ascii=False)
-        return redact(value)
+                pass  # 带路径或行号的文本仍走相同的正文检查。
+            else:
+                if isinstance(embedded, (dict, list)):
+                    return json.dumps(scrub(embedded, tool=True, counts=counts), ensure_ascii=False)
+        return redact(value, counts)
     if isinstance(value, list):
-        return [scrub(x, tool=tool) for x in value if not tool or not isinstance(x, dict)
+        return [scrub(x, tool=tool, counts=counts) for x in value if not tool or not isinstance(x, dict)
                 or x.get("type") not in ("reasoning", "thinking", "redacted_thinking")]
     if not isinstance(value, dict):
         return value
 
     source = value.get("source")
-    media_source = tool and isinstance(source, dict) and source.get("type") == "base64"
-    if tool and (value.get("type") in MEDIA_TYPES or (media_source and len(value) == 1) or
-                 (value.get("type") == "base64" and str(value.get("media_type", "")).startswith(("image/", "audio/")))):
+    media_source = (tool and isinstance(source, dict) and isinstance(source.get("type"), str)
+                    and source["type"].lower() == "base64")
+    kind = value.get("type")
+    kind = kind.lower() if isinstance(kind, str) else None
+    if tool and (kind in MEDIA_TYPES or (media_source and len(value) == 1) or
+                 (kind == "base64" and ("data" in value or "bytes" in value or
+                                        str(value.get("media_type", "")).startswith(("image/", "audio/"))))):
+        _count(counts, 'media')
         return MEDIA_PLACEHOLDER
     result = {}
     for key, item in value.items():
@@ -156,11 +396,13 @@ def scrub(value, *, tool=False):
             continue
         safe_key = redact(key) if isinstance(key, str) else key
         if re.sub(r"[ _-]", "", name) in SENSITIVE_KEYS or name.endswith(SENSITIVE_SUFFIXES):
+            _count(counts, 'redacted')
             result[safe_key] = "[REDACTED]"
         elif media_source and key == "source":
+            _count(counts, 'media')
             result[safe_key] = MEDIA_PLACEHOLDER
         else:
-            result[safe_key] = scrub(item, tool=tool)
+            result[safe_key] = scrub(item, tool=tool, counts=counts)
     return result
 
 
@@ -175,21 +417,19 @@ def visible_text(value):
     return ""
 
 
-def tool_text(value):
+def tool_text(value, counts=None):
     if isinstance(value, str):
         try:
             decoded = json.loads(value)
         except ValueError:
-            # 破损的媒体对象无法可靠区分普通字段与残留载荷。
-            if MEDIA_FIELD.search(value):
-                raise PreflightError() from None
-            return redact(value)
-        if isinstance(decoded, str) and MEDIA_FIELD.search(decoded):
-            return scrub(decoded, tool=True)
+            return redact(value, counts)
+        if isinstance(decoded, str) and (MEDIA_FIELD.search(decoded) or MEDIA_URL.search(decoded)
+                                         or SENSITIVE_FIELD.search(decoded)):
+            return scrub(decoded, tool=True, counts=counts)
         if not isinstance(decoded, (dict, list)):
-            return redact(value)
+            return redact(value, counts)
         value = decoded
-    return json.dumps(scrub(value, tool=True), ensure_ascii=False)
+    return json.dumps(scrub(value, tool=True, counts=counts), ensure_ascii=False)
 
 
 def iso(value):

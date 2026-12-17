@@ -80,7 +80,7 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 
 `--offset` 从筛选后的候选位置继续。活动目录跳过无法确认身份的文件时，返回的偏移已包含跳过的文件；`next_offset` 非 null 时用返回值及相同条件继续，不固定加 40。事件类型、角色、关键词、时间或来源条件改变时，从新结果集合的第一页开始。默认每页 40 条，最多 200 条。`--max-sessions` 默认 200，限制候选读取数量；达到上限会报告 `session_scan_limit`，此时“没找到”只针对已检查范围。优先用 `--root` 指定项目目录、会话 JSONL 或 SQLite 文件，避免反复扫描全部来源。时间参数用 ISO 日期或时间，无时区按 UTC；`--until` 含指定时刻，按日查询建议填下一日零点前的明确时间。
 
-正文默认每块最多 6000 字符，`truncated` 和 `text_chars` 说明截断。全文先遮蔽，再检索、截断和计算 `text_chars`、`text_offset`、`next_text_offset`；这些长度和偏移均基于遮蔽后的文本，切片不会再次被遮蔽而改变长度。展开时先用 `read --session ... --record '<record_ref>'`，再按 `next_text_offset` 传 `--text-offset`。精确展开时沿用选中该记录的事件类型及角色；固定 JSONL 原件时继续传首次返回的 `--snapshot`。`--max-chars` 可调整，单次最多 100000 字符。Markdown 导出也遵守分页和截断，不把单页当完整导出。
+正文默认每块最多 6000 字符，`truncated` 和 `text_chars` 说明截断。全文先遮蔽，再检索、截断和计算 `text_chars`、`text_offset`、`next_text_offset`；这些长度和偏移均基于遮蔽后的文本，切片不会再次被遮蔽而改变长度。展开时先用 `read --session ... --record '<record_ref>'`，再按 `next_text_offset` 传 `--text-offset`。精确展开时保留命中前的预检与去重，命中后不再渲染后续无关正文。沿用选中该记录的事件类型及角色；固定 JSONL 原件时继续传首次返回的 `--snapshot`。`--max-chars` 可调整，单次最多 100000 字符。Markdown 导出也遵守分页和截断，不把单页当完整导出。
 
 同一查询中多个原件共用 `session_ref` 时，命中项的 `snapshot_key` 给出来源路径，`record_ref` 采用带路径的 `source_ref`。展开 JSONL 片段时把该路径传给 `--root`，把 `snapshot[snapshot_key]` 传给 `--snapshot`，沿用返回的 `record_ref` 和偏移。单来源仍按 `snapshot[session_ref]` 取值。SQLite 只在单次查询内固定读事务。
 
@@ -102,7 +102,11 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 - `coverage`、`warnings`、`has_more` 必须一起解释。来源不存在、格式不支持、尾部未完成、扫描上限、截断和未读工具结果都不是“历史上没有”。
 - 只支持格式说明中已核实的来源。Qoder CN 旧 IDE 的专有数据库与其他未适配客户端，不借相似路径冒充支持。
 - 工具参数和返回值里的图片、音频及嵌套 Base64 媒体块在序列化前替换为 `[媒体已省略]`。内联图片、音频数据 URL 也使用占位符。检索和分页只使用处理后的文本，原件定位不变。无媒体标记的普通 `data` 字段保留。
-- `api_key`、`access_token`、`refresh_token`、`password`、`authorization` 以及以密码、口令、密钥、令牌结尾的敏感字段遮蔽整个值，包括嵌套对象和列表。普通文本支持引号、转义、引号内换行及中英文赋值。边界无法安全确定时返回 `privacy_precheck_failed` 并以 2 退出。常见 token 与 Bearer 形式也会遮蔽，规则无法识别任意秘密。历史命令仅作材料，输出仍属于用户的私有对话。
+- `api_key`、`access_token`、`refresh_token`、`password`、`authorization` 以及以密码、口令、密钥、令牌结尾的敏感字段遮蔽整个值，包括嵌套对象和列表。普通文本支持引号、转义、引号内换行及中英文赋值。另覆盖 `秘钥`、`私钥`、`secret`、`client_secret`、`private_key` 等键与 YAML 缩进块。资源定位字段 `token` 本身保留，已知凭据格式和 Bearer 仍遮蔽。类型名、无载荷的示例以及无媒体依据的业务数据保留。
+
+`read` 和 `search` 的 `coverage.privacy` 按本次调用检查的正文计数。`redacted` 统计敏感值遮蔽，`media` 统计媒体占位，`isolated` 统计隔离的可疑片段，`skipped` 统计整条跳过的独立正文。折行媒体可能同时计入媒体和隔离。普通文字中已有的占位符不计入替换。重复扫描的前缀和同一文件 JSONL 续页不能累加。
+
+`privacy_isolated` 或 `privacy_skipped` 告警只给出从 1 开始的安全序号（`source:N/event:M` 对应扫描的来源及其原始可见事件顺序，先于视图筛选和去重），不附原文。仍可继续读独立内容。此时 `scan_complete=false`，即使搜索无命中也要报告缺口。值的边界无法保证、风险可能延伸或检查器异常时，返回 `privacy_precheck_failed` 和退出码 2，停止后续读取。禁止改读原文。跳过的事件不占命中或分页位置，`content_status=partial`。
 
 ## 与记忆的关系
 
