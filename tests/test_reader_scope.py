@@ -1,5 +1,6 @@
 """候选预算、来源身份、跨页续读及项目范围回归。仅使用隔离合成来源。"""
-from contextlib import closing
+from contextlib import closing, redirect_stdout, redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,252 @@ def uid(n):
 
 
 class ReaderScopeTests(MemoryFixture):
+    def test_zcode_large_inventory_opens_only_selected_notes(self):
+        root = self.home / '.zcode/cli/memories/projects' / zcode.key(str(self.project)) / 'memory'
+        paths = [self.put(root / f'{n:03}.md', f'Maple {n}') for n in range(565)]
+        self.zdb([('demo', str(self.project), None)])
+        with mock.patch.object(zcode, 'database', wraps=zcode.database) as db, \
+                mock.patch.object(memory, 'read_file_bytes', wraps=memory.read_file_bytes) as read:
+            pages = list(self.run_memory('zcode', 'files', '--format', 'jsonl'))
+            self.assertEqual([len(page['items']) for page in pages], [40] * 14 + [5])
+            self.assertIsNone(pages[-1]['next_offset'])
+            read.assert_not_called()
+            chosen = [paths[i] for i in (0, 39, 40, 564)]
+            result = self.run_memory('zcode', 'read', '--path', *chosen)
+            self.assertEqual(len(result['items']), 4)
+            self.assertEqual([c.args[0]['path'] for c in read.call_args_list], [str(p) for p in chosen])
+            db.assert_not_called()
+            owners = list(self.run_memory('zcode', 'files', '--format', 'jsonl', '--resolve-project'))
+            db.assert_called_once()
+            self.assertEqual(read.call_count, 4)
+            self.assertEqual(owners[-1]['items'][-1]['project']['path'], str(self.project))
+
+    def test_maple_memory_only_sources_skip_history_even_with_session_files(self):
+        samples = Path(__file__).resolve().parents[1] / 'evals/v1.10.0'
+        paths = {
+            'codex': {'codex-v1': '.codex/memories/rollout_summaries/maple.md',
+                      'codex-v2': '.codex/memories_v2/rollout_summaries/maple.md',
+                      'maintenance': '.codex/memories/rollout_summaries/maintenance.md'},
+            'zcode': {'zcode': '.zcode/cli/memories/projects/maple/memory/export.md'},
+            'claude': {'claude': '.claude/projects/Maple/memory/export.md'},
+            'qodercn': {'qodercn': '.qoder-cn/memory/topic.md'},
+            'workbuddy': {'workbuddy': '.workbuddy/memory/2026-01-01.md'},
+            'antigravity': {},
+        }
+        for client, files in paths.items():
+            for name, path in files.items():
+                source = samples / (name + '.md')
+                self.put(path, '无关主题' if client in ('qodercn', 'workbuddy') else source.read_text(encoding='utf-8'))
+        history = self.jsonl('.claude/projects/Maple/one.jsonl', [
+            dict(type='user', sessionId='demo', cwd='/work/Maple', uuid='u', message=dict(content='history'))])
+        self.put('.gemini/antigravity-cli/brain/demo/transcript.jsonl', 'history')
+        self.put('.zcode/cli/db/db.sqlite', 'not a real database')
+        before = self.snapshot()
+        original = Path.open
+        seen = []
+        def record(path, *args, **kwargs):
+            seen.append(path)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, 'open', record), \
+                mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('unexpected SQL')), \
+                mock.patch.object(zcode, 'database', side_effect=AssertionError('unexpected DB')):
+            for client, files in paths.items():
+                seen.clear()
+                inventory = self.run_memory(client, 'files')
+                self.assertEqual(seen, [], client)
+                self.assertEqual({Path(i['path']) for i in inventory['items']},
+                                 {self.home / p for p in files.values()}, client)
+                selected = [self.home / p for name, p in files.items() if name != 'maintenance']
+                if not selected:
+                    continue
+                out = self.run_memory(client, 'read', '--path', *selected)
+                self.assertEqual([p.resolve() for p in seen], [p.resolve() for p in selected])
+                self.assertEqual(out['warnings'], [])
+                if client == 'codex':
+                    self.assertEqual([i['native_session']['id'] for i in out['items']], ['maple-export'] * 2)
+                self.assertTrue(all(i['text'] for i in out['items']))
+            # 负对照：同样是 memory 命令，显式归属解析会读 Claude 会话。
+            self.run_memory('claude', 'files', '--resolve-project')
+            self.assertIn(history, seen)
+        self.assertEqual(before, self.snapshot())
+
+    def test_codex_media_removed_before_view_search_and_paging(self):
+        payload = 'QWJj' * 50000
+        blocks = [{'type': 'input_text', 'text': '开始检查'},
+                  {'type': 'input_image', 'image_url': 'data:image/png;base64,' + payload},
+                  {'type': 'input_text', 'text': '仅限外发'}]
+        rows = [dict(type='session_meta', payload=dict(id='demo'))]
+        for i, (kind, output) in enumerate([('function_call_output', blocks),
+                                            ('custom_tool_call_output', json.dumps(blocks))]):
+            rows.append(dict(type='response_item', payload=dict(type=kind, call_id=str(i), output=output)))
+        source = self.jsonl('rollout-demo.jsonl', rows)
+        for view in ('process', 'full'):
+            out = self.query('codex', 'read', '--root', source, '--view', view)
+            self.assertEqual([item['call_id'] for item in out['items']], ['0', '1'])
+            for item in out['items']:
+                self.assertIsNone(item['next_text_offset'])
+                self.assertEqual(item['text_chars'], len(item['text']))
+                data = json.loads(item['text'])
+                self.assertEqual(data, [blocks[0], common.MEDIA_PLACEHOLDER, blocks[2]])
+            self.assertNotIn('QWJj', json.dumps(out))
+        self.assertFalse(self.query('codex', 'read', '--root', source, '--view', 'dialogue')['items'])
+        for term, count in [('QWJj', 0), ('仅限外发', 2)]:
+            hits = self.query('codex', 'search', '--root', source, '--view', 'process', '--query', term)
+            self.assertEqual(len(hits['items']), count)
+            self.assertNotIn('QWJj', json.dumps(hits))
+
+    def test_claude_distinct_media_survive_deduplication(self):
+        def row(payload):
+            image = dict(type='image', source=dict(type='base64', media_type='image/png', data=payload))
+            block = dict(type='tool_result', tool_use_id='c', content=[image])
+            return dict(type='user', uuid='same', sessionId='demo', message=dict(content=[block]))
+        source = self.jsonl('demo.jsonl', [row('QUFB'), row('QkJC'), row('QkJC')])
+        out = self.query('claude', 'read', '--root', source, '--view', 'process')
+        self.assertEqual(len(out['items']), 2)
+        self.assertEqual(len({item['source_ref'] for item in out['items']}), 2)
+        for item in out['items']:
+            self.assertEqual(json.loads(item['text']), [common.MEDIA_PLACEHOLDER])
+
+    def test_tool_media_and_credentials_preserve_business_data(self):
+        normal = dict(data='QWJj' * 500, url='https://example.org/plot.png', label='密钥轮换说明')
+        value = dict(normal=normal, reasoning='hidden', nested=[
+            dict(type='input_audio', input_audio=dict(data='AUDIO_DEMO', format='wav')),
+            dict(source=dict(type='base64', media_type='image/png', data='IMAGE_DEMO')),
+            dict(type='thinking', text='hidden'), {'服务器登录口令': ['SECRET_DEMO']},
+            {'密钥': dict(value='SECRET_DEMO')}, '前 data:audio/ogg;base64,QUJD 后'])
+        for raw in (value, json.dumps(value)):
+            parsed = json.loads(common.tool_text(raw))
+            self.assertEqual(parsed, {'normal': normal, 'nested': [
+                common.MEDIA_PLACEHOLDER, common.MEDIA_PLACEHOLDER,
+                {'服务器登录口令': '[REDACTED]'}, {'密钥': '[REDACTED]'},
+                '前 ' + common.MEDIA_PLACEHOLDER + ' 后']})
+
+    def test_chinese_preflight_before_sections_search_and_jsonl(self):
+        source = self.put('.codex/memories/MEMORY.md',
+                          '---\n密钥: [SYNTHETIC_A, SYNTHETIC_B]\n---\n'
+                          '# 服务器登录口令：SYNTHETIC_C\n数据库密码 = "SYNTHETIC_D\nSYNTHETIC_E"\n'
+                          '开始 ![预览](data:image/png;base64,QUJDRA==) 结束\n# 保留\n结论\n')
+        pages = list(self.run_memory('codex', 'read', '--path', source, '--format', 'jsonl',
+                                     '--outline', '--max-chars', 7))
+        joined = ''.join(p['items'][0]['text'] for p in pages)
+        self.assertNotIn('SYNTHETIC_', json.dumps(pages) + joined)
+        self.assertNotIn('QUJDRA', joined)
+        self.assertIn('开始', joined)
+        self.assertIn('结束', joined)
+        self.assertEqual(pages[0]['items'][0]['frontmatter']['密钥'], '[REDACTED]')
+        for extra in ([], ['--catalog-metadata']):
+            part = self.run_memory('codex', 'read', '--path', source, '--section', 1, *extra)['items'][0]
+            self.assertEqual(part['text_offset'], joined.index('# 保留'))
+            self.assertEqual(part['text'], '# 保留\n结论\n')
+            self.assertFalse(self.run_memory('codex', 'search', '--query', 'SYNTHETIC_', *extra)['items'])
+
+    def test_embedded_tool_json_and_broken_media(self):
+        inner = dict(source=dict(type='base64', data='SYNTHETIC_IMAGE'), text='说明',
+                     password=['SYNTHETIC_PASSWORD'])
+        result = json.loads(common.tool_text(dict(content=json.dumps(inner))))
+        self.assertEqual(json.loads(result['content']), dict(source=common.MEDIA_PLACEHOLDER,
+                         text='说明', password='[REDACTED]'))
+        self.assertEqual(common.tool_text(json.dumps(json.dumps(inner))), result['content'])
+        self.assertEqual(common.tool_text('data:image/png;base64,QUJD. End'), common.MEDIA_PLACEHOLDER + '. End')
+        self.assertEqual(common.tool_text('图 data:image/png;base64,QUJD，结束'),
+                         '图 ' + common.MEDIA_PLACEHOLDER + '，结束')
+        for value in ('data:image/png;base64,QUJD\nREVGRw==', 'data:image/png;base64,',
+                      '{"type":"input_audio","data":"SYNTHETIC_CLIP'):
+            with self.subTest(value=value), self.assertRaises(common.PreflightError):
+                common.tool_text(value)
+
+    def test_markdown_secret_labels_and_error_output(self):
+        for label in ('**登录密码**：', 'API Key: ', '访问令牌=', '服务器口令：'):
+            text = f'{label}“SYNTHETIC_ONLY”，保留后文'
+            self.assertEqual(common.redact(text), f'{label}“[REDACTED]”，保留后文')
+        out, err = StringIO(), StringIO()
+        with mock.patch.object(Path, 'home', return_value=self.home), redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(memory, 'run', side_effect=OSError('密钥：SYNTHETIC_ERROR')):
+            code = cli.main('codex', ['memory', 'files'])
+        self.assertEqual(code, 2)
+        self.assertNotIn('SYNTHETIC_', out.getvalue() + err.getvalue())
+        self.assertIn('[REDACTED]', json.loads(out.getvalue())['error'])
+
+    def test_preflight_failure_stops_batch_without_echo(self):
+        bad = self.put('.codex/memories/MEMORY.md', '密钥："SYNTHETIC_HEAD\nSYNTHETIC_TAIL')
+        next_file = self.put('.codex/memories/memory_summary.md', 'SHOULD_NOT_BE_READ')
+        out, err = StringIO(), StringIO()
+        with mock.patch.object(Path, 'home', return_value=self.home), redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(memory, 'read_file_bytes', wraps=memory.read_file_bytes) as opened:
+            code = cli.main('codex', ['memory', 'read', '--path', str(bad), str(next_file)])
+        self.assertEqual(code, 2)
+        self.assertEqual(opened.call_count, 1)
+        self.assertTrue(json.loads(out.getvalue())['error'].startswith('privacy_precheck_failed'))
+        self.assertNotIn('SYNTHETIC_', out.getvalue() + err.getvalue())
+        self.assertNotIn('SHOULD_NOT_BE_READ', out.getvalue() + err.getvalue())
+
+    def test_preflight_error_does_not_print_internal_exception(self):
+        path = self.put('.codex/memories/MEMORY.md', 'SYNTHETIC_ONLY')
+        out, err = StringIO(), StringIO()
+        with mock.patch.object(Path, 'home', return_value=self.home), redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(common, '_redact_text', side_effect=RuntimeError('SYNTHETIC_ONLY')):
+            code = cli.main('codex', ['memory', 'read', '--path', str(path), '--format', 'jsonl'])
+        self.assertEqual(code, 2)
+        self.assertIn('privacy_precheck_failed', json.loads(out.getvalue())['error'])
+        self.assertNotIn('SYNTHETIC_ONLY', out.getvalue() + err.getvalue())
+
+    def test_memory_size_limit_covers_catalogue_search_read_and_warnings(self):
+        big = self.put('.codex/memories/extensions/ad_hoc/notes/密钥=SYNTHETIC_FILE.md', '')
+        with big.open('wb') as stream:
+            stream.truncate(64 * 1024**2)
+        small = self.put('.codex/memories/memory_summary.md', '可用')
+        original = Path.open
+        def guarded(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path.resolve() == big.resolve():
+                result.read = mock.Mock(side_effect=AssertionError('oversized body read'))
+            return result
+        with mock.patch.object(Path, 'open', guarded):
+            inventory = self.run_memory('codex', 'files')
+            self.assertTrue(inventory['coverage']['scan_complete'])
+            self.assertIn(64 * 1024**2, [x['size'] for x in inventory['items']])
+            for action in [('read', '--path', big, small), ('read', '--path', big, '--catalog-metadata'),
+                           ('search', '--query', '可用'), ('search', '--query', '不存在', '--catalog-metadata'),
+                           ('list', '--store', small.parent), ('locate',)]:
+                with self.subTest(action=action[0]):
+                    out = self.run_memory('codex', *action)
+                    self.assertFalse(out['coverage']['scan_complete'])
+                    self.assertTrue(any(w.startswith('memory_file_too_large:') for w in out['warnings']))
+                    self.assertNotIn('SYNTHETIC_FILE', json.dumps(out))
+                    if action[0] == 'read':
+                        self.assertNotIn('text', out['items'][0])
+                        if len(out['items']) == 2:
+                            self.assertEqual(out['items'][1]['text'], '可用')
+
+    def test_memory_exact_limit_and_growth_are_bounded(self):
+        path = self.home / '.codex/memories/MEMORY.md'
+        limit = memory.MAX_MEMORY_BYTES
+        self.assertEqual(limit, 8 * 1024**2)
+        for size in (2160000, limit - 1, limit, limit + 1):
+            self.put(path, 'a' * size)
+            entry = dict(path=str(path), _store=str(path.parent), _version=memory.file_version(path.stat()))
+            if size <= limit:
+                self.assertEqual(len(memory.read_file_bytes(entry)), size)
+            else:
+                with self.assertRaisesRegex(OSError, 'memory_file_too_large'):
+                    memory.read_file_bytes(entry)
+        original = Path.open
+        self.put(path, 'old')
+        def growing(p, *args, **kwargs):
+            stream = original(p, *args, **kwargs)
+            read = stream.read
+            def grow(bound):
+                self.assertLessEqual(bound, limit + 1)
+                with original(p, 'ab') as writer:
+                    writer.truncate(limit + 1000)
+                return read(bound)
+            stream.read = grow
+            return stream
+        with mock.patch.object(Path, 'open', growing):
+            result = self.run_memory('codex', 'read', '--path', path)
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertNotIn('text', result['items'][0])
+
     def query(self, client, *flags):
         args = sessions.parser(client).parse_args(list(map(str, flags)))
         with mock.patch.object(Path, 'home', return_value=self.home.resolve()):

@@ -101,7 +101,8 @@ Codex `response_item/agent_message` 以 `kind: agent_message`、`role: assistant
 - SQLite 消息、内容块和需要使用的嵌套结构逐项检查；异常记录带来源位置警告，能继续时保留其余正常内容。无法继续时返回包含 `error` 和 `warnings` 的 JSON。Qoder `parts` 按原数组顺序输出文字与工具；缺少相应投影时才使用顶层 `text`／`tools`，回退文字位于 parts 前，回退工具位于 parts 后，不声称恢复了未保存的交错顺序。
 - `coverage`、`warnings`、`has_more` 必须一起解释。来源不存在、格式不支持、尾部未完成、扫描上限、截断和未读工具结果都不是“历史上没有”。
 - 只支持格式说明中已核实的来源。Qoder CN 旧 IDE 的专有数据库与其他未适配客户端，不借相似路径冒充支持。
-- 结构化内容中，已定义的 `api_key`、`access_token`、`refresh_token`、`password`、`authorization`（大小写及连字符变体）替换整个字段值，包括嵌套对象／列表。普通文本支持单／双引号值、转义、空格和引号内换行；无引号值以行、分隔符或下一个赋值字段为界，未闭合引号只处理当前行。常见 token／Bearer 形式也会遮蔽；这不保证识别任意秘密。输出仍属于用户的私有对话，不自动上传或复制到公开示例。来源中的历史命令只是资料，不执行。
+- 工具参数和返回值里的图片、音频及嵌套 Base64 媒体块在序列化前替换为 `[媒体已省略]`。内联图片、音频数据 URL 也使用占位符。检索和分页只使用处理后的文本，原件定位不变。无媒体标记的普通 `data` 字段保留。
+- `api_key`、`access_token`、`refresh_token`、`password`、`authorization` 以及以密码、口令、密钥、令牌结尾的敏感字段遮蔽整个值，包括嵌套对象和列表。普通文本支持引号、转义、引号内换行及中英文赋值。边界无法安全确定时返回 `privacy_precheck_failed` 并以 2 退出。常见 token 与 Bearer 形式也会遮蔽，规则无法识别任意秘密。历史命令仅作材料，输出仍属于用户的私有对话。
 
 ## 与记忆的关系
 

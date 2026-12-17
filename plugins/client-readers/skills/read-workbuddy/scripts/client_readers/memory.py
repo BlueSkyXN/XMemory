@@ -12,6 +12,8 @@ from .common import ReaderError, iso, redact, scrub, is_notice
 from .sessions import match_start, project_matches
 from . import runtime
 
+MAX_MEMORY_BYTES = 8 * 1024 * 1024
+
 LAYOUTS = ('zcode-project', 'claude-project', 'codex-v1', 'codex-v2', 'codex-automation',
            'workbuddy-workspace', 'workbuddy-user', 'workbuddy-persona', 'qodercn-cli-project',
            'qodercn-desktop', 'qodercn-legacy')
@@ -249,20 +251,31 @@ class FileChanged(OSError):
     pass
 
 
+class MemoryFileTooLarge(OSError):
+    def __init__(self, size):
+        super().__init__(f'memory_file_too_large: size={size}; limit={MAX_MEMORY_BYTES}')
+
+
 def read_warning(path, exc):
+    if isinstance(exc, MemoryFileTooLarge):
+        return f'{exc}; {path}'
     reason = 'source_changed_during_read' if isinstance(exc, FileChanged) else 'memory_read_error'
     return reason + ': ' + str(path)
 
 
 def read_file_bytes(entry):
     path = Path(entry['path'])
+    root = Path(entry['_store']).resolve()
     with path.open('rb') as stream:
-        if (file_version(os.fstat(stream.fileno())) != entry['_version'] or
-                not path.resolve().is_relative_to(Path(entry['_store']).resolve())):
+        opened = os.fstat(stream.fileno())
+        if file_version(opened) != entry['_version'] or not path.resolve().is_relative_to(root):
             raise FileChanged()
-        data = stream.read()
-        if (file_version(os.fstat(stream.fileno())) != entry['_version'] or
-                file_version(path.stat()) != entry['_version']):
+        if opened.st_size > MAX_MEMORY_BYTES:
+            raise MemoryFileTooLarge(opened.st_size)
+        # 不能只靠打开前的大小判断。多读一个字节也能识别读取中增长的文件。
+        data = stream.read(opened.st_size + 1)
+        if (len(data) != opened.st_size or file_version(os.fstat(stream.fileno())) != entry['_version'] or
+                file_version(path.stat()) != entry['_version'] or not path.resolve().is_relative_to(root)):
             raise FileChanged()
     return data
 
@@ -394,7 +407,7 @@ def envelope(ctx, action, items, offset=0, limit=40, schema='memory', *, total_i
                 warnings_outside_filter=sum(not is_notice(w) for w in outside), runtime=runtime.describe(),
                 coverage=dict(scan_complete=not any(not is_notice(w) for w in warnings) and not more, total_items=total_items),
                 has_more=more, next_offset=offset + len(page) if more else None,
-                items=[scrub(public(item)) for item in page])
+                items=[])
     if schema == 'memory':
         result['object_type'] = 'memory'
     if ctx.file_only:
@@ -407,6 +420,15 @@ def envelope(ctx, action, items, offset=0, limit=40, schema='memory', *, total_i
         result['summary'] = summary
     if hasattr(ctx, 'known_non_memory'):
         result['known_non_memory'] = ctx.known_non_memory
+    result = scrub(result)
+    for entry in page:
+        fields = public(entry)
+        # 正文先按完整文件脱敏再分页。不能把跨页的半个引号当成预检失败。
+        text = fields.pop('text', None)
+        item = scrub(fields)
+        if text is not None:
+            item['text'] = text
+        result['items'].append(item)
     return result
 
 
@@ -657,10 +679,6 @@ def render_files(ctx, args, selected):
                       next_text_offset=stop if stop < end else None, section_end=end)
         results.append(result)
     output = envelope(ctx, args.action, results, args.offset, args.limit, total_items=total)
-    # 完整文本已遮蔽；切片不再遮蔽，避免分页改变长度。
-    for item, original in zip(output['items'], results if reading else results[args.offset:args.offset + args.limit]):
-        if 'text' in original:
-            item['text'] = original['text']
     if getattr(args, 'format', 'json') == 'jsonl':
         return text_pages(output, text, args.max_chars)
     return output

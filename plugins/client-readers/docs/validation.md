@@ -1,8 +1,10 @@
 # Client Readers 验证记录
 
-Client Readers **0.4.1** 随 XMemory 1.9.1 分发。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
+Client Readers **0.4.2** 随 XMemory 1.10.0 分发。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
 
 ## 验证范围速查
+
+0.4.2 的合成回归覆盖工具媒体、中文敏感字段、失败时停止、8 MiB 单文件边界和分页，见仓库 `tests/test_reader_scope.py`。
 
 0.4.1 更新六个技能的读取顺序。使用模拟的宿主工具手工演练近期和指定会话查阅，再用隔离的 Codex 和 ZCode 原件核对工具返回、用户原话和项目范围。未验证各客户端新会话的自动选择行为。
 

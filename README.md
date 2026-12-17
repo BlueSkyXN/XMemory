@@ -1,6 +1,6 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。把选定会话、原生记忆、项目文件和明确反馈整理为有用知识，在后续任务中按需使用。本分支版本为 **1.9.1**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。也支持指定的会话、文件和明确反馈。本分支版本为 **1.10.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -32,7 +32,7 @@ XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。把选定会�
 - “继续这个项目，先查过去的约定与未完成事项。”
 - “记住：这个要求只适用于当前项目。”
 
-[Client Readers 0.4.1](plugins/client-readers/README.md) 是独立可选插件，用于读取已适配的客户端私有存储。普通文件、Markdown 和当前上下文可由宿主直接处理。外部定时、后台和异步发起由客户端负责。
+查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.4.2](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。定时和后台触发由客户端负责。
 
 可选机械检查需要 Python 3.9+ 标准库，输出只读 Markdown 报告：
 
