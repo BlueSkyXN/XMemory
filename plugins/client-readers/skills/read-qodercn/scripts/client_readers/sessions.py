@@ -22,9 +22,12 @@ from . import runtime
 
 
 TOOL_KINDS = ('tool_call', 'tool_result')
+# 用于单会话问答的一致读取。普通交互式分页仍有独立的行数和字符上限。
+MAX_DIALOGUE_BYTES = 8 * 1024 * 1024
 EVENT_KINDS = ('message', 'commentary', 'user_command', *TOOL_KINDS, 'summary', 'attachment', 'agent_message', 'system_message')
 VIEWS = {
     'dialogue': (None, ('message', 'user_command')),
+    'evidence': (None, ('message', 'user_command', 'tool_result')),
     'user': ('user', ('message', 'user_command')),
     'assistant': ('assistant', ('message',)),
     'process': (None, ('commentary', 'tool_call', 'tool_result', 'agent_message')),
@@ -89,7 +92,8 @@ def content_supported(content, ignored_types=()):
             if not isinstance(block.get("text"), str):
                 return False
         elif typ not in {"tool_use", "tool_result", "image", "input_image", "file", "document",
-                         "thinking", "reasoning", "redacted_thinking"} and typ not in ignored_types:
+                         "thinking", "reasoning", "redacted_thinking", "encrypted_content",
+                         "reasoning_content", "encrypted_reasoning"} and typ not in ignored_types:
             return False
     return True
 
@@ -116,6 +120,14 @@ def json_record_kind(client, row):
                 return "unsupported"
             if kind == "reasoning" or p.get("channel") == "analysis" or (
                     kind == "message" and p.get("role") in ("system", "developer")):
+                return "metadata"
+            # 这些控制项不带可见对话。遇到新增字段仍按未知记录报告。
+            if kind == "configuration_update" and set(p) == {"type", "reasoning"} and isinstance(p["reasoning"], dict):
+                return "metadata"
+            if kind == "compaction_trigger" and set(p) == {"type"}:
+                return "metadata"
+            if kind == "context_compaction" and set(p) <= {
+                    "type", "id", "encrypted_content", "internal_chat_message_metadata_passthrough"}:
                 return "metadata"
             if kind == "additional_tools" and p.get("role") == "developer" and isinstance(p.get("tools"), list):
                 return "metadata"
@@ -508,6 +520,8 @@ def file_metadata(client, path, index, *, thread_metadata=False):
                    archived='archived_sessions' in path.parts)
     if client == 'codex':
         item.update(thread_source=None, agent_path=None)
+        if 'memory_mode' in meta:
+            item['memory_mode'] = meta['memory_mode']
     return item
 
 
@@ -687,7 +701,7 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
                 warnings.append(f"unsupported_source: {root}")
         else:
             known_db = {"zcode": "db.sqlite", "qodercn": "main.sqlite"}.get(client)
-            if known_db and (root / known_db).is_file():
+            if known_db and not getattr(args, 'files_only', False) and (root / known_db).is_file():
                 dbs.add(root / known_db)
             if client == 'zcode':
                 if not (root / known_db).is_file():
@@ -739,6 +753,7 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         from .clients import codex
         title_only = quick and args.query and not args.project and args.since is None and args.until is None
         native_index = codex.session_index(codex_root, {filename_id(client, p) for p in paths}, warnings,
+                                           file_only=getattr(args, 'source', None) == 'file',
                                            include_metadata=not title_only, report_unmapped=not args.session,
                                            segmented=families)
     if quick and paths and (args.project or any(filename_id(client, p) not in native_index for p in paths)) and not any(
@@ -804,9 +819,12 @@ def catalogue(client, args, warnings, source_warnings=None, compressed_twins=Non
         index = native_index
         if not prioritize_titles or any(s['session_id'] != filename_id(client, Path(s['source'])) for s in result):
             index = codex.session_index(codex_root, {s['session_id'] for s in result}, warnings,
+                                        file_only=getattr(args, 'source', None) == 'file',
                                         include_metadata=args.action == 'list')
         for item in result:
             meta = index.get(item['session_id'], {})
+            if 'memory_mode' in meta:
+                item['memory_mode'] = meta['memory_mode']
             if meta.get('title'):
                 item.update(title=meta['title'], title_origin=meta['title_origin'])
             source = meta.get('rollout_path')
@@ -866,6 +884,9 @@ def event(s, locator, role, text, *, kind="message", native_id=None, parent_id=N
                 record_ref=f'{s["session_ref"]}@{locator}'))
     if s["client"] == "codex":
         result.update(scrub({key: s.get(key) for key in ("thread_source", "parent_session_id", "agent_path")}))
+    if s.get('backend'):
+        result.update(scrub({k: s[k] for k in ('backend', 'representation', 'rollout_id', 'memory_mode',
+                                               'same_session_as') if k in s}))
     if phase is not None and kind in ("message", "commentary"):
         result["phase"] = scrub(phase)
     if with_tool_call and role == "assistant" and kind == "message":
@@ -1203,6 +1224,9 @@ def sqlite_events(s, warnings):
 
 
 def read_events(s, warnings):
+    if s.get('representation'):
+        from . import projections
+        return projections.events(s, warnings)
     if s['client'] == 'antigravity':
         from .clients import antigravity
         return antigravity.events(s, warnings)
@@ -1222,9 +1246,43 @@ def _content_key(value):
     return value
 
 
+_PRIVATE_TAG = re.compile(r'<(/?)(think|thinking|analysis|reasoning|encrypted_content|redacted_thinking)(?:\s[^<>]*)?>',
+                          re.I)
+
+
+def visible_answer(text):
+    """去掉兼容渠道用标签单独包裹的思考内容。标签不完整时隔离该消息。"""
+    stack = []
+    parts = []
+    start = 0
+    for tag in _PRIVATE_TAG.finditer(text):
+        name = tag[2].lower()
+        if tag[1]:
+            if not stack or stack.pop() != name:
+                return None
+            if not stack:
+                start = tag.end()
+        else:
+            if not stack:
+                parts.append(text[start:tag.start()])
+            stack.append(name)
+    if stack:
+        return None
+    parts.append(text[start:])
+    return '\n'.join(s for s in parts if s)
+
+
 def render_event(item, seen, privacy, location):
     """只处理已选中的事件。原生记录可能重复，保留不同作者、不同内容块。"""
     raw = item['text']
+    if (item['role'] == 'assistant' and item['kind'] in ('message', 'commentary')
+            and isinstance(raw, str) and '<' in raw):
+        raw = visible_answer(raw)
+        if raw is None:
+            privacy.warnings.append('private_block_incomplete: ' + location)
+            return False
+        if not raw.strip():
+            return False
     item['text'] = privacy.check(raw, location, tool_text if item['kind'] in TOOL_KINDS else redact)
     if item['text'] is None:
         return False
@@ -1273,7 +1331,31 @@ def run(client, args):
 
 def _run(client, args, warnings):
     role, kinds, view_name = selected_filter(args)
-    args.session = normalize_session(client, args.session)
+    complete = getattr(args, 'complete', False)
+    window = None
+    if getattr(args, 'window', None) is not None:
+        if not complete:
+            raise ReaderError('window_scope: --window 需要 --complete 和单个会话')
+        from .windows import DialogueWindow
+        window = DialogueWindow(args.window, MAX_DIALOGUE_BYTES)
+    if view_name == 'evidence' and not complete:
+        raise ReaderError('evidence_scope: 选取回执请指定 --complete 和单个会话')
+    if complete and (args.action != 'read' or view_name not in ('dialogue', 'evidence') or not args.session
+                     or args.query or args.record or args.offset or args.text_offset
+                     or args.limit != 40 or args.max_chars != 6000 or args.format != 'json'):
+        raise ReaderError('complete_scope: --complete 仅用于单会话 read 的 dialogue 或 evidence 视图')
+    if getattr(args, 'with_state', False) and (
+            not complete or client != 'codex' or args.source == 'file' or args.root or args.input):
+        raise ReaderError('state_scope: --with-state 只用于本机 Codex --complete，不能与限定文件或独立来源合用')
+    if not args.input:
+        args.session = normalize_session(client, args.session)
+    if args.session and args.session.startswith(client + ':') and not (args.input or args.root):
+        variant = args.session.split(':')[1]
+        if variant in ('history', 'fts', 'steps', 'workbuddy-index', 'state') and args.source in (None, 'both'):
+            args.source = 'sqlite'
+        elif (variant in ('jsonl', 'file', 'subagent') and args.source == 'both'
+              and (client != 'antigravity' or variant == 'file')):
+            args.source = 'file'
     single_file = (len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file() and
                    str(args.root[0]).lower().endswith(('.jsonl', '.jsonl.zst')))
     if (args.action == 'read' and len(args.root or ()) == 1 and Path(args.root[0]).expanduser().is_file()
@@ -1283,7 +1365,13 @@ def _run(client, args, warnings):
         raise ReaderError('read_requires_session: 提供 --session 或用 --root 指定一个会话正文文件')
     source_warnings = {} if args.action == "list" else None
     compressed_twins = {}
-    sessions = catalogue(client, args, warnings, source_warnings, compressed_twins)
+    explicit_db = client in ('codex', 'antigravity', 'workbuddy') and any(
+        Path(p).suffix in ('.sqlite', '.db') for p in (args.root or []))
+    if args.source or args.input or explicit_db:
+        from . import projections
+        sessions = projections.catalogue(client, args, warnings, source_warnings, compressed_twins)
+    else:
+        sessions = catalogue(client, args, warnings, source_warnings, compressed_twins)
     if args.session:
         sessions = [s for s in sessions if args.session in {s["session_id"], s["session_ref"]}]
         if not sessions and args.action != "list":
@@ -1292,6 +1380,17 @@ def _run(client, args, warnings):
             raise ambiguous_sources((s['source'] for s in sessions), warnings)
     if args.action == 'read' and not args.session and len(sessions) != 1:
         raise ReaderError('session_not_found_in_checked_sources: 无法从指定文件确认唯一会话', warnings)
+    if complete:
+        target_session = sessions[0]
+        if args.with_state:
+            from .native_memory import state_rows
+            sid = target_session['session_id']
+            index = state_rows(Path.home() / '.codex', warnings, sid)
+            if sid not in index:
+                warnings.append('thread_metadata_missing: 当前线程无法核对记忆资格')
+            target_session['memory_mode'] = index.get(sid, {}).get('memory_mode') or 'unknown'
+        dialogue_bytes = 0
+        receipts_seen = receipts_kept = receipt_fragments = 0
     if args.action == "search" and not args.query:
         raise ReaderError("search_requires_query")
     query = (args.query or "").casefold()
@@ -1349,7 +1448,7 @@ def _run(client, args, warnings):
                 s = dict(s, source=str(path.resolve()))
             snapshot_key = redact(s['source']) if shared else s['session_ref']
             snapshots[snapshot_key] = fp
-            if args.snapshot and (s["variant"] in {"sqlite", "desktop"} or args.snapshot != fp):
+            if args.snapshot and (s.get("backend") == "sqlite" or s["variant"] in {"sqlite", "desktop"} or args.snapshot != fp):
                 raise ReaderError("snapshot_changed_or_unsupported: JSONL 已变化，或 SQLite 不支持跨请求冻结；重新定位后读取")
             # 先解析形状，再按工具、角色、时间、查询条件筛选，不能隐藏解析缺口。
             seen = set()
@@ -1357,6 +1456,13 @@ def _run(client, args, warnings):
                 examined += 1
                 if e['kind'] not in kinds or (role and e['role'] != role):
                     continue
+                # 一个会话可能中途切换工作区。供提取使用的问答只保留可确认属于范围内的消息。
+                if complete and args.project:
+                    locations = [e['project']] if e.get('project') else s.get('projects', [])
+                    if not locations or not all(project_matches(p, args.project) for p in locations):
+                        if not e.get('project'):
+                            warnings.append('event_project_unknown: 问答的工作区无法核实，已排除')
+                        continue
                 target = not args.record or args.record in {e["record_ref"], e["source_ref"]}
                 # 精确展开已命中的记录时仍核对来源形状，但不再渲染后续无关正文。
                 # 命中前的预检和去重照常进行，不能用偏移或指定记录绕过先前风险。
@@ -1367,6 +1473,9 @@ def _run(client, args, warnings):
                 if args.since is not None or args.until is not None:
                     instant = epoch(e['timestamp'], None)
                     if instant is None:
+                        if complete:
+                            warnings.append('event_time_unknown: 问答的时间无法核实，已排除')
+                            continue
                         warnings.append(f'event_time_unknown: {e["source_ref"]}；保留时间未定的候选')
                     elif ((args.since is not None and instant < args.since) or
                           (args.until is not None and instant > args.until)):
@@ -1377,7 +1486,7 @@ def _run(client, args, warnings):
                 if not target:
                     continue
                 if matched >= args.offset:
-                    if len(data) == args.limit:
+                    if not complete and len(data) == args.limit:
                         has_more = True; break
                     text = e["text"]
                     if args.action == "search":
@@ -1385,22 +1494,47 @@ def _run(client, args, warnings):
                         begin = max(0, pos - args.max_chars // 3)
                     else:
                         begin = args.text_offset
-                    e["text"] = text[begin:begin + args.max_chars]
+                    e["text"] = text if complete else text[begin:begin + args.max_chars]
                     e["text_offset"] = begin
                     e["text_chars"] = len(text)
-                    e["truncated"] = begin > 0 or len(text) > args.max_chars
+                    e["truncated"] = not complete and (begin > 0 or len(text) > args.max_chars)
                     e["next_text_offset"] = begin + len(e["text"]) if begin + len(e["text"]) < len(text) else None
                     if shared:
                         e['snapshot_key'] = snapshot_key
                         e['record_ref'] = e['source_ref']
-                    data.append(e)
+                    selected = [e]
+                    if view_name == 'evidence' and e['kind'] == 'tool_result':
+                        from .receipts import select as select_receipts
+                        receipts_seen += 1
+                        spans = select_receipts(text) if e['role'] == 'tool' else []
+                        if not spans:
+                            continue
+                        selected = [dict(e, text=text[start:end], text_offset=start, receipt=label, excerpt=True)
+                                    for label, start, end in spans]
+                        receipts_kept += 1
+                        receipt_fragments += len(selected)
+                    for row in selected:
+                        if window is not None:
+                            window.add(row)
+                            continue
+                        if complete:
+                            dialogue_bytes += len(json.dumps(row, ensure_ascii=False).encode('utf-8'))
+                            if dialogue_bytes > MAX_DIALOGUE_BYTES:
+                                raise ReaderError('dialogue_too_large: 问答超过 8 MiB，请用 --window 1 或缩小时间范围')
+                        data.append(row)
                 matched += 1
             if fingerprint(path) != fp:
+                if complete:
+                    raise ReaderError('source_changed_during_read: 问答原件发生变化，请重新读取')
                 warnings.append("source_changed_during_read")
             if has_more:
                 break
             completed_sessions += 1
         warnings.extend(privacy.warnings)
+    if window is not None:
+        window_info = window.finish()
+        data = window.rows
+        dialogue_bytes = window.returned
     gaps = [warning for warning in warnings if not is_notice(warning)]
     metadata_complete = all(s.get("metadata_complete", True) for s in (data if args.action == "list" else sessions)) and not any(
         not warning.startswith(("unsupported_body:", "privacy_isolated:", "privacy_skipped:")) for warning in gaps)
@@ -1456,6 +1590,30 @@ def _run(client, args, warnings):
     elif (args.session and args.action in ('read', 'search') and not args.catalog_metadata
           and not args.project and len(args.root or ()) <= 1):
         result['coverage']['source_scope'] = 'targeted_session'
+    if args.source or args.input or explicit_db:
+        representations = sorted({s['representation'] for s in sessions if s.get('representation')})
+        result['coverage']['representations'] = representations
+        result['coverage']['sources'] = dict(Counter(s['backend'] for s in sessions))
+        if args.action != 'list' and set(representations).intersection(
+                {'paginated_items', 'indexed_dialogue', 'step_dialogue'}):
+            result['coverage']['original_history_complete'] = False
+            if ('indexed_dialogue' in representations or view_name in ('full', 'process') or
+                    ('step_dialogue' in representations and set(kinds) - {'message', 'user_command'})):
+                result['coverage'].update(scan_complete=False, content_status='partial')
+                result['warnings'].append('projection_only: 数据库只保留部分可见事件，完整过程请查原文件')
+    if complete:
+        result['session'] = scrub({k: target_session.get(k) for k in (
+            'session_ref', 'session_id', 'project', 'projects', 'memory_mode', 'representation',
+            'backend', 'rollout_id', 'parent_session_id', 'thread_source')})
+        if args.project:
+            selected = [p for p in target_session.get('projects', []) if project_matches(p, args.project)]
+            result['session'].update(projects=scrub(selected), project=scrub(selected[0]) if len(selected) == 1 else None)
+        result['coverage'].update(single_pass=True, dialogue_bytes=dialogue_bytes)
+        if window is not None:
+            result['coverage']['window'] = window_info
+        if view_name == 'evidence':
+            result['coverage']['receipts'] = dict(examined=receipts_seen, included=receipts_kept,
+                                                  omitted=receipts_seen - receipts_kept, fragments=receipt_fragments)
     result["runtime"] = runtime.describe()
     return result
 
@@ -1463,9 +1621,14 @@ def _run(client, args, warnings):
 def parser(client):
     p = argparse.ArgumentParser(description=f"{client} Skill 内部只读脚本；不会写原始记录或记忆库。")
     p.add_argument("action", choices=["list", "search", "read"])
+    p.add_argument('--source', choices=['file', 'sqlite', 'both'], help='只读文件、只读库或并列列出两种来源')
+    p.add_argument('--input', help='只读取明确提供的统一会话材料 .jsonl 或 .sqlite')
     p.add_argument("--root", action="append", help="明确来源目录、JSONL 或已支持的 SQLite；可重复")
     p.add_argument("--catalog-metadata", action="store_true", help="核对完整记录中的改名、工作区、问答时间和同 ID 来源")
     p.add_argument("--session", help="原生 ID 或 list 返回的 session_ref")
+    p.add_argument('--complete', action='store_true', help='单会话 dialogue 或 evidence，预检后每次至多 8 MiB')
+    p.add_argument('--window', type=positive, help='与 --complete 合用，读取指定窗口，首个窗口为 1')
+    p.add_argument('--with-state', action='store_true', help='本机 Codex --complete 额外读取线程索引以核对记忆资格')
     p.add_argument("--project", help="项目目录，按路径边界匹配")
     p.add_argument("--query", help="正文关键词；list 时仅匹配标题或 ID")
     p.add_argument("--since", type=date_arg, help="ISO 日期/时间；无时区按 UTC")

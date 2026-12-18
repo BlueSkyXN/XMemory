@@ -1,0 +1,227 @@
+"""通过独立 Reader 的标准输出取材。仅核对来源和身份，不根据新旧或顺序判断知识。"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+CLIENTS = ('codex', 'claude', 'zcode', 'qodercn', 'workbuddy', 'antigravity')
+PAGE_CHARS = 24000
+UPGRADE = '请核对 Client Readers 0.7.2 或兼容版本及对应技能路径'
+
+
+class Failure(Exception):
+    def __init__(self, code, message, **details):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+def reader_script(client, explicit=None):
+    name = 'read-' + client
+    skills = Path(__file__).resolve().parents[2]
+    if explicit is None:
+        # 同一发行包或同一市场的配套版本。不要按目录时间猜测最新版。
+        locations = [skills]
+        if skills.parent.name == 'xmemory' and skills.parent.parent.name == 'plugins':
+            locations.append(skills.parent.parent / 'client-readers' / 'skills')
+        plugin = skills.parent
+        if (plugin.parent.name == 'xmemory' and plugin.parent.parent.name == 'xmemory-marketplace'
+                and plugin.parent.parent.parent.name == 'cache'):
+            locations.append(plugin.parent.parent / 'client-readers' / '0.7.2' / 'skills')
+        scripts = [folder / name / 'scripts/read.py' for folder in locations]
+    else:
+        scripts = [explicit.expanduser().absolute()]
+    for path in scripts:
+        if tuple(path.parts[-3:]) == (name, 'scripts', 'read.py') and path.is_file():
+            return path
+    raise Failure('reader_unavailable', '未找到对应读取器，请用 --reader 指定 ' + name + '/scripts/read.py')
+
+
+def read(args, *command):
+    script = reader_script(args.client, args.reader)
+    cmd = [sys.executable, '-I', '-B', str(script), *command]
+    for option in ('source', 'project', 'input', 'version', 'since', 'until'):
+        value = getattr(args, option, None)
+        if value is not None:
+            cmd.append('--' + option + '=' + value)
+    if args.with_state:
+        cmd.append('--with-state')
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=180)
+        result = json.loads(proc.stdout)
+    except subprocess.TimeoutExpired:
+        raise Failure('reader_timeout', '读取超时，请缩小范围或定位到单个原件') from None
+    except (ValueError, OSError, RecursionError):
+        raise Failure('reader_unavailable', UPGRADE) from None
+    if not isinstance(result, dict) or result.get('client') != args.client:
+        raise Failure('unexpected_reader', UPGRADE)
+    if proc.returncode or result.get('error'):
+        code = str(result.get('error', '')).split(':', 1)[0]
+        if not re.fullmatch('[a-z][a-z0-9_]{0,63}', code):
+            code = 'reader_failed'
+        hint = {'privacy_precheck_failed': '预检无法确定边界，停止处理。不要绕过 Reader 读取原件',
+                'source_changed_during_read': '读取期间来源变化，请重新核对',
+                'ambiguous_session': '用 sessions list 查明来源后，指定完整引用或单份原件',
+                'dialogue_too_large': '问答超过 8 MiB，请从 --window 1 开始预览，或缩小时间范围',
+                'memory_bundle_too_large': '线程材料超过 8 MiB，请限定版本或逐份点读'}
+        raise Failure(code, hint.get(code, '读取失败，请用对应 Reader 核对所选来源、参数和覆盖范围'))
+    expected = 'memory' if command[0] == 'memory' else 'session'
+    if (result.get('object_type') != expected or result.get('action') != command[1]
+            or not isinstance(result.get('coverage'), dict) or not isinstance(result.get('items'), list)
+            or not isinstance(result.get('warnings'), list) or result.get('has_more') is not False):
+        raise Failure('incomplete_reader_result', UPGRADE + '，并缩小所选范围')
+    return result
+
+
+def check_session(args, sid, mode=None):
+    excluded = set(args.exclude_session)
+    if args.client == 'codex':
+        excluded.add(os.environ.get('CODEX_THREAD_ID', ''))
+    if sid and any(sid == value or (value.startswith(args.client + ':') and value.split(':')[-1] == sid)
+                   for value in excluded):
+        raise Failure('excluded_session', '该线程属于维护或排除范围，未提供候选')
+    if mode in ('disabled', 'polluted'):
+        raise Failure('memory_ineligible', '该线程已禁用记忆或被标记为受污染，跳过提取')
+
+
+def warning_codes(report):
+    return sorted({w.partition(':')[0] for w in report['warnings'] if isinstance(w, str)})
+
+
+def revision(args, value):
+    """比对上轮来源，不在盘上保留处理状态。"""
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    current = hashlib.sha256(data).hexdigest()[:16]
+    if args.revision is not None and args.revision != current:
+        raise Failure('source_changed', '材料或分段条件已变，请重新预览')
+    return current
+
+
+def dialogue(args):
+    check_session(args, args.session.split(':')[-1])
+    cmd = ['sessions', 'read', '--session=' + args.session, '--view', args.context, '--complete']
+    if args.window is not None:
+        cmd.extend(['--window', str(args.window)])
+    if args.session_root:
+        cmd.append('--root=' + args.session_root)
+    report = read(args, *cmd)
+    session = report.get('session')
+    coverage = report['coverage']
+    if (not isinstance(session, dict) or not session.get('session_id')
+            or not coverage.get('single_pass') or coverage.get('view') != args.context
+            or coverage.get('checked_sessions') != 1
+            or coverage.get('tools_included') is not (args.context == 'evidence')):
+        raise Failure('invalid_dialogue', UPGRADE)
+    if args.window is not None:
+        window = coverage.get('window')
+        if (not isinstance(window, dict) or window.get('number') != args.window or
+                not re.fullmatch('[0-9a-f]{64}', str(window.get('digest', '')))):
+            raise Failure('invalid_window', UPGRADE)
+    check_session(args, session['session_id'], session.get('memory_mode'))
+    for row in report['items']:
+        pair = (row.get('role'), row.get('kind'))
+        receipt = (args.context == 'evidence' and pair == ('tool', 'tool_result')
+                   and row.get('receipt') in ('tests', 'result', 'status') and row.get('excerpt') is True)
+        if (row.get('session_ref') != session.get('session_ref') or row.get('session_id') != session['session_id']
+                or (pair not in (('user', 'message'), ('user', 'user_command'), ('assistant', 'message')) and not receipt)
+                or not isinstance(row.get('text'), str) or row.get('truncated') is not False
+                or not row.get('record_ref') or not row.get('source_ref')):
+            raise Failure('invalid_dialogue', '角色、记录范围或会话身份不完整，请核对原件')
+    return report
+
+
+def reference(row):
+    keep = ('backend', 'version', 'field', 'source_ref', 'path', 'project', 'thread_id', 'role',
+            'native_session', 'source_updated_at', 'generated_at', 'selected_for_phase2',
+            'same_as_selected_revision', 'source_advanced', 'memory_mode', 'comparison')
+    return {k: row[k] for k in keep if row.get(k) is not None}
+
+
+def documents(args, report):
+    # 仅合并 Reader 已核对一致的同版摘要。跨版、独有字段和不一致的材料留给 P2。
+    merged = {}
+    docs = []
+    for row in report['items']:
+        sid = row.get('thread_id') or (row.get('native_session') or {}).get('id')
+        check_session(args, sid, row.get('memory_mode'))
+        if args.exclude_session and not sid:
+            raise Failure('exclusion_unresolved', '材料无可核对的会话身份，请先缩小来源')
+        if args.thread and sid != args.thread:
+            raise Failure('source_mismatch', '记忆和指定线程不一致')
+        text = row.get('text')
+        if text is None:
+            continue
+        if not isinstance(text, str):
+            raise Failure('invalid_memory', UPGRADE)
+        if row.get('comparison') == 'matched' and sid and row.get('role') == 'session_summary':
+            key = (row.get('version'), sid)
+            if key not in merged:
+                merged[key] = dict(text=text, sources=[])
+                docs.append(merged[key])
+            if row.get('backend') == 'sqlite':
+                merged[key]['text'] = text
+            merged[key]['sources'].append(reference(row))
+        else:
+            docs.append(dict(text=text, sources=[reference(row)]))
+    return docs
+
+
+def reuse(args):
+    selected = args.thread or args.path or args.ref
+    if not selected and (args.part or args.revision):
+        raise Failure('part_requires_source', '指定 --thread、--path 或 --ref 后才能选择分段')
+    if args.thread:
+        check_session(args, args.thread)
+        cmd = ['memory', 'check', '--thread=' + args.thread, '--include-text', '--limit', '200']
+    elif args.path or args.ref:
+        if args.path:
+            if args.source not in (None, 'file') or args.with_state or args.input:
+                raise Failure('path_scope', '--path 只点读记忆文件，不联查数据库或独立材料')
+            args.source = 'file'
+        cmd = ['memory', 'read', ('--path=' + args.path) if args.path else ('--ref=' + args.ref),
+               '--max-chars', str(PAGE_CHARS), '--text-offset', str(((args.part or 1) - 1) * PAGE_CHARS)]
+    else:
+        cmd = ['memory', 'check', '--summary']
+    report = read(args, *cmd)
+    coverage = report['coverage']
+    result = dict(schema='xmemory/reuse-v1', client=args.client, route='reuse' if selected else 'inventory',
+                  coverage=coverage, warnings=warning_codes(report), model_calls=0)
+    if not selected:
+        return result
+    if args.thread:
+        if not coverage.get('includes_text'):
+            raise Failure('reader_incompatible', UPGRADE)
+        check_session(args, args.thread, coverage.get('thread_memory_mode'))
+    docs = documents(args, report)
+    result['source_revision'] = revision(args, [
+        (row.get('source_ref'), row.get('sha256'), row.get('memory_mode'), row.get('comparison'))
+        for row in report['items']])
+    part = args.part or 1
+    if args.thread:
+        count = sum(max(1, (len(d['text']) + PAGE_CHARS - 1) // PAGE_CHARS) for d in docs)
+        # 一个线程一般仅几份短正文，一页能放下时一起给 Agent。
+        if sum(len(d['text']) for d in docs) <= PAGE_CHARS:
+            count = int(bool(docs))
+        elif docs:
+            pieces = (dict(sources=d['sources'], text=d['text'][i:i + PAGE_CHARS], text_offset=i)
+                      for d in docs for i in range(0, max(1, len(d['text'])), PAGE_CHARS))
+            docs = [piece for n, piece in enumerate(pieces, 1) if n == part]
+    else:
+        count = 0
+        if docs:
+            row = report['items'][0]
+            count = max(1, (row['text_chars'] + PAGE_CHARS - 1) // PAGE_CHARS)
+            docs[0]['text_offset'] = row['text_offset']
+    if part > max(count, 1):
+        raise Failure('invalid_part', '超出已有记忆范围', parts=count)
+    result.update(parts=count, part=part if count else None, next_part=part + 1 if part < count else None)
+    if not count:
+        result['route'] = 'no_material'
+    if not args.dry_run:
+        result['documents'] = docs
+    return result

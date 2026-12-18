@@ -1,6 +1,7 @@
 """技能内的只读入口；会话参数仍交给原解析器。"""
 import argparse
 import json
+import sqlite3
 import sys
 
 from . import sessions
@@ -13,7 +14,7 @@ def parser(client):
     root = argparse.ArgumentParser(description=f"{client} 本机会话、原生记忆与项目总览（只读）")
     commands = root.add_subparsers(dest='command', required=True)
     commands.add_parser('sessions', help='会话元数据、正文和选定事件，见 sessions --help')
-    for name, help_text in (('projects', '项目总览'), ('doctor', '读取环境'), ('memory', '客户端原生记忆文件')):
+    for name, help_text in (('projects', '项目总览'), ('doctor', '读取环境'), ('memory', '客户端记忆文件与 SQLite 提取记录')):
         command = commands.add_parser(name, help=help_text)
         if name == 'doctor':
             command.add_argument('--candidates', action='store_true')
@@ -27,7 +28,16 @@ def parser(client):
         if name == 'projects':
             command.add_argument('--since', type=sessions.date_arg)
         else:
-            command.add_argument('action', choices=('files', 'locate', 'list', 'read', 'search'))
+            command.add_argument('action', choices=('files', 'locate', 'list', 'read', 'search', 'check', 'jobs'))
+            command.add_argument('--source', choices=['file', 'sqlite', 'both'], help='文件、只读数据库或两者')
+            command.add_argument('--version', choices=['v1', 'v2'], help='限定 Codex 原生记忆版本')
+            command.add_argument('--thread', help='限定来源线程 ID')
+            command.add_argument('--ref', help='读取清单返回的 SQL 或独立输入记录 source_ref')
+            command.add_argument('--input', help='显式指定独立材料 .jsonl 或 .sqlite，不读取本机原生目录')
+            command.add_argument('--with-state', action='store_true', help='同时只读 Codex 线程索引，核对项目及资格')
+            command.add_argument('--summary', action='store_true', help='check 只输出汇总，不列逐条记录')
+            command.add_argument('--include-text', action='store_true',
+                                 help='check --thread ID 时附上同一轮核对的 Codex 记忆正文')
             command.add_argument('--store')
             command.add_argument('--path', nargs='+', action='extend', help='memory read 读取的一个或多个文件路径')
             command.add_argument('--resolve-project', action='store_true',
@@ -84,9 +94,20 @@ def _main(client, argv):
                     raise ReaderError('catalog_metadata_requires_read_or_search')
                 if args.store and args.project:
                     raise ReaderError('choose_store_or_project')
-                if args.action == 'list' and not (args.store or args.project):
+                if args.path and (args.ref or args.input or args.source == 'sqlite' or args.with_state or args.thread):
+                    raise ReaderError('path_source_conflict: --path 只点读文件，数据库记录请用 --ref')
+                if args.ref and args.action != 'read':
+                    raise ReaderError('ref_requires_read')
+                if args.summary and args.action != 'check':
+                    raise ReaderError('summary_requires_check')
+                if args.include_text and (client != 'codex' or args.action != 'check' or not args.thread
+                                          or args.summary or args.input):
+                    raise ReaderError('text_scope: --include-text 只用于 Codex 原生 memory check --thread ID')
+                dual = (args.source or args.ref or args.input or args.thread or args.with_state or
+                        args.action in ('check', 'jobs'))
+                if args.action == 'list' and not (args.store or args.project or dual):
                     raise ReaderError('list_requires_store_or_project')
-                if args.action == 'read' and not args.path:
+                if args.action == 'read' and not (args.path or args.ref):
                     raise ReaderError('read_requires_path')
                 if args.action == 'search' and not args.query:
                     raise ReaderError('search_requires_query')
@@ -95,12 +116,18 @@ def _main(client, argv):
                 if args.path and len(args.path) > 1 and (args.section is not None or args.text_offset):
                     raise ReaderError('single_path_required: --section 与 --text-offset 仅用于单文件展开')
                 output = memory.run(ctx, args)
+    except sqlite3.Error as exc:
+        error = 'source_changed_during_read' if 'source_changed_during_read' in str(exc) else 'sqlite_unavailable'
+        print(json.dumps(dict(error=error, object_type='memory', client=client,
+                              coverage={'scan_complete': False}, warnings=scrub(ctx.warnings))))
+        return 2
     except PreflightError:
         raise
     except (ReaderError, OSError, ValueError) as exc:
         error = {'error': redact(str(exc)), 'client': client, 'warnings': scrub(ctx.warnings), 'runtime': runtime.describe()}
         if args.command == 'memory':
             error['object_type'] = 'memory'
+            error['coverage'] = dict(scan_complete=False)
         print(json.dumps(error, ensure_ascii=False))
         return 2
     if getattr(args, 'format', 'json') == 'jsonl':

@@ -58,5 +58,5 @@ if __name__ == "__main__":
 
     if Path(client_readers.__file__).parent != scripts / "client_readers":
         raise SystemExit("未加载解压后的读取器")
-    unittest.main(module=None, argv=["unittest", "tests.test_file_first", "tests.test_reader_scope",
+    unittest.main(module=None, argv=["unittest", "tests.test_file_first", "tests.test_reader_scope", "tests.test_dual_sources",
                                      "__main__.PackagedReaderTests"])

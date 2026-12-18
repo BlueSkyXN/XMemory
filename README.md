@@ -1,6 +1,6 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。也支持指定的会话、文件和明确反馈。本分支版本为 **1.10.1**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.13.3**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -24,6 +24,10 @@ XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选�
 
 有价值才记，同源合并，无变化允许不写。普通读取从入口进入相关主记忆，必要时再展开笔记和原件。明确更正当轮应用；中断时入口留下短待处理提示。完整职责见 [内容约定](plugins/xmemory/skills/xmemory/references/format.md)。
 
+## 准备跨端初始化
+
+六个读取技能可选择文件或 SQLite，也可核对同一客户端的两种来源。Codex 同时覆盖 V1 与 V2。先做[只读核查](plugins/client-readers/README.md#核对文件和数据库)，再按主题提炼。只保留了文件、数据库或其中一个版本时，继续使用可确认的材料并列出缺口。正式记忆仍是三层 Markdown。
+
 ## 开始使用
 
 按 [安装说明](docs/release-install.md)安装三个入口及共享资源，选择宿主支持的用户指令入口加入最小读取告知。然后在新对话中尝试：
@@ -32,9 +36,22 @@ XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选�
 - “继续这个项目，先查过去的约定与未完成事项。”
 - “记住：这个要求只适用于当前项目。”
 
-查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.4.3](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。定时和后台触发由客户端负责。
+查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.7.2](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。定时和后台触发由客户端负责。
 
-可选机械检查需要 Python 3.9+ 标准库，输出只读 Markdown 报告：
+## CLI 和 Skill 怎么配合
+
+三个 Skill 负责理解意图、提炼和维护。CLI 在本地预检材料，核实作者、范围和引文。只读盘点、复用原生记忆、预览一条会话可分别执行以下命令。
+
+```bash
+xm=plugins/xmemory/skills/xmemory/scripts/xmemory.py
+python3 -B "$xm" status --json --summary
+python3 -B "$xm" reuse --client codex --source both
+python3 -B "$xm" extract --client antigravity --session ID --dry-run
+```
+
+已有原生记忆直接复用。需要从 Session 提取时，P1 可交给当前 Agent 或明确选用的单次模型程序。P2 由一个 Agent 整合三层 Markdown。默认不调用外部模型。可选 SDK 适配器支持 Codex 当前自定义渠道，能选择 Responses 或 Chat Completions。详见[提取流程与命令](plugins/xmemory/skills/xmemory/references/pipeline.md)。
+
+普通目录检查需要 Python 3.9+ 标准库，默认输出只读 Markdown 报告。
 
 ```bash
 python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py status

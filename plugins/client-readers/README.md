@@ -1,4 +1,4 @@
-# Client Readers 0.4.3
+# Client Readers 0.7.2
 
 只读地读取 Codex、Claude Code、ZCode、Qoder CN、WorkBuddy 和 Antigravity CLI 留在本机的会话与原生记忆。每个客户端有一个技能及自包含 `scripts/read.py`，可独立用于历史查阅、工作接续或为 XMemory 提供来源。
 
@@ -8,27 +8,44 @@
 |---|---|
 | `projects` | 项目候选、会话数、记忆数、路径别名与父子关系 |
 | `sessions list/read/search` | 定位会话，读取正文或按关键词检索 |
-| `memory files/locate/list/read/search` | 定位原生记忆，按角色与归属读取文件 |
+| `memory files/locate/list/read/search/check/jobs` | 核对文件、提取记录与整合状态，按角色和归属读取 |
 | `doctor` | 检查数据根、当前 Python 与已有 zstd 后端 |
 
-| 客户端和读取技能 | 原生记忆 Markdown | 会话正文及辅助来源 |
+| 客户端和读取技能 | 原生记忆与提取记录 | 会话正文及辅助来源 |
 |---|---|---|
-| Codex ([read-codex](skills/read-codex/SKILL.md)) | `~/.codex/memories/`、`~/.codex/memories_v2/` 中的 `memory_summary.md`、`rollout_summaries/*.md` 等。V1 另有 `MEMORY.md`、`raw_memories.md`。自动化记忆在 `~/.codex/automations/<id>/memory.md` | `~/.codex/sessions/`、`~/.codex/archived_sessions/` 下的 rollout JSONL 或 `.jsonl.zst`。标题日志为 `~/.codex/session_index.jsonl`，`~/.codex/state_*.sqlite` 的 `threads` 可补充线程元数据 |
+| Codex ([read-codex](skills/read-codex/SKILL.md)) | `~/.codex/memories/`、`~/.codex/memories_v2/` 中的 `memory_summary.md`、`rollout_summaries/*.md` 等。V1 另有 `MEMORY.md`、`raw_memories.md`。自动化记忆在 `~/.codex/automations/<id>/memory.md`。两版 SQLite 提取记录分别在 `~/.codex/memories_*.sqlite` 和 `~/.codex/memories_v2_*.sqlite` | `~/.codex/sessions/`、`~/.codex/archived_sessions/` 下的 rollout JSONL 或 `.jsonl.zst`。标题日志为 `~/.codex/session_index.jsonl`，`~/.codex/state_*.sqlite` 的 `threads` 可补充线程元数据和记忆资格。`~/.codex/thread_history_*.sqlite` 保存分页历史条目 |
 | Claude Code ([read-claude](skills/read-claude/SKILL.md)) | `~/.claude/projects/<编码项目>/memory/MEMORY.md` 及同目录主题 Markdown | `~/.claude/projects/` 下的会话 JSONL。原生 `sessionId` 和记录中的 `cwd` 可定位会话与工作区 |
 | ZCode ([read-zcode](skills/read-zcode/SKILL.md)) | `~/.zcode/cli/memories/projects/<项目键>/memory/MEMORY.md` 及同目录主题 Markdown | `~/.zcode/cli/db/db.sqlite` 的 `session` 保存会话元数据，`message` 和 `part` 保存已适配的完整对话。界面的 `.zcode-session` 是引用，`~/.zcode/cli/rollout/model-io-*.jsonl` 是模型调用过程 |
 | Qoder CN ([read-qodercn](skills/read-qodercn/SKILL.md)) | `~/.qoder-cn/projects/<编码项目>/memory/`、`~/.qoder-cn/memory/`、`~/.qoder-cn/memories/<用户ID>/projects/<编码>/<分类>/` 和 `~/.qoder-cn/memories/<用户ID>/global/<分类>/` | CLI 使用 `~/.qoder-cn/projects/` 下的 JSONL。macOS 桌面版在 `~/Library/Application Support/com.qodercn.app.stable/main.sqlite` 保存会话表与消息表 |
-| WorkBuddy ([read-workbuddy](skills/read-workbuddy/SKILL.md)) | `<工作区>/.workbuddy/memory/`、`~/.workbuddy/MEMORY.md`、`~/.workbuddy/memory/` 和 `~/.workbuddy/user-*/` 下的记忆文件 | `~/.workbuddy/projects/` 下的 JSONL 保存会话消息及工具事件 |
-| Antigravity CLI ([read-antigravity](skills/read-antigravity/SKILL.md)) | 当前适配布局中未发现原生记忆目录 | `~/.gemini/antigravity-cli/conversation_summaries.db` 保存标题与工作区，`~/.gemini/antigravity-cli/brain/<ID>/.system_generated/logs/transcript_full.jsonl` 保存正文。仅有 `transcript.jsonl` 时报告截断。walkthrough 和截图按过程产物取用 |
+| WorkBuddy ([read-workbuddy](skills/read-workbuddy/SKILL.md)) | `<工作区>/.workbuddy/memory/`、`~/.workbuddy/MEMORY.md`、`~/.workbuddy/memory/` 和 `~/.workbuddy/user-*/` 下的记忆文件 | `~/.workbuddy/projects/` 下的 JSONL 保存会话消息及工具事件。`~/.workbuddy/workbuddy.db` 的 `sessions` 提供索引 |
+| Antigravity CLI ([read-antigravity](skills/read-antigravity/SKILL.md)) | 当前适配布局中未发现原生记忆目录 | `~/.gemini/antigravity-cli/conversations/<ID>.db` 按步骤取可见问答，`conversation_summaries.db` 保存标题、工作区和部分索引分块。`brain/<ID>/.system_generated/logs/transcript_full.jsonl` 保留文件正文与过程。仅有 `transcript.jsonl` 时报告截断 |
 
 各 Skill 内的 `references/sessions.md` 与 `references/memory.md` 列出实际布局和归属规则。Qoder CN 旧 IDE 专有数据库、Antigravity 2.0 桌面端与 IDE 的数据未适配。
 
 `memory`、`projects`、`doctor` 使用当前用户主目录下的默认客户端数据根，没有 `--root`，也不读取 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`。异地会话原件用 `sessions --root PATH` 选择；WorkBuddy 工作区记忆可按会话 cwd 或 `--project` 发现。
 
+## 核对文件和数据库
+
+普通命令沿用原有路径。需要两种来源时显式加 `--source both`，只允许一种时选 `file` 或 `sqlite`。缺失、未适配和只有索引的来源分别说明。六端都可用 `--input` 单独读取符合[记忆](skills/read-codex/references/output-memory.md)或[会话](skills/read-codex/references/output-sessions.md)契约的已有材料，不会创建中间库。
+
+以 Codex 技能的 `scripts/read.py` 为例，第一条只查本机两版记忆。第二条还查线程索引，第三条按清单返回的引用读取，最后一条对照原始会话和历史库。
+
+```bash
+python3 -B "$reader_script" memory check --source both --summary
+python3 -B "$reader_script" memory check --source both --with-state --format jsonl
+python3 -B "$reader_script" memory read --ref 'sql:v2:THREAD_ID:rollout_summary' --format jsonl
+python3 -B "$reader_script" sessions list --source both --session THREAD_ID
+```
+
+`memory check` 核对来源与单会话摘要，不执行记忆生成或切换。SQL 原生记忆正文目前见于 Codex。Claude Code 取原生文件，ZCode 取记忆文件和会话库，Qoder CN 区分 CLI 文件和桌面库，WorkBuddy 的库只提供会话索引，Antigravity CLI 可取独立会话库的问答或查总索引。原始过程优先查对应原件。清单和点读仅选择文件时不需要复制或打开会话库。
+
+单会话的有界问答读取用 `sessions read --session ID --view dialogue --complete`，Codex 按线程核对并取预检后的记忆正文用 `memory check --thread ID --include-text`。检查覆盖缺口，两个命令都不启动模型。XMemory 可选 CLI 通过技能入口调用这些命令。
+
 ## 安装
 
 运行读取脚本需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
 
-独立技能包为 `ClientReaders-0.4.3-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
+独立技能包为 `ClientReaders-0.7.2-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
 
 从 Conversation Readers 升级时，通过宿主移除旧 `conversation-readers` 插件并保留需要的数据，再安装本插件。独立技能安装需处理旧的五个 `read-*-conversations` 目录。同一客户端避免同时启用插件和同名独立技能。
 
@@ -83,6 +100,8 @@ python3 -B "$reader_script" sessions read --session "SESSION_REF" --view full
 python3 -B "$reader_script" sessions search --session "SESSION_REF" --kind tool_result --query "通过"
 ```
 
+针对一个已定位的会话，`--view dialogue --complete` 取预检后的问答。选 `--view evidence --complete` 可加上精简的测试、错误和状态回执。超过 8 MiB 可按 `--window 1`、后续 `next_window` 读取，逐窗核对摘要值。详见[会话输出](skills/read-codex/references/output-sessions.md)。
+
 会话优先使用 `--view` 选择统一语义视图：`dialogue`（问答正文）、`user`（人类发言与手动命令）、`assistant`（AI 回复）、`process`（进度说明、工具请求与返回、代理消息）、`full`（完整可见记录）。缺少原生阶段的助手文本保留在 `assistant` 和 `dialogue`。同一步调用工具时标记 `with_tool_call=true`。`process` 取有原生标记的进度、工具和代理事件。为兼容旧命令，未传视图和筛选时只取 `message`，显式 `dialogue` 还包含手动命令。可通过 `--role` 与 `--kind` 组合精确筛选。旧 `--include-tools` 保留兼容行为。原生记忆使用 `memory` 子命令，其中的 `--role` 选文件用途。
 
 Codex 多段会话用 `sessions list --session ID` 查看各段，再用 `--root FILE` 选择正文。异地来源的后续调用继续携带同样的 `--root`。目录型子代理来源可用 `--include-subagents` 纳入。
@@ -108,7 +127,7 @@ python3 -B "$reader_script" memory list --store "/absolute/path/to/store" --outl
 python3 -B "$reader_script" memory list --project "/absolute/path/to/Maple" --role topic session_summary
 ```
 
-`memory files --format jsonl` 每行输出一页，读到 `next_offset=null`。需要遍历会话确认归属时，各页共用一次解析结果。`--store` 与 `--project` 互斥。`memory list` 至少指定其中一个。`memory read` 支持同批多个路径，校验全部路径后仅打开当页正文。单篇长文使用 JSONL 时，文件头、目录和关联信息只在第一页返回，后续页保留来源、SHA256 和正文偏移。
+`memory files --format jsonl` 每行输出一页，读到 `next_offset=null`。需要遍历会话确认归属时，各页共用一次解析结果。`--store` 与 `--project` 互斥。默认 `memory list` 至少指定其中一个，显式选择来源时可直接列出。`memory read` 支持同批多个路径，校验全部路径后仅打开当页正文。单篇长文使用 JSONL 时，文件头、目录和关联信息只在第一页返回，后续页保留来源、SHA256 和正文偏移。
 
 ```bash
 python3 -B "$reader_script" memory read --path "/absolute/path/to/store/MEMORY.md" "/absolute/path/to/store/topic.md" --max-chars 6000

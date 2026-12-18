@@ -13,7 +13,13 @@ description: "只读查阅本机的 Antigravity CLI（agy）会话或项目总�
 
 本端没有独立原生记忆来源。用户只允许查原生记忆时，报告缺口，不进入会话。在 `coverage.privacy` 核对隔离和跳过计数。`privacy_isolated` 或 `privacy_skipped` 标明缺口，可继续查其他独立内容。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容或改读原文。
 
+会话库可按步骤读问答。文件中的用户消息不全或长会话缺早期问答时，按允许的范围核对独立库。全文索引只供查线索，工具及过程用 transcript。只查文件时指定会话、原件或明确允许子会话。
+
+按需在 `memory check` 或 `sessions list/read/search` 选择 `--source file`、`--source sqlite` 或 `--source both`。用户提供符合输出契约的独立材料时用 `--input PATH` 单独读取。核对两侧时保留缺口，同一会话不重复计数。
+
 ## 脚本用法
+
+需要一次取齐一条会话的问答时，用 `sessions read --session ID --view dialogue --complete`。有缺口先查 `warnings`。超过 8 MiB 从 `--window 1` 续取，逐窗核对 `coverage.window`。需要执行证据时切到 `--view evidence --complete`，核实短回执的任务范围和后续更正。
 
 会话用 `sessions list/read/search`，候选项目用 `projects`。Antigravity CLI 没有原生记忆存储，`memory locate` 返回空列表及已知的非记忆路径。
 

@@ -15,3 +15,5 @@
 会话 JSONL 集中于 `~/.workbuddy/projects/` 下递归发现，不按项目分目录；`--project` 按记录中的原生 cwd 匹配。
 
 列表时间来自原生元数据，缺失时使用文件修改时间；未找到原生标题则返回 null，不把首句或 AI 推测当原生标题。图片和附件仅在格式支持时返回占位，不解码二进制；不输出隐藏推理。
+
+用 `--source sqlite` 读 `~/.workbuddy/workbuddy.db` 的 `sessions` 核对标题、工作区及时间。已删除项不列出。该表无完整问答，正文按会话 ID 读项目 JSONL。

@@ -7,7 +7,8 @@
 | 位置 | 维护内容 |
 |---|---|
 | `plugins/xmemory/skills/` | 三个正式技能、模板、参考与只读 status |
-| `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口与 `status.py` 只读盘点 |
+| `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点、`sources.py` 取材、`extraction.py` 分段与引用校验 |
+| `tools/xmemory_openai.py` | 可选的独立 SDK 适配器，由明确的供应商指令调用 |
 | `tools/client_readers/` | 六端读取器公共维护源及两份输出契约 |
 | `plugins/client-readers/skills/read-*/scripts/` | 同步生成的包装脚本与运行时副本 |
 | `plugins/client-readers/skills/read-*/references/` | 每端布局说明，以及同步生成的公共输出契约 |
@@ -63,14 +64,15 @@ python3 -B -m unittest discover -s tests -v
 
 | 改动 | 测试模块 |
 |---|---|
+| 复用、单次程序、Agent 和可选供应商 | `tests.test_xmemory_pipeline`、`tests.test_xmemory_provider` |
 | status、Markdown 盘点与库内链接判断 | `tests.test_xmemory_status` |
 | 会话读取与引用 | `tests.test_client_readers` |
 | 原生记忆与项目候选 | `tests.test_client_memory` |
 | 解释器、zstd、自检和入口兼容 | `tests.test_client_runtime` |
-| 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope` |
+| 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope`、`tests.test_dual_sources` |
 | 清单、技能结构与打包 | `tests.test_package` |
 
-运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
 
 ## 构建与包内文档
 
@@ -83,9 +85,9 @@ python3 -B tools/verify_release.py dist/release-check
 
 | 当前产物 | 内容与文档位置 |
 |---|---|
-| `XMemory-1.10.1.zip` | 三端市场与两个插件；`INSTALL.md`，以及各插件 README、docs、技能参考 |
-| `XMemory-1.10.1-skills.zip` | XMemory `skills/`、`INSTALL.md`、许可证 |
-| `ClientReaders-0.4.3-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
+| `XMemory-1.13.3.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
+| `XMemory-1.13.3-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
+| `ClientReaders-0.7.2-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
 
 构建还生成各包外部 `.zip.sha256` 与内部 `SHA256SUMS`。归档文件名来自插件清单版本；写入 ZIP 使用固定时间与权限，便于比较相同载荷的构建结果。构建拒绝覆盖已有归档。
 
@@ -112,8 +114,8 @@ python3 -B tools/build_client_readers.py --output dist/readers-check
 | 环境 | 执行内容 |
 |---|---|
 | Ubuntu / Python 3.11 | 包检查、全套 unittest、构建三份发行包、解压验收并保留产物。PR 和主分支推送还检查读取器独立构建 |
-| Ubuntu / Python 3.9 | status、会话、原生记忆、运行环境、文件优先读取和来源范围六组测试 |
-| Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的六组运行时测试 |
+| Ubuntu / Python 3.9 | status、提取流程、会话、原生记忆、运行环境、文件优先读取、来源范围和双来源八组测试 |
+| Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的八组运行时测试 |
 | Ubuntu / Python 3.11 + zstandard | 在 CI runner 安装可选后端，执行 `tests.ci_zstandard_backend` |
 
 `tests.ci_zstandard_backend` 不由常规 `discover` 收集，需要有该后端的环境单独运行。工作流定义只说明检查内容，具体提交的完成结果查 [Actions](https://github.com/BlueSkyXN/XMemory/actions)及[验证记录](validation.md)。

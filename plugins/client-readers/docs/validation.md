@@ -1,8 +1,14 @@
 # Client Readers 验证记录
 
-Client Readers **0.4.3** 随 XMemory 1.10.1 分发。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
+Client Readers **0.7.2** 对应 XMemory 1.13.3。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
 
 ## 验证范围速查
+
+0.7.2 对附在中文标签后的口述凭据、带前缀的供应商认证字段和连接串补充了预检。0.7.0 新增多窗口读取和可选的工具回执。回归覆盖跨窗偏移、来源变化、同次失败和复测、嵌套思考与不可用的工具输出。
+
+0.6.0 覆盖完整问答的有界读取、同一轮线程记忆正文、Antigravity CLI 用户请求与附加设置分离，以及向 XMemory 交付单次提取材料。独立会话库用合成步骤检查分块与正文一致性、长文本、工具关联、错误身份、破损字段、未知格式和索引回查。单次扫描范围与原始历史的完整性分别报告。
+
+0.5.0 在 `tests/test_dual_sources.py` 用虚构数据检查六端独立材料、原生 SQL 和文件的范围差别、Codex 两版摘要对照、缺失恢复、歧义与预检。合成覆盖不证明每个客户端都有两种原生正文。
 
 0.4.3 的合成用例覆盖媒体示例与实际载荷、折行尾段、业务数据、多行凭据、局部隔离和停止读取。用例同时核对正文、搜索、续页、告警和覆盖范围，见仓库 `tests/test_reader_scope.py`。
 

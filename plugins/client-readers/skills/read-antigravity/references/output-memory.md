@@ -15,11 +15,36 @@ read.py memory search --query TEXT [--store PATH | --project PATH] [--role ROLE 
 read.py doctor [--candidates]
 ```
 
-`--project` 正向计算项目归属，不由目录 hash 反推项目。`--store` 必须是当前客户端发现的存储位置。`memory read` 只接受已知 store 内的记忆文件；越界或通向 store 外的文件链接报 `not_in_store`。备份默认只列元数据，不读正文；显式 `--include-backups` 才读取。`.git/`、`.DS_Store` 不参与结果。
+`--project` 正向计算项目归属，不由目录 hash 反推项目。`--store` 必须是当前客户端发现的存储位置。`memory read --path` 只接受已知 store 内的记忆文件；越界或通向 store 外的文件链接报 `not_in_store`。备份默认只列元数据，不读正文；显式 `--include-backups` 才读取。`.git/`、`.DS_Store` 不参与结果。
 
 `memory`、`projects` 和 `doctor` 的客户端数据根固定为当前用户主目录下的默认位置，没有 `--root`，也不读取 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`。迁到其他位置的数据无法由这些命令定位；WorkBuddy 工作区记忆仍按会话 cwd 或 `--project` 发现。会话命令可用 `sessions ... --root PATH` 指定原件。
 
 默认 JSON，可用 `--format markdown`。列表、检索和总览默认每页 40 项，`--limit` 上限 200；按 `next_offset` 继续，不把单页当全量。`--role` 可重复或列多个值。`--since` 是会话最近时间的下界，不据记忆文件旧 mtime 删除候选。
+
+## 选择文件和 SQLite
+
+普通文件命令保持原行为。以下命令用于核对来源，`--source file` 限定文件，`sqlite` 限定数据库，`both` 并列候选。只需文件目录时沿用普通 `memory files`。按路径点读用 `--path`，按 SQL 清单返回的 `source_ref` 点读用 `--ref`。指定 `--source` 的核对模式不使用 `--store`、`--resolve-project` 或 `--catalog-metadata`。只允许记忆时不要加 `--with-state`。
+
+```text
+read.py memory check --source both --summary
+read.py memory check --source both --version v2 --with-state --format jsonl
+read.py memory files --source sqlite --version v1 --role session_summary
+read.py memory list --source both --thread ID
+read.py memory search --source both --query TEXT
+read.py memory read --ref sql:v1:ID:raw_memory --format jsonl
+read.py memory read --ref sql:v2:ID:rollout_summary --section 0
+read.py memory jobs --version v2 [--thread ID]
+```
+
+- Codex 用 `--version v1` 或 `--version v2` 限定原生库。对照时省略版本。文件按官方布局定位，数据库按版本分别选数字后缀最大的现存库。清单只列元数据，`check` 对照两版逐线程摘要正文并检查 V2 入口，其他文件只列角色与规模。`--summary` 省去明细。明细按 `next_offset` 续页。正文点读和检索沿用预检与 8 MiB 上限。
+- `coverage.versions` 分列提取量、上次整合选中量、文件量和整合进度。`coverage.comparison` 按线程和版本报告 `matched`、`file_only`、`sqlite_only`、`different`、`ambiguous` 或 `unverified`。比较时只去掉官方文件头和写出时附加的一次换行。`matched` 仅表示同版摘要正文一致。`same_session_as` 只表示同源，不抹去内容差异。`cross_version_same` 和 `cross_version_different` 从两版可比的 SQL 摘要或文件摘要逐字对照。并发改写导致 `source_changed_during_read` 时丢弃本轮结果并重查。
+- `--with-state` 额外读取 Codex 线程元数据，可用于核对项目、`memory_mode`、归档和更新时间。按项目筛选 SQL 需要此参数。`indexed_modes` 统计索引内的资格，`indexed_without_extract` 表示所查范围内暂无现存提取，可能涉及任务、保留期限或筛选条件。状态未知保留缺口。`jobs` 返回阶段任务状态及重试信息，省略所有权令牌和原始错误。任务成功、被整合、后续使用是三个独立事实。仅 Codex 支持这些参数和两版原生提取表。
+- 六个客户端都可用 `--input PATH` 单独读已有材料，按扩展名选 JSONL 或 SQLite（`.sqlite`、`.db`）。只接受对应客户端的行，不扫描本机存储。JSONL 每行是一个对象，SQL 表名为 `reader_memory`，列为 `client, id, thread_id, project, role, text`。例如 `{"client":"claude","id":"m1","thread_id":null,"project":null,"role":"topic","text":"月末复核"}`。同一客户端的 id 唯一，用 `memory read --input PATH --ref m1` 点读。已有材料不推断原生版本或资格，不提供自动导出。没有适配的原生记忆表时 `native_memory_sqlite=false`。
+- 缺少数据库时仍核对已有文件，缺少文件时仍列已有提取。未见、无法读取和内容冲突分别记录。缺少记录不构成删除、遗忘或重建来源的指令。
+
+## 按线程复用 Codex 材料
+
+`memory check --thread ID --include-text` 在同一次核对中附上该线程的预检后正文，包括有内容的 V1 原始提取。仅用于明确指定的本机 Codex 线程，不能和 `--summary`、`--input` 混用。两版一起核对或用 `--version` 限定，不需要读取完整会话。默认核查不输出正文。`coverage.includes_text` 标记本次请求，仍需检查每一项实际是否有 `text`。正文合计超过 8 MiB 时改为逐版、逐角色或逐原件点读。
 
 ## 文件清单与编目范围
 
@@ -35,7 +60,7 @@ read.py doctor [--candidates]
 
 ## 单文件上限与本地预检
 
-- Client Readers 0.4.3 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
+- Client Readers 0.7.2 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
 - 生成章节、检索、分页前，统一遮蔽密码、口令、密钥、令牌等已知中英文赋值和常见凭据，内联图片、音频数据 URL 替换为 `[媒体已省略]`。结构化敏感字段的值整体遮蔽，包括嵌套值。路径、标题和告警同样检查。已遮蔽的定位字段不可当作原路径使用。
 - `秘钥`、`私钥`、`secret`、`client_secret`、`private_key` 等赋值也会遮蔽。YAML 缩进的块值按整体处理。普通资源定位字段 `token` 保留，已知凭据格式仍会遮蔽。仅提及媒体类型或省略号示例的文字保留。
 
