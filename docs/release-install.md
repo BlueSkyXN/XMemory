@@ -1,16 +1,16 @@
-# XMemory 1.10.1 安装说明
+# XMemory 1.13.3 安装说明
 
-XMemory 1.10.1 包含三个记忆技能，随附 Client Readers 0.4.3。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
+XMemory 1.13.3 包含三个记忆技能，随附 Client Readers 0.7.2。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.10.1.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.10.1-skills.zip | 三个技能入口、共享资源目录、可选只读脚本与许可证 |
-| ClientReaders-0.4.3-skills.zip | 可按客户端选择的六个读取技能 |
+| XMemory-1.13.3.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.13.3-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
+| ClientReaders-0.7.2-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 
-从 XMemory 1.9.x 或 1.10.0 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.4.3，使用 Python 3.9+。单篇记忆仍限 8 MiB。新版处理折行媒体和多行敏感值，并在隔离内容时标明未覆盖的范围。
+从 XMemory 1.9.x 或 1.10.x 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.7.2，使用 Python 3.9+。单篇记忆仍限 8 MiB。使用对应技能的 `scripts/read.py memory check --source both --summary` 查看来源范围。Codex 可单独指定 `--version v2`。核查不修改客户端配置，不启动迁移。
 
 从 XMemory 1.8.3 升级时，如果使用了 Client Readers，请同时更新读取器。1.8.3 随附的读取器查询 SQLite 时会复制主库和日志，0.4.0 起改为原地只读查询。
 
@@ -23,6 +23,18 @@ XMemory 1.10.1 包含三个记忆技能，随附 Client Readers 0.4.3。单独�
 正式记忆固定为用户 home 下的 `.agents/memory/`。本库日常读写只需宿主文件工具。旧试验内容不自动迁移或覆盖，启用前明确旧文件的处置。
 
 读取告知模板位于 skills/xmemory/templates/agents-notice.md。将其合并到用户选择的宿主指令入口后，实际检查一个依赖历史的新任务能否读取相关记忆。外部定时和后台触发由宿主安排。
+
+## 可选单次调用
+
+核心技能与 CLI 不依赖模型 SDK。完整包和 XMemory 独立包的 `tools/xmemory_openai.py` 是可选工具，运行它需要 Python 3.11+ 和已有的官方 OpenAI Python SDK。它使用 `CODEX_HOME` 或用户的 `.codex` 中 `config.toml` 指定的自定义 `model_provider`，读取该项的 `base_url` 以及 `env_key` 对应的环境变量或现有 `experimental_bearer_token`。不使用个人登录令牌，不自动切换渠道。仅支持 HTTPS 或回环地址上的 HTTP。需要额外请求头、查询参数或其他认证方式时请用自有命令或 Agent。
+
+先用装有 SDK 的解释器检查本地配置，下面的命令不发起网络请求。将 MODEL 换成已选择的真实模型标识。
+
+```bash
+python3 -I -B tools/xmemory_openai.py --check --api responses --model MODEL --effort high
+```
+
+在完整包中可运行 `python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py extract --help`。单独安装时保留本包的工具文件，通过 `--provider-script` 选择它。按技能共享目录下的 `references/pipeline.md` 预览来源与预计命令次数。明确同意向该渠道发送选定材料并承担费用后再执行。
 
 可选只读检查：
 

@@ -19,11 +19,24 @@ MAX_LINE = 8 * 1024 * 1024
 TEXT_TYPES = {"text", "input_text", "output_text"}
 CLIENTS = {"codex", "claude", "zcode", "qodercn", "workbuddy", "antigravity"}
 SENSITIVE_KEYS = {"apikey", "accesstoken", "refreshtoken", "password", "authorization",
-                  "secret", "clientsecret", "privatekey"}
+                  "secret", "clientsecret", "privatekey", "passwd", "bearertoken", "authtoken",
+                  "experimentalbearertoken", "appsecret", "signingsecret", "sessioncookie"}
 SENSITIVE_SUFFIXES = ("密码", "口令", "密钥", "秘钥", "私钥", "令牌")
+_SECRET_LABEL = (r'api[ _-]?key|access[ _-]?token|refresh[ _-]?token|password|passwd|authorization|'
+                 r'(?:(?:client|app|signing)[ _-]?)?secret|private[ _-]?key|session[ _-]?cookie|'
+                 r'(?:(?:experimental[ _-]?)?bearer|auth)[ _-]?token')
+_ENV_FIELD = re.compile(r'(?i)^[a-z][a-z0-9_]{0,63}_(?:api_key|auth_token|access_token|bearer_token|password|'
+                        r'client_secret|private_key|app_secret)$')
+_CN_LABEL = '|'.join(SENSITIVE_SUFFIXES)
+# 命令、表单常用冒号或等号。口述记录也会用“为”“是”、空格，甚至把值紧跟在中文标签后。
+_VALUE_START = r"""(?=["'“‘`]|[A-Za-z0-9_+!@$%&*/~.-]{4,}|\[REDACTED\])"""
 SENSITIVE_FIELD = re.compile(
-    r'''(?i)(?:(?<![\w-])["']?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|password|authorization|(?:client[ _-]?)?secret|private[ _-]?key)'''
-    + '|(?:' + '|'.join(SENSITIVE_SUFFIXES) + r'''))["'”’`]?\*{0,2}[ \t]*[:：=][ \t]*''')
+    r"""(?i)(?:(?:(?<![a-z0-9_-])["']?(?:[a-z][a-z0-9_]{0,63}_)?(?:""" + _SECRET_LABEL + ')|(?:' + _CN_LABEL +
+    r"""))["'”’`]?\*{0,2}[ \t]*[:：=][ \t]*"""
+    + '|(?:' + _CN_LABEL + r')(?:[ \t]*(?:是|为))?[ \t]*' + _VALUE_START
+    + r'|(?<![a-z0-9_-])(?:' + _SECRET_LABEL + r')(?:[ \t]+is[ \t]+|[ \t]*(?:是|为)[ \t]*)' + _VALUE_START
+    + r'|(?<![a-z0-9_-])(?:password|passwd|api[ _-]?key|bearer[ _-]?token)[ \t]+' + _VALUE_START
+    + r'|(?<![a-z0-9_-])(?:key|token)[ \t]*(?:是|为)[ \t]*' + _VALUE_START + ')')
 # 只从一段空白的起点尝试下一个字段，避免在大段缩进上反复回溯。
 VALUE_END = re.compile(r'''[\r\n,;}\]，；。]|(?<![ \t])[ \t]+(?=[A-Za-z_][\w-]*[ \t]*[:=])''')
 MEDIA_PLACEHOLDER = "[媒体已省略]"
@@ -357,7 +370,8 @@ def _redact_text(text, counts):
     text = "".join(pieces)
     text, keys = re.subn(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,})\b", "[REDACTED]", text)
     text, bearers = re.subn(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
-    _count(counts, 'redacted', keys + bearers)
+    text, urls = re.subn(r'(?i)(\b[a-z][a-z0-9+.-]{1,24}://)[^\s/@:]+:[^\s/@]+@', r'\1[REDACTED]@', text)
+    _count(counts, 'redacted', keys + bearers + urls)
     return text
 
 
@@ -384,6 +398,10 @@ def scrub(value, *, tool=False, counts=None):
                     and source["type"].lower() == "base64")
     kind = value.get("type")
     kind = kind.lower() if isinstance(kind, str) else None
+    if tool and kind and kind.replace('_', '') in {
+            'reasoning', 'thinking', 'redactedthinking', 'encryptedcontent', 'encryptedreasoning',
+            'reasoningcontent', 'reasoningdetails'}:
+        return {}
     if tool and (kind in MEDIA_TYPES or (media_source and len(value) == 1) or
                  (kind == "base64" and ("data" in value or "bytes" in value or
                                         str(value.get("media_type", "")).startswith(("image/", "audio/"))))):
@@ -392,10 +410,13 @@ def scrub(value, *, tool=False, counts=None):
     result = {}
     for key, item in value.items():
         name = key.lower() if isinstance(key, str) else ""
-        if tool and name in {"reasoning", "thinking", "encrypted_content", "signature"}:
+        if tool and name.replace('_', '') in {"reasoning", "thinking", "encryptedcontent", "signature",
+                                              "reasoningcontent", "redactedthinking", "thinkingblocks",
+                                              "encryptedreasoning", "reasoningdetails"}:
             continue
         safe_key = redact(key) if isinstance(key, str) else key
-        if re.sub(r"[ _-]", "", name) in SENSITIVE_KEYS or name.endswith(SENSITIVE_SUFFIXES):
+        if (re.sub(r"[ _-]", "", name) in SENSITIVE_KEYS or name.endswith(SENSITIVE_SUFFIXES)
+                or _ENV_FIELD.fullmatch(name)):
             _count(counts, 'redacted')
             result[safe_key] = "[REDACTED]"
         elif media_source and key == "source":
@@ -413,7 +434,7 @@ def visible_text(value):
     if isinstance(value, list):
         return "\n".join(visible_text(x) for x in value if isinstance(x, (str, dict)))
     if isinstance(value, dict) and value.get("type") in TEXT_TYPES:
-        return str(value.get("text", ""))
+        return value["text"] if isinstance(value.get("text"), str) else ""
     return ""
 
 

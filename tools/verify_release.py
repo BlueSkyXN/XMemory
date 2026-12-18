@@ -78,7 +78,7 @@ def unpack(directory, target, xmemory, readers):
         return {p.relative_to(folder).as_posix(): p for p in folder.rglob("*")
                 if p.is_file() and ".DS_Store" not in p.relative_to(folder).parts}
 
-    full = {"INSTALL.md": ROOT / "docs/release-install.md"}
+    full = {"INSTALL.md": ROOT / "docs/release-install.md", "tools/xmemory_openai.py": ROOT / "tools/xmemory_openai.py"}
     for name in ("plugins/marketplace.json", ".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
         full[name] = ROOT / name
     for plugin in ("xmemory", "client-readers"):
@@ -92,6 +92,7 @@ def unpack(directory, target, xmemory, readers):
         members.update({k: root / k for k in extras})
         if plugin == "xmemory":
             members["INSTALL.md"] = full["INSTALL.md"]
+            members["tools/xmemory_openai.py"] = full["tools/xmemory_openai.py"]
         portable.append(verify_zip(directory / f"{label}-skills.zip", members, target))
     return marketplace, *portable
 
@@ -108,8 +109,9 @@ def smoke(directory, xmemory, readers):
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()}
 
-        def run(*args):
-            return subprocess.check_output([sys.executable, "-I", "-B", *args], cwd=home, env=env, encoding="utf-8")
+        def run(*args, stdin=None):
+            return subprocess.check_output([sys.executable, "-I", "-B", *args], cwd=home, env=env,
+                                           input=stdin, encoding="utf-8")
 
         for package in (full / "plugins/xmemory", xm):
             report = run(package / "skills/xmemory/scripts/xmemory.py", "status", "--root", memory)
@@ -120,6 +122,24 @@ def smoke(directory, xmemory, readers):
             for client, skill in READER_SKILLS.items():
                 result = json.loads(run(package / "skills" / skill / "scripts/read.py", "memory", "files", "--format", "jsonl"))
                 require(result["client"] == client and result["items"] == [], f"请检查打包后的 {skill} 入口")
+
+        # 完整市场包按相对位置发现读取器，两个独立包按明确路径协作。只用虚构问答。
+        transcript = home / 'audit.jsonl'
+        transcript.write_text(json.dumps(dict(client='antigravity', session_id='demo', id='q1', seq=1,
+                                              role='user', kind='message', text='只限月末')) + '\n', encoding='utf-8')
+        for package, args in [(full / 'plugins/xmemory', []),
+                              (xm, ['--reader', cr / 'skills/read-antigravity/scripts/read.py'])]:
+            cli = package / 'skills/xmemory/scripts/xmemory.py'
+            call = [cli, 'extract', '--client', 'antigravity', '--input', transcript, '--session', 'demo',
+                    '--mode', 'agent', *args]
+            evidence = json.loads(run(*call))
+            answer = dict(basis=evidence['request']['answer_template']['basis'],
+                          items=[dict(ref='m1', kind='condition')])
+            checked = json.loads(run(*call, '--answer-stdin', stdin=json.dumps(answer)))
+            require(checked['candidates'][0]['quote'] == '只限月末' and checked['model_calls'] == 0,
+                    '解包后的 CLI 取材或出处复核失败')
+        require(before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()},
+                '提取命令修改了正式内容')
 
         # 六份运行时已逐字节核对。先导入解压包，再复用已有的范围、分页、WAL 用例。
         scripts = cr / "skills/read-zcode/scripts"

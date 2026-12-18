@@ -11,9 +11,15 @@ description: "只读查阅本机的 ZCode 会话、原生记忆或项目总览�
 - 查阅近期或指定会话时，若宿主提供能访问目标会话的原生只读工具，优先使用。
 - 跨会话检索正文、按时间或角色批量提取、核对原件及覆盖范围、编目记忆时，直接用本技能目录里的 [read.py](./scripts/read.py)。宿主缺少所需工具或结果不全时，只从匹配的本机来源补读。
 
-读取原生记忆正文用 `memory read --path FILE [FILE ...]`。只限原生记忆时用文件清单和点读，不启用历史归属解析或全库编目。超限记为缺口，不改用文件工具绕过检查。在 `coverage.privacy` 核对隔离和跳过计数。`privacy_isolated` 或 `privacy_skipped` 标明缺口，可继续查其他独立内容。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容或改读原文。
+读取原生记忆正文用 `memory read --path FILE [FILE ...]`。只查原生记忆时用选定的记忆来源，不启用历史归属解析或全库编目。超限记为缺口，不改用文件工具绕过检查。在 `coverage.privacy` 核对隔离和跳过计数。`privacy_isolated` 或 `privacy_skipped` 标明缺口，可继续查其他独立内容。遇到 `privacy_precheck_failed` 时停止，不回显可疑内容或改读原文。
+
+原生会话正文在 SQLite，原生记忆在 Markdown。模型请求日志和会话引用不能替代原话。
+
+按需在 `memory check` 或 `sessions list/read/search` 选择 `--source file`、`--source sqlite` 或 `--source both`。用户提供符合输出契约的独立材料时用 `--input PATH` 单独读取。核对两侧时保留缺口，同一会话不重复计数。
 
 ## 脚本用法
+
+需要一次取齐一条会话的问答时，用 `sessions read --session ID --view dialogue --complete`。有缺口先查 `warnings`。超过 8 MiB 从 `--window 1` 续取，逐窗核对 `coverage.window`。需要执行证据时切到 `--view evidence --complete`，核实短回执的任务范围和后续更正。
 
 用 `memory files --format jsonl`（加 `--resolve-project` 仅做去重工作区归属查询，不读正文）一次列出各页清单，用 `memory read --path FILE [FILE ...]` 批量读正文。连续读一篇长文用 `memory read --path FILE --format jsonl`，保留首行元数据，读到 `next_text_offset=null`。需要跨文件查重或索引链接时用 `memory locate/list` 或 `--catalog-metadata`。已知会话 ID 用 `sessions read --session ID`，候选项目用 `projects`。
 

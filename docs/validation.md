@@ -2,7 +2,23 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.10.1 / Client Readers 0.4.3。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.13.3 / Client Readers 0.7.2。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.13.3 与 Client Readers 0.7.2
+
+本地候选在 macOS 的 Python 3.11 全套测试中通过 392 项，Python 3.9 运行时通过 353 项，解包后通过 129 项。三套有重叠，分别统计。合成长会话超过 8 MiB 后分两个窗口、15 段取到末尾更正，改动原件后旧修订号被拒绝。隔离演练保留了 V1 文件与 V2 数据库各自独有的条件，重复整理后共享库和原生材料均未变化。
+
+简短的跟进回复只保留可核的原话。跨段校验区分直接采用与辅助材料，检查只有助手候选时的回查提示。读取器和提取入口共同核对口述凭据、供应商配置与连接串的遮蔽。用虚构数据检查本地 Agent 输入和单次命令输入。
+
+[长会话与回执演练](../evals/v1.13.0/README.md)检查跨段更正、重复材料、隐藏块、工具证据、输出触顶和实际写入。自动用例见[来源与窗口](../tests/test_dual_sources.py)、[提取](../tests/test_xmemory_pipeline.py)与[两种 API](../tests/test_xmemory_provider.py)。模型对材料的理解和共享库的答案另做语义核对。
+
+## 1.12.0 与 Client Readers 0.6.0
+
+[提取用例](../tests/test_xmemory_pipeline.py)覆盖文件和 SQLite、六端独立输入、两版同源材料、命令与 Agent 的等价输入、版本变化、作者与引文绑定、异常和耗时边界。[建库演练](../evals/v1.12.0/README.md)检查技能采纳了什么、维护了哪些文件。测试替身只核对协议，真实命令、模型质量和新会话接续单独验收。
+
+## 1.11.0 与 Client Readers 0.5.0
+
+[来源回归](../tests/test_dual_sources.py)分别覆盖两版 Codex 提取、文件对照、索引资格、分段历史、独立材料及预检。六端独立材料测试只证明约定字段可读。真实客户端保留范围、实际切版和跨端效果需分别验证。
 
 ## 1.10.1 与 Client Readers 0.4.3
 

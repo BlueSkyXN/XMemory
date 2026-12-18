@@ -19,17 +19,17 @@ SKILL_DIRS = SKILLS | {TOOL}  # xmemory contains shared resources, not an entryp
 # 市场中的插件及其显示名；client-readers 自身的载荷检查在 build_client_readers.check。
 PLUGINS = {"xmemory": "XMemory", "client-readers": "Client Readers"}
 ALLOWED = {".md", ".json"}
-SCRIPTS = {"xmemory.py", "status.py"}
+SCRIPTS = {"xmemory.py", "status.py", "sources.py", "extraction.py"}
 # 三个入口按需共享内容约定，资源目录本身不是第四个技能。
 REQUIRED_LINKS = {
     "xmemory-update": ("../xmemory/references/format.md", "../xmemory/references/maintenance.md",
-                       "../xmemory/references/initialization.md", "../xmemory/references/sources.md"),
+                       "../xmemory/references/pipeline.md", "../xmemory/references/initialization.md", "../xmemory/references/sources.md"),
     "xmemory-note": ("../xmemory/references/format.md", "../xmemory/references/maintenance.md"),
     "xmemory-recall": ("../xmemory/references/format.md", "../xmemory/references/sources.md"),
 }
 # 运行时直接引用的兄弟技能文件。
 RUNTIME_ASSETS = ("xmemory/references/format.md", "xmemory/references/maintenance.md",
-                  "xmemory/references/initialization.md",
+                  "xmemory/references/initialization.md", "xmemory/references/pipeline.md",
                   "xmemory/references/sources.md", "xmemory/references/status.md",
                   "xmemory/templates/note.md", "xmemory/templates/agents-notice.md")
 LINK = re.compile(r"\[[^\]]*\]\(([^\s)]+)(?:\s+\"[^\"]*\")?\)")
@@ -38,6 +38,14 @@ PRIVATE = re.compile(r"/(?:Users|Volumes|home)/|(?i:[A-Z]:[\\/]+Users[\\/])")
 
 def check(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
+    adapter = root / "tools/xmemory_openai.py"
+    if not adapter.is_file() or adapter.is_symlink():
+        errors.append("Missing or linked optional provider adapter")
+    else:
+        content = adapter.read_text(encoding="utf-8")
+        ast.parse(content, filename=str(adapter))
+        if PRIVATE.search(content):
+            errors.append("Private absolute path in optional provider adapter")
     plugin = root / "plugins" / "xmemory"
     manifest_file = plugin / ".zcode-plugin" / "plugin.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -161,7 +169,7 @@ def check_client_sources(root: Path = ROOT) -> list[str]:
 
     def table(path):
         lines = path.read_text(encoding='utf-8').splitlines() if path.is_file() else []
-        heading = '| 客户端和读取技能 | 原生记忆 Markdown | 会话正文及辅助来源 |'
+        heading = '| 客户端和读取技能 | 原生记忆与提取记录 | 会话正文及辅助来源 |'
         if lines.count(heading) != 1:
             errors.append(f'Missing client source table: {path.name}')
             return {}

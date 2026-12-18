@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""XMemory 的唯一程序入口：只读 status。"""
-import sys
+"""XMemory CLI。目录检查、复用原生记忆、从单个会话准备候选。正式写入由技能完成。"""
+import argparse
+import json
 from pathlib import Path
+import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -9,10 +11,81 @@ for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, 'reconfigure'):
         stream.reconfigure(encoding='utf-8')
 if sys.version_info < (3, 9):
-    print("可选检查脚本需要 Python 3.9+；基本技能可直接使用宿主文件工具。")
+    print("XMemory CLI 需要 Python 3.9+。普通 Markdown 任务可直接用宿主文件工具。")
     raise SystemExit(2)
 
-from status import main  # noqa: E402
+import status
+import sources
+import extraction
 
-if __name__ == "__main__":
+
+def parser():
+    app = argparse.ArgumentParser(description='检查共享库、复用原生记忆或提取指定会话。CLI 不写记忆。', allow_abbrev=False)
+    commands = status.arguments(app)
+    for name, title in (('reuse', '只读原生记忆，不查会话正文，不调用模型'),
+                        ('extract', '读取一个会话的问答，按需调用指定程序或交给 Agent')):
+        command = commands.add_parser(name, help=title, description=title, allow_abbrev=False)
+        command.add_argument('--client', choices=sources.CLIENTS, required=True)
+        command.add_argument('--reader', type=Path, help='单独安装时，指定匹配的 read-*/scripts/read.py')
+        command.add_argument('--source', choices=('file', 'sqlite', 'both'), help='限制读取后端')
+        command.add_argument('--input', help='只读已提供的 Reader JSONL 或 SQLite 材料')
+        command.add_argument('--with-state', action='store_true', help='明确允许额外查询 Codex 线程索引')
+        command.add_argument('--project', help='只取指定工作区')
+        command.add_argument('--exclude-session', action='append', default=[], metavar='ID', help='排除维护或遗忘的会话，可重复')
+        command.add_argument('--dry-run', action='store_true', help='预检并报告范围，不显示正文、不启动提取命令')
+        command.add_argument('--part', type=int, help='从 1 开始，只返回或处理所选分段')
+        command.add_argument('--revision', help='仅在材料仍与上次返回的 source_revision 一致时继续')
+        if name == 'reuse':
+            command.add_argument('--version', choices=('v1', 'v2'), help='指定 Codex 记忆版本')
+            select = command.add_mutually_exclusive_group()
+            select.add_argument('--thread', help='合看指定 Codex 线程的记忆版本与来源')
+            select.add_argument('--path', help='已知原生记忆文件，只读该文件')
+            select.add_argument('--ref', help='指定 SQL 记忆引用或独立材料的记录 ID')
+        else:
+            command.add_argument('--session', required=True, help='单个会话的 ID 或 Reader 返回的完整引用')
+            command.add_argument('--session-root', help='限制在指定客户端原件、会话目录或已适配的数据库')
+            command.add_argument('--since', help='起始时间，沿用 Reader 的 ISO 日期时间格式')
+            command.add_argument('--until', help='结束时间，含指定时刻')
+            command.add_argument('--context', choices=('dialogue', 'evidence'), default='dialogue',
+                                 help='默认只取问答。evidence 另取预检后的测试、状态与错误回执片段')
+            command.add_argument('--window', type=int, help='超长来源的读取窗口，从 1 开始。换窗前核对修订号')
+            command.add_argument('--context-tokens', type=int,
+                                 help='已知模型上下文上限时，预留输出与封装空间后保守收紧输入预算')
+            command.add_argument('--output-tokens', '--max-output-tokens', type=int, default=12288,
+                                 help='每次生成的总 token 上限，含计入该额度的推理，默认 12288')
+            command.add_argument('--mode', choices=('auto', 'single', 'agent'), default='auto',
+                                 help='auto 仅在显式指定 runner 且材料适合时执行单次提取')
+            command.add_argument('--budget', type=int, default=48000, help='每份提取请求的 UTF-8 字节上限，默认 48000')
+            command.add_argument('--max-calls', type=int, default=1, help='一次命令最多调用几次 runner，默认 1')
+            command.add_argument('--runner', help='用户明确选用的单次提取程序。通过标准输入传入一份 JSON 请求')
+            command.add_argument('--runner-arg', action='append', default=[], help='附加程序参数，可重复。带选项时用等号')
+            command.add_argument('--provider', choices=('codex',), help='通过可选适配器使用 Codex 当前自定义供应商')
+            command.add_argument('--api', choices=('responses', 'chat'), help='responses 或 chat（Chat Completions）')
+            command.add_argument('--model', help='供应商的模型标识')
+            command.add_argument('--effort', choices=('low', 'medium', 'high'), help='单次提取推理强度')
+            command.add_argument('--provider-python', type=Path, help='装有官方 OpenAI SDK 的独立 Python 3.11+')
+            command.add_argument('--provider-script', type=Path, help='插件分开安装时指定可信的 tools/xmemory_openai.py')
+            command.add_argument('--timeout', type=int, default=120, help='每次提取的超时秒数，默认 120')
+            command.add_argument('--answer-stdin', action='store_true', help='从标准输入读取 Agent 候选，重新核对原文与引用')
+    return app
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.command == 'status':
+        return status.show(args)
+    try:
+        if args.root is not None:
+            raise sources.Failure('root_scope', '--root 只用于 status 检查，指定会话原件请用 --session-root')
+        if args.part is not None and args.part < 1:
+            raise sources.Failure('invalid_part', '分段从 1 开始')
+        result = sources.reuse(args) if args.command == 'reuse' else extraction.run(args)
+    except sources.Failure as exc:
+        print(json.dumps(dict(error=exc.code, message=str(exc), **exc.details), ensure_ascii=False))
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
     raise SystemExit(main())

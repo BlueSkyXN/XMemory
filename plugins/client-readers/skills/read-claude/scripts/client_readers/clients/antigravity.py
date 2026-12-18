@@ -1,7 +1,7 @@
 """Antigravity CLI 1.5.x：conversation_summaries.db 提供会话元数据，brain/<id> 下的 transcript JSONL 提供正文。
 
-正文以 transcript_full.jsonl 为准；只有截断版 transcript.jsonl 时降级读取并报告缺口。
-conversations/<id>.db 的步骤是无公开 schema 的 protobuf，不解析。未发现原生记忆存储。
+文件优先 transcript_full.jsonl，只有截断版 transcript.jsonl 时降级读取并报告缺口。
+显式 SQL 来源的可见问答由 antigravity_steps 读取。未发现原生记忆存储。
 """
 from contextlib import closing
 import json
@@ -236,6 +236,11 @@ def catalogue(args, warnings, source_warnings=None):
                      (directories is not None or (sid and UUID.fullmatch(sid))))
         if file_only and directories is None:
             directories = [(base / 'brain' / sid, None, True)]
+        if getattr(args, 'source', None) == 'file':
+            file_only = True
+            if directories is None and not sid and not args.include_subagents:
+                warnings.append('index_excluded: 无索引无法区分子会话，请指定会话或允许子会话')
+                continue
         if not file_only and base is not None and base not in indexes:
             indexes[base] = index_rows(base, warnings, sid)
         elif not file_only and base is None and directories:
@@ -310,6 +315,34 @@ def catalogue(args, warnings, source_warnings=None):
     return result
 
 
+# 部分 CLI 版本会把自动续作提示记在 USER_INPUT 中。只隔离完整、独立的提示，
+# 用户引用其中一句讨论工具行为时仍保留其问题。
+_AUTO_CONTINUE = ("You did not call any tools. You should continue calling tools until you've completed "
+                  "your task. If you have completed your task call the finish tool.")
+
+
+def user_parts(text, locator, warnings):
+    """CLI 在一条 USER_INPUT 内拼接用户请求、注入的技能和宿主设置。"""
+    raw = text.strip()
+    request, tail = text, ''
+    if raw.startswith('<USER_REQUEST>'):
+        request, end, tail = raw[len('<USER_REQUEST>'):].partition('</USER_REQUEST>')
+        if not end or not re.fullmatch(r'\s*(?:<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>)?'
+                                       r'\s*(?:<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>)?\s*', tail, re.S):
+            warnings.append('incomplete_user_envelope: ' + locator + '，用户正文与附加内容边界待核')
+            yield '/unclassified', 'context', 'system_message', text
+            return
+        request = request.strip()
+    if request.strip() == _AUTO_CONTINUE:
+        yield '/reminder', 'context', 'system_message', request
+    elif request.strip():
+        # 带任务描述的斜杠请求仍有实质内容，只识别单独的压缩命令。
+        kind = 'user_command' if request.strip() == '/compact' else 'message'
+        yield '', 'user', kind, request
+    if tail.strip():
+        yield '/metadata', 'context', 'system_message', tail.strip()
+
+
 def events(s, warnings):
     source = s['source']
     for offset, row in json_rows(Path(source), warnings):
@@ -329,7 +362,8 @@ def events(s, warnings):
         media = row.get('media') or []
         if key == USER:
             if content:
-                yield event(s, loc, 'user', content, **base)
+                for suffix, role, kind, text in user_parts(content, loc, warnings):
+                    yield event(s, loc + suffix, role, text, kind=kind, **base)
             for i, _ in enumerate(media):
                 yield event(s, f'{loc}/block:{i}', 'user', ATTACHMENT, kind='attachment', **base)
         elif key == PLANNER:

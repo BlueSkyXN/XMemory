@@ -167,6 +167,32 @@ class ReaderScopeTests(MemoryFixture):
         self.assertEqual(common.tool_text('图 data:image/png;base64,QUJD，结束'),
                          '图 ' + common.MEDIA_PLACEHOLDER + '，结束')
 
+    def test_provider_credentials_in_mixed_text_and_embedded_json(self):
+        for key in ('experimental_bearer_token', 'bearerToken', 'EXAMPLE_API_KEY',
+                    'EXAMPLE_AUTH_TOKEN', 'example_api_key', 'app_secret', 'session_cookie'):
+            value = key + ' = "DEMO_FICTIONAL"'
+            with self.subTest(key=key):
+                self.assertNotIn('DEMO_', common.redact('配置' + value + '，正文保留'))
+                self.assertNotIn('DEMO_', common.tool_text({key: ['DEMO_FICTIONAL']}))
+                self.assertNotIn('DEMO_', common.tool_text({'text': json.dumps({key: 'DEMO_FICTIONAL'})}))
+        for value in ('max_output_tokens = 256', 'document_token: fake-reference', 'secret agent',
+                      'Keep user decisions and secret handling separate.'):
+            self.assertEqual(common.redact(value), value)
+
+    def test_spoken_credentials_and_connection_urls(self):
+        for label in ('数据库密码 ', '密码', '登录口令为 ', '私钥是', '服务密钥是 ', 'API key is ',
+                      'AccessToken 为', '应用key是 ', '服务token为', 'password ', 'passwd='):
+            with self.subTest(label=label):
+                secret = label + 'DEMO_FICTIONAL7，后续不变。'
+                self.assertNotIn('DEMO_', common.redact(secret))
+                self.assertIn('后续不变。', common.redact(secret))
+                self.assertNotIn('DEMO_', common.tool_text({'data': secret}))
+        self.assertEqual(common.redact('测试密码策略，密钥轮换后要复查。'), '测试密码策略，密钥轮换后要复查。')
+        self.assertEqual(common.redact('输入密码“DEMO_ONE DEMO_TWO”，结束'), '输入密码“[REDACTED]”，结束')
+        self.assertEqual(common.redact('postgresql://demo:DEMO_FAKE@example.invalid/a'),
+                         'postgresql://[REDACTED]@example.invalid/a')
+        self.assertEqual(common.redact('https://example.invalid/a'), 'https://example.invalid/a')
+
     def test_explanations_and_tool_output_are_not_media(self):
         plain = ('示例 data:image/png;base64,... 或 data:audio/ogg;base64,…\n'
                  'docs: data:image/png;base64,\n'

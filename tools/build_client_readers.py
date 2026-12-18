@@ -35,7 +35,11 @@ def check(plugin=PLUGIN):
             errors.append(f"Invalid skill metadata: {name}")
         for rel in ["scripts/read.py", "scripts/client_readers/common.py", "scripts/client_readers/sessions.py",
                     "scripts/client_readers/cli.py", "scripts/client_readers/memory.py", "scripts/client_readers/runtime.py",
-                    "scripts/client_readers/projects.py", "references/output-sessions.md", "references/sessions.md",
+                    "scripts/client_readers/projects.py", "scripts/client_readers/native_memory.py",
+                    "scripts/client_readers/projections.py", "scripts/client_readers/portable.py",
+                    "scripts/client_readers/clients/antigravity_steps.py",
+                    "scripts/client_readers/receipts.py", "scripts/client_readers/windows.py",
+                    "references/output-sessions.md", "references/sessions.md",
                     "references/memory.md", "references/output-memory.md"]:
             if not (folder / rel).is_file():
                 errors.append(f"Missing {name}/{rel}")

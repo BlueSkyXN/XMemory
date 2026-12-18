@@ -25,6 +25,7 @@ def build(root: Path, output: Path, portable: bool = False) -> tuple[Path, str]:
     label = f"XMemory-{version}" + ("-skills" if portable else "")
     files: dict[str, bytes] = {}
     files["INSTALL.md"] = (root / "docs" / "release-install.md").read_bytes()
+    files["tools/xmemory_openai.py"] = (root / "tools" / "xmemory_openai.py").read_bytes()
     if portable:
         for path in sorted((plugin / "skills").rglob("*")):
             if path.is_file() and ".DS_Store" not in path.relative_to(plugin).parts:

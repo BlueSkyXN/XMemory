@@ -2,6 +2,27 @@
 
 脚本使用 Python 3.9+ 标准库。只向 stdout 返回结果；不改客户端文件、不创建检索库、不联网、不触发模型、不写 XMemory。普通调用默认 JSON，需要可读导出时用 `--format markdown`；用户要求保存时再把 stdout 保存到明确的本地文件。
 
+## 指定会话来源
+
+普通命令按原生布局定位。`--source file` 只查文件，`--source sqlite` 只查已适配的库，`--source both` 并列核对。用 `sessions list --source both --session ID` 找到 `session_ref`，再用 `sessions read --source both --session REF --view dialogue`。同 ID 多个来源时按引用或完整原件路径重选。同源结果不可重复计为多份证据。显式指定 `--root` 后只查给出的范围，多个根重复传参。每种来源受扫描限额约束。
+
+- `coverage.sources` 按后端计数。Codex 的 `paginated_items` 是分段历史。Antigravity CLI 的 `step_dialogue` 是逐会话库的可见问答，`indexed_dialogue` 是总索引里的部分问答。都要检查 `original_history_complete` 和告警，完整过程优先核对原文件。`index_only` 只能定位，不能提供原话。缺少 SQL 表或文件时报告该侧缺口。
+- 六端均可单独使用 `--input PATH`，只读已有 JSONL 或 SQLite（`.db`、`.sqlite`），不与 `--root` 或原生目录混查。JSONL 每行一个对象，SQL 表名为 `reader_events`，列为 `client, session_id, id, seq, timestamp, project, role, kind, text`。例如 `{"client":"zcode","session_id":"s1","id":"e1","seq":1,"timestamp":null,"project":null,"role":"user","kind":"message","text":"确认项目范围"}`。用 `sessions read --input PATH --session s1`。每个会话的 id 唯一，seq 为递增非负整数。带时区时间、秒或毫秒均可，未知填 null。角色和事件类型沿用下文约定。不会猜测未知表或将模型调用日志当成对话。
+
+## 单次读取指定问答
+
+`sessions read --session ID --view dialogue --complete` 以一个读取请求返回当前范围的问答，不截断单条、不跨命令拼页。只能选一个明确的会话，使用 JSON 输出，不与关键词、单条展开或自定义分页同时使用。按需加 `--source`、`--project`、`--since` 或 `--until`。对限定的工作区或时间，无法确认归属的消息会排除并报告缺口。核对本机 Codex 线程资格可加 `--with-state`，不适用于 `--source file`、`--root` 或 `--input`。
+
+`session` 给出命中的身份和可用元数据。`coverage.single_pass` 表示本次不分页，`scan_complete` 仍受可用来源、解析与预检结果限制。数据库历史及问答分块保留原有的范围标识。预检后各事件 JSON 的 UTF-8 字节合计最多 8 MiB。超过上限返回 `dialogue_too_large`，可从 `--window 1` 开始。原件在读取中变化时停止本次交付。普通分页命令保持原行为。
+
+指定 `--window N` 时，先预检整个选择范围，再交付一个窗口。按 `coverage.window.next_window` 续读，核对各窗的 `digest` 与 `count`。变化时重读。`total_events` 是切窗前的记录数，超长单条带有 `window_fragment` 和字符位置 `text_offset`。单窗的 `has_more=false` 只表示无常规分页。整个来源的扫描成功与读完所有窗口分开核实。
+
+需要核对执行证据时可选 `--view evidence --complete`。它在问答之外检查工具结果，保留能定位的短测试摘要、部分错误和工具顶层状态字段，各类只取首尾。片段带 `receipt`、`excerpt=true` 和预检后的字符偏移。查看 `coverage.receipts` 的检查、纳入、略过的工具结果数及片段数。工具参数、普通查询正文、隐藏推理和密文均不作回执。纯文本外观相似的示例仍可能被选中。判断范围、真假和后续复测要看同一任务的上下文。没有命中时保留未知。
+
+Antigravity CLI 的用户记录可能带 `USER_REQUEST`、`ADDITIONAL_METADATA` 和 `USER_SETTINGS_CHANGE`。完整封装只取实际请求作为人类消息，附加技能及设置属于上下文。整条匹配的 CLI 自动续作提醒归为上下文，保留用户引用并讨论该提醒的发言。单独的 `/compact` 归为 `user_command`，带任务说明的斜杠请求仍保留为正文。边界不完整时用 `incomplete_user_envelope` 提示，在 full 中按未分类上下文检查，不能据此提炼用户偏好。
+
+使用 Antigravity CLI 的 `--source sqlite` 时优先按独立会话库中的步骤读问答，也能以 `antigravity:fts:ID` 单独查总索引。旧步骤缺少原有工具关联时标记 `tool_link_unknown`。两种 SQL 来源均不提供完整的过程与附件。需要核对文件和库时，保留同一位置上时间、作者或内容不同的记录。
+
 ## 按文件或会话定位
 
 已知单个正文文件可直接 `sessions read --root FILE`，从该文件的客户端格式确定会话身份。Codex 的 `.jsonl.zst` 从原件流式解压。按 ID 读取或检索时先核对匹配文件名的正文，失配才在扫描限额内展开其他文件。多个显式来源都参与核对。Qoder CN 默认来源中，裸 ID 命中 CLI 正文后即返回，完整的 `qodercn:desktop:<ID>` 直接定位桌面库。ZCode 的数据库会话使用 `--session` 指定 ID。

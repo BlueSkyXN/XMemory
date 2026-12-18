@@ -263,7 +263,7 @@ def read_warning(path, exc):
     return reason + ': ' + str(path)
 
 
-def read_file_bytes(entry):
+def read_file_bytes(entry, *, header_only=False):
     path = Path(entry['path'])
     root = Path(entry['_store']).resolve()
     with path.open('rb') as stream:
@@ -273,8 +273,11 @@ def read_file_bytes(entry):
         if opened.st_size > MAX_MEMORY_BYTES:
             raise MemoryFileTooLarge(opened.st_size)
         # 不能只靠打开前的大小判断。多读一个字节也能识别读取中增长的文件。
-        data = stream.read(opened.st_size + 1)
-        if (len(data) != opened.st_size or file_version(os.fstat(stream.fileno())) != entry['_version'] or
+        if header_only:
+            data = stream.readline(512)
+        else:
+            data = stream.read(opened.st_size + 1)
+        if ((not header_only and len(data) != opened.st_size) or file_version(os.fstat(stream.fileno())) != entry['_version'] or
                 file_version(path.stat()) != entry['_version'] or not path.resolve().is_relative_to(root)):
             raise FileChanged()
     return data
@@ -549,12 +552,22 @@ def _normalized_paths(raw):
 def run(ctx, args):
     ctx.command = 'memory'
     ctx.memory_action = args.action
+    ctx.memory_version = getattr(args, 'version', None)
+    if ctx.memory_version and ctx.client != 'codex':
+        raise ReaderError('version_requires_codex')
+    if getattr(args, 'source', None) == 'file' and (args.catalog_metadata or args.resolve_project):
+        raise ReaderError('file_only: 编目或外部归属解析可能打开数据库')
+    if not args.path and (args.action in ('check', 'jobs') or any(
+            getattr(args, k, None) for k in ('source', 'input', 'ref', 'thread', 'with_state'))):
+        from . import native_memory
+        return native_memory.run(ctx, args)
     ctx.file_only = (args.action == 'files' or (not args.catalog_metadata and
                      (args.action == 'read' or (args.action == 'search' and (not ctx.projects or ctx.client != 'codex')))))
     if args.action == 'files' and ctx.projects and ctx.client == 'codex':
         raise ReaderError('project_metadata_required: Codex 全局记忆按文件头部归属项目，请用 memory list --project')
-    ctx.resolve_project = ctx.file_only and (bool(getattr(args, 'resolve_project', False)) or
-                                              (bool(ctx.projects) and ctx.client != 'workbuddy'))
+    ctx.resolve_project = (ctx.file_only and getattr(args, 'source', None) != 'file' and
+                           (bool(getattr(args, 'resolve_project', False)) or
+                            (bool(ctx.projects) and ctx.client != 'workbuddy')))
     ctx.include_recent_injection = args.action == 'locate'
     ctx.memory_targets = _normalized_paths(args.path) if args.action == 'read' else []
     if getattr(args, 'format', 'json') == 'jsonl' and args.action != 'files' and len(ctx.memory_targets) != 1:

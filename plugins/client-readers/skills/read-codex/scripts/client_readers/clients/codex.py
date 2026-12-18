@@ -94,7 +94,7 @@ def state_database(root):
     return max(versions, key=lambda path: int(path.stem[6:]), default=None)
 
 
-def session_index(root, ids, warnings, *, include_metadata=False, report_unmapped=False, segmented=()):
+def session_index(root, ids, warnings, *, include_metadata=False, report_unmapped=False, segmented=(), file_only=False):
     """标题日志优先。一次读取所需线程元数据，限制在本次发现的 ID 内。"""
     result = {}
     index = root / 'session_index.jsonl'
@@ -119,12 +119,12 @@ def session_index(root, ids, warnings, *, include_metadata=False, report_unmappe
             warnings.append('title_index_unavailable: ' + str(index))
     # 标题日志不能确定当前分段。单段命中标题时仍然无需查询线程库。
     missing = sorted(ids if include_metadata else (ids - result.keys()) | ids.intersection(segmented))
-    db = state_database(root) if missing else None
+    db = state_database(root) if missing and not file_only else None
     if db is not None:
         try:
             with database(db) as con:
                 names = {r[1] for r in con.execute('PRAGMA table_info(threads)')}
-                fields = [k for k in ('id', 'title', 'rollout_path', 'cwd', 'created_at_ms', 'updated_at_ms',
+                fields = [k for k in ('id', 'title', 'rollout_path', 'cwd', 'memory_mode', 'created_at_ms', 'updated_at_ms',
                                        'created_at', 'updated_at') if k in names]
                 if 'id' not in fields:
                     warnings.append('title_index_unavailable: ' + str(db))
@@ -139,6 +139,8 @@ def session_index(root, ids, warnings, *, include_metadata=False, report_unmappe
                             meta.update(title=row['title'], title_origin='native_index')
                         meta.update(metadata_scan='thread_index', rollout_path=row.get('rollout_path'),
                                     project=row['cwd'] if isinstance(row.get('cwd'), str) else None)
+                        if 'memory_mode' in fields:
+                            meta['memory_mode'] = row['memory_mode']
                         for key in ('created_at', 'updated_at'):
                             ms = row.get(key + '_ms')
                             value = iso(ms / 1000) if isinstance(ms, (float, int)) else iso(row.get(key))
@@ -252,6 +254,8 @@ def locate(ctx):
     result = []
     injection = recent_injection(ctx) if getattr(ctx, 'include_recent_injection', False) else {}
     for name, layout in (('memories', 'codex-v1'), ('memories_v2', 'codex-v2')):
+        if getattr(ctx, 'memory_version', None) and layout != 'codex-' + ctx.memory_version:
+            continue
         path = ctx.root / name
         if path.is_dir():
             item = store(path, layout, 'global', _exclude=('automations', 'local') if name == 'memories' else ())
@@ -259,6 +263,8 @@ def locate(ctx):
             if getattr(ctx, 'include_recent_injection', False):
                 item['_warnings'] = [w for warnings in ctx.session_warnings.values() for w in warnings]
             result.append(item)
+    if getattr(ctx, 'memory_version', None):
+        return result
     for name in ('automations', 'local'):
         path = ctx.root / 'memories' / name
         if path.is_dir():

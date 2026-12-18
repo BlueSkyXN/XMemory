@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -240,18 +241,34 @@ def render(report, summary=False):
     return '\n'.join(lines) + '\n'
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description='XMemory Markdown 记忆的可选只读检查')
+def arguments(parser):
     parser.add_argument('--root', type=Path, help='仅用于明确的测试或诊断根')
     sub = parser.add_subparsers(dest='command', required=True)
-    status = sub.add_parser('status', help='只读盘点，不创建任何文件')
+    status = sub.add_parser('status', help='只读检查共享记忆，不创建任何文件')
     status.add_argument('--root', type=Path, default=argparse.SUPPRESS, help='仅用于明确的测试或诊断根')
     status.add_argument('--summary', action='store_true', help='省略逐文件清单')
-    args = parser.parse_args(argv)
+    status.add_argument('--json', action='store_true', help='输出 JSON，便于检查结构和内部链接')
+    return sub
+
+
+def show(args):
     root = args.root if args.root is not None else Path.home() / '.agents' / 'memory'
     report = inspect(root)
-    print(render(report, args.summary), end='')
+    if args.json:
+        report['file_count'] = len(report['files'])
+        report['bytes'] = sum(item['bytes'] for item in report['files'])
+        if args.summary:
+            del report['files']
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(render(report, args.summary), end='')
     return 0 if report['ok'] else 2
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='XMemory Markdown 记忆的可选只读检查')
+    arguments(parser)
+    return show(parser.parse_args(argv))
 
 
 if __name__ == '__main__':
