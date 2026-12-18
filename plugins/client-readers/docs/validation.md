@@ -1,8 +1,10 @@
 # Client Readers 验证记录
 
-Client Readers **0.7.2** 对应 XMemory 1.13.3。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
+Client Readers **0.8.0** 对应 XMemory 1.14.0。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
 
 ## 验证范围速查
+
+0.8.0 覆盖同一摘要在文件与 SQLite 之间的正文比较、原始字节与正文校验值分离、线程项目或资格变化、工作区发现范围，以及单次会话清单的分页和空页。会话活动只能提示复核方向。
 
 0.7.2 对附在中文标签后的口述凭据、带前缀的供应商认证字段和连接串补充了预检。0.7.0 新增多窗口读取和可选的工具回执。回归覆盖跨窗偏移、来源变化、同次失败和复测、嵌套思考与不可用的工具输出。
 

@@ -269,9 +269,9 @@ class PipelineTests(unittest.TestCase):
 
     def test_plugin_cache_locates_only_its_matching_reader(self):
         cache = self.base / 'plugins/cache/xmemory-marketplace'
-        target = cache / 'xmemory/1.13.3/skills/xmemory/scripts'
+        target = cache / 'xmemory/1.14.0/skills/xmemory/scripts'
         shutil.copytree(XM.parent, target)
-        stub = cache / 'client-readers/0.7.2/skills/read-codex'
+        stub = cache / 'client-readers/0.8.0/skills/read-codex'
         shutil.copytree(CR / 'read-codex', stub)
         self.assertEqual(self.extract(entry=target / 'xmemory.py')['messages'], 3)
         stub.parent.parent.rename(stub.parent.parent.with_name('99.0.0'))
@@ -622,6 +622,201 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(explicit['messages'], 3)
         shutil.copytree(CR / 'read-codex', target / 'read-codex')
         self.assertEqual(self.extract(entry=other)['source_revision'], explicit['source_revision'])
+
+    def baseline(self, *args):
+        first = self.cli('changes', *args)
+        self.assertFalse(first['compared'])
+        self.assertEqual(first['model_calls'], 0)
+        p = self.base / 'previous.json'
+        p.write_text(json.dumps(first), encoding='utf-8')
+        return p, first
+
+    def test_changes_codex_identity_version_location_and_retention(self):
+        cmd = ['--client', 'codex', '--with-state']
+        before = snapshot(self.home)
+        path, first = self.baseline(*cmd)
+        self.assertEqual((first['tracked'], first['excluded']), (3, 1))
+        self.assertNotIn('maple-maintenance', str(first))
+        self.assertNotIn('法定节假日', str(first))
+        self.assertEqual(snapshot(self.home), before)
+        self.assertEqual(len(first['snapshot']['thread:maple-report']), 5)
+        again = self.cli('changes', *cmd, '--baseline', path)
+        self.assertEqual(again['counts'], {'unchanged': 3})
+        self.assertEqual(again['revision'], first['revision'])
+        # 同版文件头变化、匹配的 MD 消失都不引入新正文。
+        root = self.home / '.codex'
+        reports = root / 'memories/rollout_summaries'
+        (reports / 'maple-report.md').unlink()
+        p = reports / 'maple-holiday.md'
+        p.write_bytes(p.read_bytes().replace(b'10-01', b'10-03'))
+        with closing(sqlite3.connect(root / 'memories_v2_1.sqlite')) as db, db:
+            db.execute("DELETE FROM stage1_outputs WHERE thread_id='maple-close'")
+        before = snapshot(self.home)
+        delta = self.cli('changes', *cmd, '--baseline', path, '--only-changes')
+        self.assertNotIn('snapshot', delta)
+        self.assertEqual({d['id']: d['state'] for d in delta['changes']},
+                         {'thread:maple-report': 'locations_only', 'thread:maple-close': 'not_observed'})
+        self.assertEqual(delta['counts']['unchanged'], 1)
+        self.assertEqual(snapshot(self.home), before)
+        (root / 'memories_v2/rollout_summaries/maple-holiday.md').write_bytes(p.read_bytes())
+        delta = self.cli('changes', *cmd, '--baseline', path, '--summary')
+        self.assertEqual(delta['counts']['version_added'], 1)
+        self.assertNotIn('snapshot', delta)
+        self.assertNotIn('changes', delta)
+
+    def test_changes_tracks_raw_and_conflicting_summary_without_coalescing(self):
+        cmd = ['--client', 'codex']
+        path, _ = self.baseline(*cmd)
+        db_path = self.home / '.codex/memories_1.sqlite'
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE stage1_outputs SET raw_memory='DEMO_PRIVATE'")
+        delta = self.cli('changes', *cmd, '--baseline', path)
+        self.assertEqual(delta['counts']['changed'], 1)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE stage1_outputs SET rollout_summary='DEMO_PRIVATE'")
+        delta = self.cli('changes', *cmd, '--baseline', path)
+        self.assertIn('summary_different', delta['warnings'])
+        self.assertFalse(delta['scan_complete'])
+        self.assertEqual(sum(r.get('comparison') == 'different'
+                             for r in delta['snapshot']['thread:maple-report']), 2)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute('DELETE FROM stage1_outputs')
+        delta = self.cli('changes', *cmd, '--baseline', path)
+        self.assertEqual(delta['counts']['less_evidence'], 1)
+
+    def test_changes_native_equal_size_equal_mtime_and_separate_stores(self):
+        base = self.home / '.claude/projects'
+        for k in ('garden', 'river'):
+            path = base / k / 'memory/rules.md'
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'DEMO_PRIVATE_A')
+        cmd = ['--client', 'claude']
+        old, first = self.baseline(*cmd)
+        self.assertEqual(first['tracked'], 2)
+        stat = path.stat()
+        path.write_bytes(b'DEMO_PRIVATE_B')
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        delta = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertEqual(delta['counts'], {'unchanged': 1, 'changed': 1})
+        self.assertEqual(delta['changes'][0]['sources'][0]['ref'], str(path))
+        self.assertFalse(self.log.exists())
+
+    def test_changes_rejects_wrong_scope_broken_or_summary_baseline(self):
+        cmd = ['--client', 'codex', '--source', 'file']
+        old, first = self.baseline(*cmd)
+        for extra in (['--project', 'unrelated'], ['--exclude-session', 'maple-report']):
+            result = self.cli('changes', *cmd, *extra, '--baseline', old, code=2)
+            self.assertEqual(result['error'], 'scope_changed')
+        for args in (['--client', 'claude'], ['--client', 'codex', '--source', 'both'],
+                     [*cmd, '--kind', 'sessions']):
+            self.assertEqual(self.cli('changes', *args, '--baseline', old, code=2)['error'], 'scope_changed')
+        first['snapshot'].clear()
+        for baseline in [json.dumps(first), json.dumps(self.cli('changes', *cmd, '--summary')),
+                         '{"snapshot":"DEMO_PRIVATE"', '[]']:
+            old.write_text(baseline, encoding='utf-8')
+            self.assertEqual(self.cli('changes', *cmd, '--baseline', old, code=2)['error'], 'invalid_baseline')
+        self.assertEqual(self.cli('changes', *cmd, '--only-changes', code=2)['error'], 'baseline_required')
+
+    def test_changes_session_activity_is_a_hint_not_an_extraction(self):
+        rows = [dict(client='antigravity', session_id=str(i), id='m1', seq=1, role='user',
+                     kind='message', text='DEMO_PRIVATE', timestamp=1700000000) for i in range(205)]
+        self.jsonl(rows)
+        cmd = ['--client', 'antigravity', '--kind', 'sessions', '--input', self.input,
+               '--exclude-session', '11']
+        old, first = self.baseline(*cmd)
+        self.assertEqual((first['tracked'], first['excluded']), (204, 1))
+        self.assertNotIn('session:11', first['snapshot'])
+        self.jsonl([*rows, dict(rows[0], id='m2', seq=2), dict(rows[1], session_id='new')])
+        delta = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertEqual(delta['counts'], {'no_activity_signal': 203, 'new': 1, 'activity': 1})
+        self.assertEqual({r['id'] for r in delta['changes']}, {'session:0', 'session:new'})
+        self.assertEqual(delta['model_calls'], 0)
+
+    def test_changes_supplied_memory_both_backends_and_empty_snapshot(self):
+        for client in CLIENTS:
+            with self.subTest(client=client):
+                path = self.jsonl([dict(client=client, id='aa', role='topic', text='DEMO_PRIVATE')])
+                cmd = ['--client', client, '--input', path]
+                old, first = self.baseline(*cmd)
+                self.assertEqual(first['tracked'], 1)
+                path.write_text('', encoding='utf-8')
+                d = self.cli('changes', *cmd, '--baseline', old)
+                self.assertEqual(d['counts'], {'not_observed': 1})
+        path = self.base / 'supplied.db'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE reader_memory(client,id,thread_id,project,role,text)')
+            db.execute("INSERT INTO reader_memory VALUES('zcode','aa',NULL,NULL,'topic','DEMO_PRIVATE_A')")
+        cmd = ['--client', 'zcode', '--input', path]
+        old, first = self.baseline(*cmd)
+        self.assertEqual(first['snapshot']['record:aa'][0]['backend'], 'sqlite')
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE reader_memory SET text='DEMO_PRIVATE_B'")
+        self.assertEqual(self.cli('changes', *cmd, '--baseline', old)['counts'], {'changed': 1})
+
+    def test_changes_refuses_incomplete_pages_and_incompatible_reader(self):
+        script = self.base / 'read-codex/scripts/read.py'
+        script.parent.mkdir(parents=True)
+        template = dict(object_type='memory', client='codex', action='check', warnings=[], has_more=False,
+                        coverage=dict(total_items=2, scan_complete=True, fingerprints=True),
+                        next_offset=None, items=[])
+        for page, error in [(template, 'incomplete_inventory'),
+                            (dict(template, has_more=True, next_offset=2), 'incomplete_inventory'),
+                            (dict(template, coverage=dict(total_items=0)), 'incomplete_inventory'),
+                            (dict(template, coverage=dict(total_items=0, scan_complete=True)), 'reader_incompatible')]:
+            script.write_text('print(' + repr(json.dumps(page)) + ')', encoding='utf-8')
+            result = self.cli('changes', '--client', 'codex', '--reader', script, code=2)
+            self.assertEqual(result['error'], error)
+            self.assertNotIn('snapshot', result)
+
+    def test_changes_preserves_incomplete_baseline_and_prioritizes_late_preflight_error(self):
+        file = self.home / '.codex/memories/rollout_summaries/maple-holiday.md'
+        original = file.read_bytes()
+        file.write_bytes(original.rstrip(b'\n'))
+        cmd = ['--client', 'codex', '--source', 'file']
+        old, first = self.baseline(*cmd)
+        self.assertFalse(first['scan_complete'])
+        self.assertIn('revision_unknown', first['warnings'])
+        file.write_bytes(original)
+        result = self.cli('changes', *cmd, '--baseline', old)
+        self.assertFalse(result['baseline_scan_complete'])
+        self.assertTrue(result['scan_complete'])
+        self.assertEqual(result['counts']['unverified'], 1)
+        self.assertEqual(result['privacy']['isolated'], 0)
+        script = self.base / 'read-codex/scripts/read.py'
+        script.parent.mkdir(parents=True)
+        good = dict(object_type='memory', client='codex', action='check', warnings=[], has_more=True,
+                    coverage=dict(total_items=2, scan_complete=False, fingerprints=True),
+                    next_offset=1, items=[{'text': 'DEMO_PRIVATE'}])
+        bad = dict(client='codex', error='privacy_precheck_failed: DEMO_PRIVATE')
+        script.write_text('print(' + repr(json.dumps(good)) + ')\nprint(' + repr(json.dumps(bad))
+                          + ')\nraise SystemExit(2)', encoding='utf-8')
+        out = self.cli('changes', *cmd, '--reader', script, code=2)
+        self.assertEqual(out['error'], 'privacy_precheck_failed')
+        self.assertNotIn('snapshot', out)
+
+    def test_changes_does_not_treat_project_reassignment_as_plain_file_move(self):
+        rows = [dict(client='qodercn', id='one', project='west', role='topic', text='same')]
+        path = self.jsonl(rows)
+        cmd = ['--client', 'qodercn', '--input', path]
+        old, result = self.baseline(*cmd)
+        self.assertEqual(result['source'], 'file')
+        self.jsonl([dict(rows[0], project='east')])
+        delta = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertEqual(delta['changes'][0]['state'], 'project_changed')
+        self.assertTrue(delta['baseline_scan_complete'])
+        self.assertEqual(delta['conflicts'], 0)
+
+    def test_changes_handles_disabled_source_and_ignores_its_prior_record(self):
+        cmd = ['--client', 'codex', '--with-state']
+        path, first = self.baseline(*cmd)
+        self.assertIn('thread:maple-report', first['snapshot'])
+        with closing(sqlite3.connect(self.home / '.codex/state_5.sqlite')) as db, db:
+            db.execute("UPDATE threads SET memory_mode='polluted' WHERE id='maple-report'")
+        delta = self.cli('changes', *cmd, '--baseline', path)
+        self.assertEqual(delta['counts'], {'unchanged': 2})
+        self.assertNotIn('maple-report', str(delta))
+        self.assertEqual(delta['excluded'], 2)
+        self.assertFalse(self.log.exists())
 
     def test_status_json_is_read_only_and_independent(self):
         missing = self.home / 'no-root'

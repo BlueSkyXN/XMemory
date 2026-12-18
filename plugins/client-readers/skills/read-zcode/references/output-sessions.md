@@ -4,6 +4,10 @@
 
 ## 指定会话来源
 
+`sessions list --format jsonl` 一次枚举并从头连续输出各页，不能同时指定非零 `--offset`。空结果也有一页。每页至多 `--limit` 条，`coverage.total_items` 是本轮清单的总条数。检查所有告警和最后一页的 `scan_complete`，读取到 `next_offset=null`。单次枚举保留原有的 `--max-sessions` 限制。
+
+选择文件来源时，这种输出还提供原生文件的 `file_size` 和 `file_mtime_ns`。独立材料按会话给出 `event_count`。时间、步数和文件属性只用于发现可能的续写，不能证明正文相同、已经读完或已经采纳。
+
 普通命令按原生布局定位。`--source file` 只查文件，`--source sqlite` 只查已适配的库，`--source both` 并列核对。用 `sessions list --source both --session ID` 找到 `session_ref`，再用 `sessions read --source both --session REF --view dialogue`。同 ID 多个来源时按引用或完整原件路径重选。同源结果不可重复计为多份证据。显式指定 `--root` 后只查给出的范围，多个根重复传参。每种来源受扫描限额约束。
 
 - `coverage.sources` 按后端计数。Codex 的 `paginated_items` 是分段历史。Antigravity CLI 的 `step_dialogue` 是逐会话库的可见问答，`indexed_dialogue` 是总索引里的部分问答。都要检查 `original_history_complete` 和告警，完整过程优先核对原文件。`index_only` 只能定位，不能提供原话。缺少 SQL 表或文件时报告该侧缺口。

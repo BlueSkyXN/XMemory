@@ -1414,7 +1414,9 @@ def _run(client, args, warnings):
         if unknown_times and args.time_basis == 'dialogue':
             warnings.append(f'dialogue_time_unknown: {unknown_times} 个候选会话缺少完整问答时间；保留在结果中')
         cursor = min(args.offset, len(candidates))
-        while cursor < len(candidates) and len(data) < args.limit:
+        # JSONL 从同一次枚举中按页输出，避免每页重查活跃目录、重复或跳过会话。
+        stream_list = getattr(args, 'format', None) == 'jsonl'
+        while cursor < len(candidates) and (stream_list or len(data) < args.limit):
             item = candidates[cursor]
             cursor += 1
             if item.get('metadata_scan') == 'filename':
@@ -1424,6 +1426,12 @@ def _run(client, args, warnings):
                     warnings.extend(local)
                     warnings.append(f'source_error: {item["source"]}; 未确认会话身份，请用 --catalog-metadata')
                     continue
+            if stream_list and item.get('backend') == 'file' and not args.input:
+                try:
+                    info = Path(item['source']).stat()
+                    item.update(file_size=info.st_size, file_mtime_ns=info.st_mtime_ns)
+                except OSError:
+                    warnings.append('file_metadata_unavailable: 读取会话属性失败')
             data.append(item)
         has_more = cursor < len(candidates)
         returned_sources = {s["source"] for s in data}
@@ -1650,7 +1658,7 @@ def parser(client):
     p.add_argument("--snapshot", help="read 首次返回的 JSONL 指纹；变化时报错，不假装稳定分页")
     p.add_argument("--record", help="read 精确展开返回的 record_ref 或 source_ref")
     p.add_argument("--text-offset", type=nonnegative, default=0, help="与 --record 配合读取长正文后续字符")
-    p.add_argument("--format", choices=["json", "markdown"], default="json")
+    p.add_argument("--format", choices=["json", "markdown", "jsonl"], default="json")
     return p
 
 
@@ -1689,6 +1697,8 @@ def main(client, argv=None):
             raise ReaderError("record_expansion_requires_read")
         if args.text_offset and not args.record:
             raise ReaderError("text_offset_requires_record")
+        if args.format == 'jsonl' and (args.action != 'list' or args.offset):
+            raise ReaderError('jsonl_requires_full_list: 对话 JSONL 仅用于从头列出清单')
         output = run(client, args)
     except (ReaderError, OSError, sqlite3.Error, ValueError) as exc:
         error = dict(error=redact(str(exc)), object_type="session", client=client,
@@ -1697,7 +1707,17 @@ def main(client, argv=None):
             error['candidates'] = scrub(exc.candidates)
         print(json.dumps(error, ensure_ascii=False))
         return 2
-    if args.format == "json":
+    if args.format == 'jsonl':
+        rows = output.pop('items')
+        for offset in range(0, max(1, len(rows)), args.limit):
+            end = offset + args.limit
+            more = end < len(rows)
+            coverage = dict(output['coverage'], total_items=len(rows),
+                            scan_complete=output['coverage']['scan_complete'] and not more)
+            page = dict(output, coverage=coverage, items=rows[offset:end],
+                        has_more=more, next_offset=end if more else None)
+            print(json.dumps(page, ensure_ascii=False))
+    elif args.format == "json":
         print(json.dumps(output, ensure_ascii=False, indent=2))
     else:
         print(f"# {client} 对话读取\n")

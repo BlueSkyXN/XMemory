@@ -4,8 +4,9 @@
 
 ## 选择入口
 
-[CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.7.2 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
+[CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.8.0 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
 
+- **比较**。补充上次以来的变化时，先用 [changes](changes.md) 找到需要复核的来源。只有活动线索时先确认提问和回复。
 - **复用**。没有选定原件时仅盘点，选定后得到预检后的材料。限定文件加 `--source file`，限定 SQLite 加 `--source sqlite`。已知 SQL 引用用 `--ref`，已知 Markdown 用 `--path`。Codex 可用 `--thread` 核同一线程的两版内容，单独选版用 `--version v2`。只有明确允许查询线程索引时才加 `--with-state`。
 - **提取**。一个会话用 `extract --session`。先按[来源规则](sources.md)用对应 Reader 列候选，多份同 ID 原件通过完整引用或 `--session-root` 指定。会话可按 `--since`、`--until` 和 `--project` 限定。独立来源用 `--input`，只接受 Reader 约定的 JSONL 或 SQLite。仅允许原生记忆时不能使用 extract。
 - **排除**。先读入口中的整理约束。已知维护或排除线程用 `--exclude-session ID`，可重复。已知禁用或污染的会话跳过。脚本也排除环境提供的当前 Codex 线程。项目或来源身份未知时保留缺口，不根据工作区名称猜测。汇总文件可能混有维护转述，整合时人工剔除。

@@ -1,6 +1,6 @@
 # XMemory 读取告知
 
-共享记忆位于用户 home 下的 `.agents/memory/`。当前任务涉及过去的要求、决定、经验或接续项目时，使用 xmemory-recall，先读 memory_summary.md，再按需展开相关主记忆。无需历史的任务直接处理。
+共享记忆位于用户 home 下的 `.agents/memory/`。换端接手、“接着上次做”或“按之前的约定”等请求缺少必要历史时，使用 xmemory-recall。先读 memory_summary.md，按项目或主题定位主记忆，带上相关更正、例外和未完成项。当前对话已经足够或任务无需历史时直接处理。
 
 当前请求优先；入口有相关待处理更正时按提示处理，不默认扫描全部笔记。用户要求更新选定来源时使用 xmemory-update，当前对话明确要求记住或更正时使用 xmemory-note。
 

@@ -1,22 +1,24 @@
-# XMemory 1.13.3 安装说明
+# XMemory 1.14.0 安装说明
 
-XMemory 1.13.3 包含三个记忆技能，随附 Client Readers 0.7.2。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
+XMemory 1.14.0 包含三个记忆技能，随附 Client Readers 0.8.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.13.3.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.13.3-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
-| ClientReaders-0.7.2-skills.zip | 可按客户端选择的六个读取技能 |
+| XMemory-1.14.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.14.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
+| ClientReaders-0.8.0-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 
-从 XMemory 1.9.x 或 1.10.x 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.7.2，使用 Python 3.9+。单篇记忆仍限 8 MiB。使用对应技能的 `scripts/read.py memory check --source both --summary` 查看来源范围。Codex 可单独指定 `--version v2`。核查不修改客户端配置，不启动迁移。
+从 XMemory 1.9.x 或 1.10.x 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.8.0，使用 Python 3.9+。单篇记忆仍限 8 MiB。使用对应技能的 `scripts/read.py memory check --source both --summary` 查看来源范围。Codex 可单独指定 `--version v2`。核查不修改客户端配置，不启动迁移。
 
 从 XMemory 1.8.3 升级时，如果使用了 Client Readers，请同时更新读取器。1.8.3 随附的读取器查询 SQLite 时会复制主库和日志，0.4.0 起改为原地只读查询。
 
 完整市场包：Codex、Claude Code 将解压根作为市场来源；ZCode 使用其下的 plugins/。市场名 xmemory-marketplace，插件 ID xmemory@xmemory-marketplace，读取器独立安装。采用宿主当前支持的市场添加、安装或更新流程。
 
 独立技能包：将 skills/ 下三个 xmemory-动作 入口目录与 xmemory/ 共享资源目录一起放入宿主技能目录，保留相对位置。xmemory/ 没有 SKILL.md，不是第四个技能。
+
+跨批次核对时可用 `changes --client codex --summary` 检查来源范围。需要对照上一轮时保留同范围完整 JSON，再用 `--baseline FILE`。诊断清单放在共享记忆目录之外，按本机私有材料保管。默认不会保存处理状态。
 
 更新旧安装后，在新对话确认只启用 xmemory-update、xmemory-recall、xmemory-note 三个 XMemory 入口；由客户端管理旧插件或旧独立技能，不直接改缓存登记。
 

@@ -24,7 +24,7 @@ def latest_db(root, prefix):
     return max(choices, default=(None, None))[1]
 
 
-def state_rows(root, warnings, thread=None, *, path=None, segment=False, include_title=False):
+def state_rows(root, warnings, thread=None, *, path=None, segment=False, include_title=False, routing_only=False):
     """只有显式归属查询或会话 SQL 查询使用。只取元数据，不读 preview、首句或正文。"""
     path = path or codex.state_database(root)
     if not path:
@@ -38,6 +38,8 @@ def state_rows(root, warnings, thread=None, *, path=None, segment=False, include
             warnings.append('memory_mode_unknown: 线程库缺少记忆资格')
         if not include_title:
             keys.remove('title')
+        if routing_only:
+            keys = ['id', 'cwd', 'memory_mode']
         sql = 'SELECT ' + ','.join(k for k in keys if k in names) + ' FROM threads'
         if segment and thread and 'rollout_path' in names:
             rows = db.execute(sql + ' WHERE id=? OR instr(rollout_path,?)>0', (thread, '_' + thread + '.jsonl'))
@@ -46,14 +48,16 @@ def state_rows(root, warnings, thread=None, *, path=None, segment=False, include
         return {r['id']: dict(r) for r in rows}
 
 
-def attach_state(item, index):
+def attach_state(item, index, *, routing_only=False):
     if index is None:
         return
     t = index.get(item.get('thread_id'), {})
-    item.update(memory_mode=t.get('memory_mode') or 'unknown', archived=t.get('archived'),
-                rollout_path=t.get('rollout_path'), git_branch=t.get('git_branch'))
+    item['memory_mode'] = t.get('memory_mode') or 'unknown'
     if t.get('cwd'):
         item['project'] = {'path': t['cwd'], 'basis': 'thread_index'}
+    if routing_only:
+        return
+    item.update(archived=t.get('archived'), rollout_path=t.get('rollout_path'), git_branch=t.get('git_branch'))
     stamp = t.get('updated_at_ms')
     stamp = stamp // 1000 if isinstance(stamp, (float, int)) else t.get('updated_at')
     item['thread_updated_at'] = iso(stamp)
@@ -172,7 +176,7 @@ def sql_entries(ctx, args, versions, thread, field, status):
 
 def file_entries(ctx, args, versions):
     ctx.file_only = True
-    ctx.resolve_project = False
+    ctx.resolve_project = args.resolve_project
     ctx.command = 'memory'
     stores = memory.deduplicate_stores(ctx.adapter.locate(ctx))
     found = set()
@@ -217,7 +221,7 @@ def supplied(ctx, args):
     p, backend = portable.input_path(args)
     ctx.warnings.clear()  # 独立输入不要求本机已安装客户端。
     for row in portable.rows(ctx.client, p, 'reader_memory', ctx.warnings,
-                             body=args.action in ('search', 'read'), target=args.ref):
+                             body=args.action in ('search', 'read') or args.fingerprints, target=args.ref):
         if row['role'] not in memory.ROLES or row['role'] in ('backup', 'unknown', 'process_log'):
             ctx.warnings.append('invalid_memory_role')
             continue
@@ -319,7 +323,7 @@ def reconcile(records, warnings):
     return dict(stats)
 
 
-def _run(ctx, args):
+def _run(ctx, args, *, routing=None):
     if args.action == 'files' and not args.input and (args.thread or (ctx.projects and ctx.client == 'codex')) and args.source != 'sqlite':
         raise ReaderError('file_metadata_only: 按线程或项目核对文件头请用 check')
     if args.thread and not args.input and ctx.client != 'codex':
@@ -328,7 +332,10 @@ def _run(ctx, args):
         raise ReaderError('input_scope_conflict: 独立材料不与本机状态联查')
     if ctx.client != 'codex' and (args.version or args.with_state or args.action == 'jobs'):
         raise ReaderError('codex_only: 版本、线程状态和任务只适用于 Codex')
-    if args.store or args.resolve_project or args.catalog_metadata or args.action == 'locate':
+    if args.resolve_project and (not args.fingerprints or args.input or ctx.client == 'codex'
+                                 or args.source in ('file', 'sqlite')):
+        raise ReaderError('source_scope_conflict: 工作区发现只用于允许查询归属的本机文件清单')
+    if args.store or args.catalog_metadata or args.action == 'locate':
         raise ReaderError('source_scope_conflict: 原生目录编目请用默认 memory locate/list')
     if args.format == 'jsonl' and args.action not in ('files', 'read', 'check'):
         raise ReaderError('jsonl_requires_files_check_or_read')
@@ -346,8 +353,8 @@ def _run(ctx, args):
         versions, thread, field = [m[1]], m[2], m[3]
         source = 'sqlite'
     status = {v: {} for v in versions} if ctx.client == 'codex' and not args.input else {}
-    index = None
-    if args.with_state:
+    index = routing
+    if args.with_state and index is None:
         try:
             index = state_rows(ctx.root, ctx.warnings, thread)
         except (ReaderError, OSError, sqlite3.Error):
@@ -374,6 +381,7 @@ def _run(ctx, args):
     check = args.action == 'check'
     checked = 0
     include_text = getattr(args, 'include_text', False)
+    fingerprints = getattr(args, 'fingerprints', False)
     total_bytes = 0
     for n, row in enumerate(entries(), 1):
         if args.role and row['role'] not in args.role:
@@ -383,11 +391,11 @@ def _run(ctx, args):
             continue
         file_summary = row.get('version') and row.get('_file_store') and row['role'] == 'session_summary'
         v2_summary = check and row.get('version') == 'v2' and row.get('role') == 'index'
-        need_text = include_text or v2_summary or args.action in ('search', 'read') or (
+        need_text = fingerprints or include_text or v2_summary or args.action in ('search', 'read') or (
             file_summary and (args.action in ('check', 'list') or thread or ctx.projects)) or (
             args.action == 'check' and row.get('field') == 'rollout_summary')
         if row['backend'] == 'sqlite' and not args.input:
-            attach_state(row, index)
+            attach_state(row, index, routing_only=routing is not None)
         if not file_summary and (not memory.selected_project(row, ctx.projects) or
                                  (thread and thread != row.get('thread_id'))):
             continue
@@ -398,6 +406,11 @@ def _run(ctx, args):
             if index is not None:
                 row['memory_mode'] = index.get(row.get('thread_id'), {}).get('memory_mode') or 'unknown'
         checked += int(text is not None)
+        if fingerprints:
+            # 文件头和最后一个换行由 Codex 写入。只在能确认该封装时和 SQL 正文比较。
+            row['content_sha256'] = row.get('_payload' if file_summary else 'sha256')
+            if text is not None and not row['content_sha256']:
+                ctx.warnings.append(f'summary_unverified: record:{n}')
         if include_text and text is not None:
             total_bytes += len(text.encode('utf-8'))
             if total_bytes > memory.MAX_MEMORY_BYTES:
@@ -461,6 +474,8 @@ def _run(ctx, args):
         report['thread_memory_mode'] = index.get(thread, {}).get('memory_mode', 'unknown')
     if include_text:
         report['includes_text'] = True
+    if fingerprints:
+        report['fingerprints'] = True
     if index is not None and check:
         scope = {sid: t for sid, t in index.items()
                  if not ctx.projects or (t.get('cwd') and memory.selected_project({'project': {'path': t['cwd']}}, ctx.projects))}
@@ -525,11 +540,21 @@ def _snapshot(root, args):
             for p in (directory / 'rollout_summaries').glob('*.md'):
                 if not p.is_symlink():
                     snapshot[p] = memory.file_version(p.stat())
-    if args.with_state:
+    if args.with_state and not args.fingerprints:
         db = codex.state_database(root)
         if db:
             snapshot.update(database_files(db))
     return snapshot
+
+
+def _routing(ctx, args):
+    # 活跃客户端会持续更新线程时间和 journal。清单只使用工作区与资格，
+    # 分两次短事务核对这两个字段，记忆文件和提取库仍按完整代次核对。
+    try:
+        return state_rows(ctx.root, ctx.warnings, args.thread, routing_only=True)
+    except (ReaderError, OSError, sqlite3.Error):
+        ctx.warnings.append('state_unreadable')
+        return {}
 
 
 def run(ctx, args):
@@ -537,8 +562,11 @@ def run(ctx, args):
         raise ReaderError('file_only: --with-state 会打开线程库')
     verify = ctx.client == 'codex' and args.action == 'check' and not args.input
     before = _snapshot(ctx.root, args) if verify else None
+    routing = _routing(ctx, args) if verify and args.with_state and args.fingerprints else None
     with database_request(ctx.warnings):
-        output = _run(ctx, args)
+        output = _run(ctx, args, routing=routing)
+    if routing is not None and routing != _routing(ctx, args):
+        raise ReaderError('source_changed_during_read: 线程归属或记忆资格已变，请重新核对')
     if verify and before != _snapshot(ctx.root, args):
         raise ReaderError('source_changed_during_read: 核查期间来源发生变化，请重新执行 check')
     return output

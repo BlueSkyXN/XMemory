@@ -36,12 +36,14 @@ def parser(client):
             command.add_argument('--input', help='显式指定独立材料 .jsonl 或 .sqlite，不读取本机原生目录')
             command.add_argument('--with-state', action='store_true', help='同时只读 Codex 线程索引，核对项目及资格')
             command.add_argument('--summary', action='store_true', help='check 只输出汇总，不列逐条记录')
+            command.add_argument('--fingerprints', action='store_true',
+                                 help='check 对选中记录预检并返回正文校验值，不输出正文')
             command.add_argument('--include-text', action='store_true',
                                  help='check --thread ID 时附上同一轮核对的 Codex 记忆正文')
             command.add_argument('--store')
             command.add_argument('--path', nargs='+', action='extend', help='memory read 读取的一个或多个文件路径')
             command.add_argument('--resolve-project', action='store_true',
-                                 help='memory files 时仅解析各记忆目录的项目归属，不读取记忆正文')
+                                 help='files 或 check --fingerprints 时额外解析工作区归属，可能访问会话索引')
             command.add_argument('--catalog-metadata', action='store_true', help='read/search 时计算项目归属、索引和跨文件关系')
             command.add_argument('--role', choices=memory.ROLES, nargs='+', action='extend', help='按记忆文件用途过滤')
             command.add_argument('--outline', action='store_true')
@@ -88,7 +90,7 @@ def _main(client, argv):
             if args.command == 'projects':
                 output = projects.run(ctx, args)
             else:
-                if args.resolve_project and args.action != 'files':
+                if args.resolve_project and args.action != 'files' and not args.fingerprints:
                     raise ReaderError('resolve_project_requires_files')
                 if args.catalog_metadata and args.action not in ('read', 'search'):
                     raise ReaderError('catalog_metadata_requires_read_or_search')
@@ -100,6 +102,8 @@ def _main(client, argv):
                     raise ReaderError('ref_requires_read')
                 if args.summary and args.action != 'check':
                     raise ReaderError('summary_requires_check')
+                if args.fingerprints and (args.action != 'check' or args.summary or args.include_text):
+                    raise ReaderError('fingerprints_require_check: 使用 memory check --fingerprints，不同时取正文或汇总')
                 if args.include_text and (client != 'codex' or args.action != 'check' or not args.thread
                                           or args.summary or args.input):
                     raise ReaderError('text_scope: --include-text 只用于 Codex 原生 memory check --thread ID')

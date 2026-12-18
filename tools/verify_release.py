@@ -130,6 +130,16 @@ def smoke(directory, xmemory, readers):
         for package, args in [(full / 'plugins/xmemory', []),
                               (xm, ['--reader', cr / 'skills/read-antigravity/scripts/read.py'])]:
             cli = package / 'skills/xmemory/scripts/xmemory.py'
+            compare = [cli, 'changes', '--client', 'antigravity', '--kind', 'sessions',
+                       '--input', transcript, *args]
+            initial = run(*compare)
+            require('只限月末' not in initial and json.loads(initial)['tracked'] == 1,
+                    '解包后的会话清单泄露正文或缺少来源')
+            prior = home / 'prior.json'
+            prior.write_text(initial, encoding='utf-8')
+            delta = json.loads(run(*compare, '--baseline', prior, '--only-changes'))
+            require(not delta['changes'] and delta['counts'] == {'no_activity_signal': 1},
+                    '解包后的同源复核误报会话变化')
             call = [cli, 'extract', '--client', 'antigravity', '--input', transcript, '--session', 'demo',
                     '--mode', 'agent', *args]
             evidence = json.loads(run(*call))

@@ -10,7 +10,7 @@ import sys
 
 CLIENTS = ('codex', 'claude', 'zcode', 'qodercn', 'workbuddy', 'antigravity')
 PAGE_CHARS = 24000
-UPGRADE = '请核对 Client Readers 0.7.2 或兼容版本及对应技能路径'
+UPGRADE = '请核对 Client Readers 0.8.0 或兼容版本及对应技能路径'
 
 
 class Failure(Exception):
@@ -31,7 +31,7 @@ def reader_script(client, explicit=None):
         plugin = skills.parent
         if (plugin.parent.name == 'xmemory' and plugin.parent.parent.name == 'xmemory-marketplace'
                 and plugin.parent.parent.parent.name == 'cache'):
-            locations.append(plugin.parent.parent / 'client-readers' / '0.7.2' / 'skills')
+            locations.append(plugin.parent.parent / 'client-readers' / '0.8.0' / 'skills')
         scripts = [folder / name / 'scripts/read.py' for folder in locations]
     else:
         scripts = [explicit.expanduser().absolute()]
@@ -42,6 +42,29 @@ def reader_script(client, explicit=None):
 
 
 def read(args, *command):
+    return _request(args, command, pages=False)[0]
+
+
+def inventory(args, *command):
+    """消费一次完整的 JSONL 枚举。末页缺失、页码不连续或后段报错均不可当作清单。"""
+    pages = _request(args, (*command, '--limit', '200', '--format', 'jsonl'), pages=True)
+    count = 0
+    total = pages[0]['coverage'].get('total_items')
+    for n, page in enumerate(pages, 1):
+        count += len(page['items'])
+        more = n < len(pages)
+        if (page.get('has_more') is not more or page['coverage'].get('total_items') != total
+                or type(page['coverage'].get('scan_complete')) is not bool
+                or any(not isinstance(row, dict) for row in page['items'])
+                or page.get('next_offset') != (count if more else None)
+                or (more and not page['items']) or 'next_offset' not in page):
+            raise Failure('incomplete_inventory', UPGRADE)
+    if type(total) is not int or count != total:
+        raise Failure('incomplete_inventory', UPGRADE)
+    return pages
+
+
+def _request(args, command, pages):
     script = reader_script(args.client, args.reader)
     cmd = [sys.executable, '-I', '-B', str(script), *command]
     for option in ('source', 'project', 'input', 'version', 'since', 'until'):
@@ -53,14 +76,27 @@ def read(args, *command):
     try:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, timeout=180)
-        result = json.loads(proc.stdout)
+        if pages:
+            # 后一页的预检失败可能出现在已输出的正常页之后，只使用错误回执。
+            lines = proc.stdout.splitlines()
+            results = [json.loads(line) for line in (lines[-1:] if proc.returncode else lines)]
+        else:
+            results = [json.loads(proc.stdout)]
     except subprocess.TimeoutExpired:
         raise Failure('reader_timeout', '读取超时，请缩小范围或定位到单个原件') from None
     except (ValueError, OSError, RecursionError):
         raise Failure('reader_unavailable', UPGRADE) from None
+    if not results:
+        raise Failure('incomplete_inventory', UPGRADE)
+    for result in results:
+        _validate(args, command, result, proc.returncode, pages)
+    return results
+
+
+def _validate(args, command, result, code, pages):
     if not isinstance(result, dict) or result.get('client') != args.client:
         raise Failure('unexpected_reader', UPGRADE)
-    if proc.returncode or result.get('error'):
+    if code or result.get('error'):
         code = str(result.get('error', '')).split(':', 1)[0]
         if not re.fullmatch('[a-z][a-z0-9_]{0,63}', code):
             code = 'reader_failed'
@@ -73,9 +109,8 @@ def read(args, *command):
     expected = 'memory' if command[0] == 'memory' else 'session'
     if (result.get('object_type') != expected or result.get('action') != command[1]
             or not isinstance(result.get('coverage'), dict) or not isinstance(result.get('items'), list)
-            or not isinstance(result.get('warnings'), list) or result.get('has_more') is not False):
+            or not isinstance(result.get('warnings'), list) or (not pages and result.get('has_more') is not False)):
         raise Failure('incomplete_reader_result', UPGRADE + '，并缩小所选范围')
-    return result
 
 
 def check_session(args, sid, mode=None):

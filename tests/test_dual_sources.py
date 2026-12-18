@@ -61,6 +61,85 @@ class DualSources(MemoryFixture):
           ''', [('INSERT INTO threads VALUES(?,?,?,?,15000,?,0,"cli")',
                  (SID, str(self.project), 'SQL title', f'/demo/rollout-{SID}{suffix}.jsonl', mode))])
 
+    def test_fingerprints_preserve_raw_bytes_and_compare_only_recognized_payloads(self):
+        self.extracts()
+        p = self.md()
+        before = self.snapshot()
+        out = self.call('codex', 'memory', 'check', '--fingerprints', '--version', 'v1')
+        entries = {x['backend']: x for x in out['items'] if x['role'] == 'session_summary' and x['thread_id'] == SID}
+        self.assertTrue(out['coverage']['fingerprints'])
+        self.assertEqual(entries['file']['content_sha256'], entries['sqlite']['content_sha256'])
+        self.assertNotEqual(entries['file']['sha256'], entries['sqlite']['sha256'])
+        self.assertTrue(all('text' not in x for x in out['items']))
+        self.assertNotIn('Earlier rule', str(out))
+        self.assertEqual(self.snapshot(), before)
+        p.write_bytes(p.read_bytes().rstrip(b'\n'))
+        result = self.call('codex', 'memory', 'check', '--source', 'file', '--version', 'v1', '--fingerprints')
+        self.assertIsNone(result['items'][0]['content_sha256'])
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertNotIn('fingerprints', self.call('codex', 'memory', 'check')['coverage'])
+        for extra in [('files',), ('check', '--summary'), ('check', '--thread', SID, '--include-text')]:
+            self.assertIn('fingerprints_require_check', self.call('codex', 'memory', *extra, '--fingerprints', code=2)['error'])
+
+    def test_changes_state_drift_rejects_eligibility_and_project_changes(self):
+        self.extracts(other=False)
+        db_path = self.state()
+        original = native_memory._run
+        for field, value, rc in [('updated_at_ms', 90000, 0), ('cwd', 'other', 2), ('memory_mode', 'disabled', 2)]:
+            with self.subTest(field=field):
+                def mutate(*args, **kw):
+                    output = original(*args, **kw)
+                    with closing(sqlite3.connect(db_path)) as db, db:
+                        db.execute('UPDATE threads SET ' + field + '=?', (value,))
+                    return output
+                with mock.patch.object(native_memory, '_run', side_effect=mutate):
+                    out = self.call('codex', 'memory', 'check', '--with-state', '--fingerprints',
+                                    '--source', 'sqlite', '--version', 'v1', code=rc)
+                if rc:
+                    self.assertIn('source_changed_during_read', out['error'])
+                    self.assertNotIn('items', out)
+                else:
+                    self.assertEqual(out['items'][0]['memory_mode'], 'enabled')
+                    self.assertNotIn('thread_updated_at', out['items'][0])
+
+    def test_fingerprints_respect_file_scope_and_workbuddy_project_discovery(self):
+        self.session('workbuddy')
+        topic = self.put('workspace/Maple/.workbuddy/memory/2026-01-01.md', 'DEMO_PRIVATE')
+        self.put('.workbuddy/MEMORY.md', 'global')
+        cmd = ['memory', 'check', '--fingerprints']
+        before = self.snapshot()
+        with mock.patch.object(common, 'open_readonly_database', side_effect=AssertionError('opened database')):
+            global_only = self.call('workbuddy', *cmd, '--source', 'file')
+            self.assertEqual(len(global_only['items']), 1)
+            self.assertTrue(any(w.startswith('workspace_project_required') for w in global_only['warnings']))
+            selected = self.call('workbuddy', *cmd, '--source', 'file', '--project', self.project)
+            self.assertEqual([r['path'] for r in selected['items']], [str(topic)])
+            self.call('workbuddy', *cmd, '--source', 'file', '--resolve-project', code=2)
+        full = self.call('workbuddy', *cmd, '--resolve-project')
+        self.assertEqual(len(full['items']), 2)
+        self.assertTrue(all(x['content_sha256'] for x in full['items']))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_session_jsonl_enumerates_once_and_keeps_empty_and_last_page(self):
+        rows = [dict(client='claude', session_id='group'+str(k), id='r1', timestamp=k,
+                     seq=1, role='user', kind='message', text='DEMO_PRIVATE') for k in range(5)]
+        path = self.jsonl('selected.jsonl', rows)
+        from client_readers import projections
+        cmd = ['sessions', 'list', '--input', path, '--format', 'jsonl', '--limit', '2']
+        with mock.patch.object(projections, 'catalogue', wraps=projections.catalogue) as load:
+            pages = self.call('claude', *cmd)
+            self.assertEqual(load.call_count, 1)
+        self.assertEqual([p['next_offset'] for p in pages], [2, 4, None])
+        self.assertEqual([p['coverage']['scan_complete'] for p in pages], [False, False, True])
+        self.assertEqual({p['coverage']['total_items'] for p in pages}, {5})
+        self.assertEqual({r['session_id'] for p in pages for r in p['items']}, {r['session_id'] for r in rows})
+        path.write_text('', encoding='utf-8')
+        pages = self.call('claude', *cmd)
+        self.assertEqual([p['items'] for p in pages], [[]])
+        for extra in (['list', '--offset', '1'], ['read', '--session', SID]):
+            error = self.call('claude', 'sessions', *extra, '--format', 'jsonl', code=2)[0]
+            self.assertIn('jsonl_requires_full_list', error['error'])
+
     def test_compare_all_versions_disjoint_sources_and_readiness(self):
         self.extracts()
         self.extracts('v2', 'Narrower')

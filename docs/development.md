@@ -7,7 +7,7 @@
 | 位置 | 维护内容 |
 |---|---|
 | `plugins/xmemory/skills/` | 三个正式技能、模板、参考与只读 status |
-| `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点、`sources.py` 取材、`extraction.py` 分段与引用校验 |
+| `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点、`sources.py` 取材、`changes.py` 比较清单、`extraction.py` 分段与引用校验 |
 | `tools/xmemory_openai.py` | 可选的独立 SDK 适配器，由明确的供应商指令调用 |
 | `tools/client_readers/` | 六端读取器公共维护源及两份输出契约 |
 | `plugins/client-readers/skills/read-*/scripts/` | 同步生成的包装脚本与运行时副本 |
@@ -85,9 +85,9 @@ python3 -B tools/verify_release.py dist/release-check
 
 | 当前产物 | 内容与文档位置 |
 |---|---|
-| `XMemory-1.13.3.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
-| `XMemory-1.13.3-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
-| `ClientReaders-0.7.2-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
+| `XMemory-1.14.0.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
+| `XMemory-1.14.0-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
+| `ClientReaders-0.8.0-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
 
 构建还生成各包外部 `.zip.sha256` 与内部 `SHA256SUMS`。归档文件名来自插件清单版本；写入 ZIP 使用固定时间与权限，便于比较相同载荷的构建结果。构建拒绝覆盖已有归档。
 
