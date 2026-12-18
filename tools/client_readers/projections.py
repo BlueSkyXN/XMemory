@@ -241,6 +241,7 @@ def _supplied_items(client, args, warnings):
         key = r['session_id']
         item = grouped.setdefault(key, _item(client, 'supplied', key, path, representation='supplied'))
         item['backend'] = source
+        item['event_count'] = item.get('event_count', 0) + 1
         project = r.get('project')
         if project and project not in item['projects']:
             item['projects'].append(project)

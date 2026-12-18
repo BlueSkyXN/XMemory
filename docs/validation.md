@@ -2,7 +2,13 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.13.3 / Client Readers 0.7.2。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.14.0 / Client Readers 0.8.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.14.0 与 Client Readers 0.8.0
+
+[增量与自然接续](../evals/v1.14.0/README.md)使用隔离 home、虚构项目和关闭原生记忆的新会话。测试覆盖换端续接、无关请求跳过、按站点更正、重复整理和新会话回读。早期试跑曾额外查阅另一站点，并把未验证推断为未启用。收紧读取范围后，带告知和不带告知的两次接续均保留未确认状态，未打开另一站点的笔记。前者只需入口与主记忆，后者还核对了相关笔记。模型行为仍受宿主和任务影响。
+
+[来源检查](../tests/test_dual_sources.py)覆盖跨后端的正文校验、工作区归属、资格变化与会话清单分页。[CLI 回归](../tests/test_xmemory_pipeline.py)覆盖新增版本、来源减少、同长度改写、排除项、残缺清单与范围不一致。[解包检查](../tools/verify_release.py)从完整市场包及两个独立包读取同一份合成清单并比较。程序检查、真实安装和公开发布分别验收。
 
 ## 1.13.3 与 Client Readers 0.7.2
 

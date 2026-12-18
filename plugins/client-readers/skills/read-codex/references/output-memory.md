@@ -42,6 +42,14 @@ read.py memory jobs --version v2 [--thread ID]
 - 六个客户端都可用 `--input PATH` 单独读已有材料，按扩展名选 JSONL 或 SQLite（`.sqlite`、`.db`）。只接受对应客户端的行，不扫描本机存储。JSONL 每行是一个对象，SQL 表名为 `reader_memory`，列为 `client, id, thread_id, project, role, text`。例如 `{"client":"claude","id":"m1","thread_id":null,"project":null,"role":"topic","text":"月末复核"}`。同一客户端的 id 唯一，用 `memory read --input PATH --ref m1` 点读。已有材料不推断原生版本或资格，不提供自动导出。没有适配的原生记忆表时 `native_memory_sqlite=false`。
 - 缺少数据库时仍核对已有文件，缺少文件时仍列已有提取。未见、无法读取和内容冲突分别记录。缺少记录不构成删除、遗忘或重建来源的指令。
 
+## 比较不同时间的原生记忆
+
+使用 `memory check --fingerprints --format jsonl` 核对选中材料。可用 `--role` 缩小范围。预检成功后，每项的 `sha256` 对应完整原始字节，`content_sha256` 用于比较正文。Codex 文件摘要仅在能识别文件头、分隔行和末尾换行时去除封装，与同线程同版本的 SQL 摘要比较。其他正文沿用原始校验值。缺少正文、封装无法确认或隔离时保留缺口，不把空值当作相等。默认的 check 和 files 行为不变。
+
+该选项不返回正文，不能同时使用 `--summary` 或 `--include-text`。检查 `coverage.fingerprints`、`scan_complete`、`privacy` 和末页。若显式指定 Codex `--with-state`，只查询线程 ID、工作区及记忆资格，在前后两次短事务中复核这些字段。与归属无关的活动时间刷新不影响本次核对。记忆文件和提取库仍检查读取期间的变化。
+
+非 Codex 的本机来源可显式加 `--resolve-project`，允许另外从会话元数据定位工作区，例如发现 WorkBuddy 的项目记忆。只查文件时不加该选项，已知项目可直接给 `--project`。独立输入仍只查指定材料。
+
 ## 按线程复用 Codex 材料
 
 `memory check --thread ID --include-text` 在同一次核对中附上该线程的预检后正文，包括有内容的 V1 原始提取。仅用于明确指定的本机 Codex 线程，不能和 `--summary`、`--input` 混用。两版一起核对或用 `--version` 限定，不需要读取完整会话。默认核查不输出正文。`coverage.includes_text` 标记本次请求，仍需检查每一项实际是否有 `text`。正文合计超过 8 MiB 时改为逐版、逐角色或逐原件点读。
@@ -60,7 +68,7 @@ read.py memory jobs --version v2 [--thread ID]
 
 ## 单文件上限与本地预检
 
-- Client Readers 0.7.2 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
+- Client Readers 0.8.0 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
 - 生成章节、检索、分页前，统一遮蔽密码、口令、密钥、令牌等已知中英文赋值和常见凭据，内联图片、音频数据 URL 替换为 `[媒体已省略]`。结构化敏感字段的值整体遮蔽，包括嵌套值。路径、标题和告警同样检查。已遮蔽的定位字段不可当作原路径使用。
 - `秘钥`、`私钥`、`secret`、`client_secret`、`private_key` 等赋值也会遮蔽。YAML 缩进的块值按整体处理。普通资源定位字段 `token` 保留，已知凭据格式仍会遮蔽。仅提及媒体类型或省略号示例的文字保留。
 

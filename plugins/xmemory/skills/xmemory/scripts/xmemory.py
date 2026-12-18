@@ -17,12 +17,14 @@ if sys.version_info < (3, 9):
 import status
 import sources
 import extraction
+import changes
 
 
 def parser():
     app = argparse.ArgumentParser(description='检查共享库、复用原生记忆或提取指定会话。CLI 不写记忆。', allow_abbrev=False)
     commands = status.arguments(app)
-    for name, title in (('reuse', '只读原生记忆，不查会话正文，不调用模型'),
+    for name, title in (('changes', '核对两次来源清单，只报告需复核的变化，不读取共享库或调用模型'),
+                        ('reuse', '只读原生记忆，不查会话正文，不调用模型'),
                         ('extract', '读取一个会话的问答，按需调用指定程序或交给 Agent')):
         command = commands.add_parser(name, help=title, description=title, allow_abbrev=False)
         command.add_argument('--client', choices=sources.CLIENTS, required=True)
@@ -32,6 +34,17 @@ def parser():
         command.add_argument('--with-state', action='store_true', help='明确允许额外查询 Codex 线程索引')
         command.add_argument('--project', help='只取指定工作区')
         command.add_argument('--exclude-session', action='append', default=[], metavar='ID', help='排除维护或遗忘的会话，可重复')
+        if name == 'changes':
+            command.add_argument('--kind', choices=('memory', 'sessions'), default='memory',
+                                 help='默认只查原生记忆。明确选择 sessions 才核对会话活动')
+            command.add_argument('--baseline', type=Path, help='上次同范围 changes 输出的完整 JSON 文件')
+            command.add_argument('--resolve-project', action='store_true', help='允许从会话元数据发现工作区记忆')
+            view = command.add_mutually_exclusive_group()
+            view.add_argument('--summary', action='store_true', help='只显示统计和覆盖缺口，不能用作下轮基线')
+            view.add_argument('--only-changes', action='store_true', help='仅返回变化及定位，省略全量清单')
+            command.add_argument('--session-root', help='会话清单只查指定客户端原件、目录或数据库')
+            command.add_argument('--include-subagents', action='store_true', help='会话清单允许列出子会话')
+            continue
         command.add_argument('--dry-run', action='store_true', help='预检并报告范围，不显示正文、不启动提取命令')
         command.add_argument('--part', type=int, help='从 1 开始，只返回或处理所选分段')
         command.add_argument('--revision', help='仅在材料仍与上次返回的 source_revision 一致时继续')
@@ -77,9 +90,12 @@ def main(argv=None):
     try:
         if args.root is not None:
             raise sources.Failure('root_scope', '--root 只用于 status 检查，指定会话原件请用 --session-root')
-        if args.part is not None and args.part < 1:
+        if args.command == 'changes':
+            result = changes.run(args)
+        elif args.part is not None and args.part < 1:
             raise sources.Failure('invalid_part', '分段从 1 开始')
-        result = sources.reuse(args) if args.command == 'reuse' else extraction.run(args)
+        else:
+            result = sources.reuse(args) if args.command == 'reuse' else extraction.run(args)
     except sources.Failure as exc:
         print(json.dumps(dict(error=exc.code, message=str(exc), **exc.details), ensure_ascii=False))
         return 2
