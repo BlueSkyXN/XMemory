@@ -16,10 +16,11 @@ CODE_SPAN = re.compile(r'(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)', re.S)
 ESCAPE = re.compile(r'\\([' + re.escape(string.punctuation) + r'])')
 TITLE = r'''(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^)\\\n])*\))'''
 INLINE_END = re.compile(r'\s*(?:' + TITLE + r'\s*)?\)')
+# 正文里单个斜杠词可能是命令。普通绝对路径需有下一级或文件扩展名，链接另查。
 LOCAL_PATH = re.compile(
     r'(?<![a-z0-9_./:\\=])(?:file:/|[a-z]:[\\/]|~[\\/]|\\\\[^\\\s]+\\|'
     r'/(?:Users|Volumes|home|root|mnt|media|work(?:space)?|opt|srv|tmp)/)'
-    r"""|(?:^|[\s"'`（(【\[<：])/(?!/)\S""", re.I)
+    r"""|(?:^|[\s"'`（(【\[<：])/(?!/)[^/\s`"'，、。；（）()<>]*(?:/|\.\w)""", re.I)
 WINDOWS_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]|[. ](?:/|$)|'
                           r'(?:^|/)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[./]|$)', re.I)
 

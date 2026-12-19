@@ -96,6 +96,9 @@ class StatusTests(unittest.TestCase):
 项目在D:\private-name\Maple
 挂载在/mnt/private-name
 [资料](/workspace/private-name)
+命令 /help、/new 和 `/stop`，参数 cmd /c，站点路由 /admin
+另一个挂载点 `/backup/private-name`
+根目录文件 `/sample.md`
 ''')
         before = snapshot(self.root)
         ordinary = status.inspect(self.root)
@@ -105,7 +108,7 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(report, ordinary)
         self.assertEqual(len(hints), 1)
         self.assertIn('MEMORY.md', hints[0])
-        self.assertIn('2、6、7、8、9、10、11、12', hints[0])
+        self.assertIn('2、6、7、8、9、10、11、12、14、15', hints[0])
         self.assertNotIn('private-name', str(hints))
         self.assertEqual(snapshot(self.root), before)
 
@@ -115,6 +118,7 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(status.inspect(self.root, portable=True)['portability'], [])
         self.write('notes/source.md', '[原件][src]\n[src]: ../../external.md\n')
         self.write('notes/encoded.md', '[原件](%2Fexternal.md)\n')
+        self.write('notes/root.md', '[原件](/backup)\n')
         self.write('notes/windows.md', r'[原件](..\..\external.md)')
         original = Path.is_file
 
@@ -124,8 +128,8 @@ class StatusTests(unittest.TestCase):
 
         with mock.patch.object(Path, 'is_file', guarded):
             report = status.inspect(self.root, portable=True)
-        self.assertEqual(len(report['portability']), 3)
-        for name in ('source', 'encoded', 'windows'):
+        self.assertEqual(len(report['portability']), 4)
+        for name in ('source', 'encoded', 'root', 'windows'):
             self.assertIn('notes/' + name + '.md', str(report['portability']))
         self.assertNotIn('external.md', str(report['portability']))
 
