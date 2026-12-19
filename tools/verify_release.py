@@ -104,8 +104,8 @@ def smoke(directory, xmemory, readers):
         home = base / "home"
         memory = home / ".agents/memory"
         memory.mkdir(parents=True)
-        (memory / "MEMORY.md").write_text("# Sample\n", encoding="utf-8")
-        (memory / "memory_summary.md").write_text("[Sample](MEMORY.md)\n", encoding="utf-8")
+        (memory / "MEMORY.md").write_text("# Sample\n## Maple\n仅限月末。\n## Cedar\n其他条件。\n", encoding="utf-8")
+        (memory / "memory_summary.md").write_text("[Sample](MEMORY.md)\n## 待处理\n先等回执。\n", encoding="utf-8")
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()}
 
@@ -114,10 +114,15 @@ def smoke(directory, xmemory, readers):
                                            input=stdin, encoding="utf-8")
 
         for package in (full / "plugins/xmemory", xm):
-            report = run(package / "skills/xmemory/scripts/xmemory.py", "status", "--root", memory)
+            cli = package / "skills/xmemory/scripts/xmemory.py"
+            report = run(cli, "status", "--root", memory)
             require("未发现内部文件结构问题" in report, "打包后的 status 未通过")
+            require('先等回执。' in json.loads(run(cli, 'read', '--compact'))['text'], '精简入口遗漏待处理提示')
+            page = json.loads(run(cli, 'read', '--section', 'Maple'))
+            require(page['text'].splitlines() == ['## Maple', '仅限月末。'] and page['next_offset'] is None,
+                    '解包后读取主记忆的范围错误')
         require(before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()},
-                "status 改动了隔离记忆库")
+                "只读检查或分段读取改动了隔离记忆库")
         for package in (full / "plugins/client-readers", cr):
             for client, skill in READER_SKILLS.items():
                 result = json.loads(run(package / "skills" / skill / "scripts/read.py", "memory", "files", "--format", "jsonl"))

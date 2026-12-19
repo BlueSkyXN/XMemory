@@ -269,7 +269,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_plugin_cache_locates_only_its_matching_reader(self):
         cache = self.base / 'plugins/cache/xmemory-marketplace'
-        target = cache / 'xmemory/1.15.0/skills/xmemory/scripts'
+        target = cache / 'xmemory/1.16.0/skills/xmemory/scripts'
         shutil.copytree(XM.parent, target)
         stub = cache / 'client-readers/0.8.0/skills/read-codex'
         shutil.copytree(CR / 'read-codex', stub)

@@ -1,6 +1,6 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.15.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.16.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -23,6 +23,19 @@ XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选�
 ```
 
 有价值才记，同源合并，无变化允许不写。普通读取从入口进入相关主记忆，必要时再展开笔记和原件。明确更正当轮应用；中断时入口留下短待处理提示。完整职责见 [内容约定](plugins/xmemory/skills/xmemory/references/format.md)。
+
+## 记忆增长后怎么读
+
+保留完整 Markdown，按标题取所需章节。入口达到 10,000 字节时只提示复查。需要精简阅读时，可用[只读命令](plugins/xmemory/skills/xmemory/references/status.md#按标题读取)折叠重复的笔记路径，保留查找提示、更正和约束。
+
+```bash
+xm=plugins/xmemory/skills/xmemory/scripts/xmemory.py
+python3 -B "$xm" status --layers --summary
+python3 -B "$xm" read --compact
+python3 -B "$xm" read --section "Maple 北港日报"
+```
+
+不确定标题时用 `read --outline`。结果较长时按 `next_offset` 和 `source_revision` 续读。所有视图都从原文件生成，返回文本的长度限制不改变存储内容。
 
 ## 准备跨端初始化
 

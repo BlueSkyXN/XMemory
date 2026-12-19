@@ -19,7 +19,7 @@ SKILL_DIRS = SKILLS | {TOOL}  # xmemory contains shared resources, not an entryp
 # 市场中的插件及其显示名；client-readers 自身的载荷检查在 build_client_readers.check。
 PLUGINS = {"xmemory": "XMemory", "client-readers": "Client Readers"}
 ALLOWED = {".md", ".json"}
-SCRIPTS = {"xmemory.py", "status.py", "sources.py", "extraction.py", "changes.py"}
+SCRIPTS = {"xmemory.py", "status.py", "sections.py", "sources.py", "extraction.py", "changes.py"}
 # 三个入口按需共享内容约定，资源目录本身不是第四个技能。
 REQUIRED_LINKS = {
     "xmemory-update": ("../xmemory/references/format.md", "../xmemory/references/maintenance.md",
