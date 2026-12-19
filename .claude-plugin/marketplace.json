@@ -8,7 +8,7 @@
     {
       "name": "xmemory",
       "source": "./plugins/xmemory",
-      "version": "1.14.0",
+      "version": "1.15.0",
       "description": "复用各端原生记忆，按会话正文提取候选，由 Agent 整理和查阅三层 Markdown。",
       "category": "productivity"
     },

@@ -1,6 +1,6 @@
 # 文档导航
 
-本分支版本为 XMemory 1.14.0，Client Readers 0.8.0。
+本分支版本为 XMemory 1.15.0，Client Readers 0.8.0。
 
 - [安装与首次使用](../plugins/xmemory/docs/install.md)
 - [使用指南](../plugins/xmemory/docs/usage.md)
@@ -8,6 +8,8 @@
 - [更正、恢复与遗忘](../plugins/xmemory/skills/xmemory/references/maintenance.md)
 - [原生记忆抽取与防回流](../plugins/xmemory/skills/xmemory/references/initialization.md)
 - [比较两次来源清单](../plugins/xmemory/skills/xmemory/references/changes.md)
+- [换机和合并](../plugins/xmemory/docs/usage.md#换机和合并)
+- [两份 XMemory 的合并评测](../evals/portable/README.md)
 - [增量与自然接续评测](../evals/v1.14.0/README.md)
 - [来源选择](../plugins/xmemory/skills/xmemory/references/sources.md)
 - [可选只读检查](../plugins/xmemory/skills/xmemory/references/status.md)

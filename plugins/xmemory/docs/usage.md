@@ -12,6 +12,17 @@
 
 初始化时先盘点选定来源。用对应的 Client Readers 预检并点读相关片段，逐个主题抽取、合并和回读。仅一端记录的有效决定也值得保存。用户只允许原生记忆时，只读选定的记忆文件与提取库，跳过会话、线程索引和外部归属查询。详见[抽取与防回流](../skills/xmemory/references/initialization.md)和[来源选择](../skills/xmemory/references/sources.md)。
 
+## 换机和合并
+
+新设备的目标目录为空时，可复制整份 `~/.agents/memory/`。本机采集清单从头建立。只需要接着工作时，直接查阅项目决定，操作文件前再确认本机路径。
+
+两台设备各有新增时，保留两份独立的库，告诉 Agent 另一份库的位置。例如把旧库放在 `~/transfer/memory/` 后，可以分别提出以下请求。
+
+- “对比 `~/transfer/memory/` 和当前库里 Maple 的决定，只列差异。”
+- “把 `~/transfer/memory/` 里 Maple 的新决定合进来，其他项目不动。”
+
+`xmemory-update` [按主题合并](../skills/xmemory/references/maintenance.md#对比与合并另一份-xmemory)，只改当前库。同步或复制由用户选择的文件工具完成。两台设备轮流维护同一库时，等上一端写完并传输完整再开始下一次整理。
+
 ## 复用和按会话提取
 
 - “先对照 Codex 同一线程的 V1、V2 记忆，不看会话，不写库。”使用 `reuse`，把可确认的同源正文交给当前 Agent。

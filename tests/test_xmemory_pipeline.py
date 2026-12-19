@@ -269,7 +269,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_plugin_cache_locates_only_its_matching_reader(self):
         cache = self.base / 'plugins/cache/xmemory-marketplace'
-        target = cache / 'xmemory/1.14.0/skills/xmemory/scripts'
+        target = cache / 'xmemory/1.15.0/skills/xmemory/scripts'
         shutil.copytree(XM.parent, target)
         stub = cache / 'client-readers/0.8.0/skills/read-codex'
         shutil.copytree(CR / 'read-codex', stub)
@@ -830,6 +830,22 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(r['ok'] and r['memory'])
         self.assertNotIn('files', r)
         self.assertEqual((r['file_count'], r['bytes']), (1, 7))
+        self.assertNotIn('portability', r)
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_portable_status_diagnoses_only_requested_markdown(self):
+        other = self.home / 'import'
+        other.mkdir()
+        (other / 'MEMORY.md').write_text('Maple at `C:/work/private-example`', encoding='utf-8')
+        before = snapshot(self.home)
+        report = self.cli('status', '--root', other, '--portable', '--summary', '--json')
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['issues'], [])
+        self.assertEqual(len(report['portability']), 1)
+        self.assertIn('MEMORY.md', report['portability'][0])
+        self.assertNotIn('private-example', str(report))
+        self.assertNotIn('files', report)
+        self.assertFalse(self.log.exists())
         self.assertEqual(snapshot(self.home), before)
 
 

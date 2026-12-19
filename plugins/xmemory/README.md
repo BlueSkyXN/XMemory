@@ -1,4 +1,4 @@
-# XMemory 1.14.0
+# XMemory 1.15.0
 
 由 Agent 维护跨客户端长期记忆，正式内容全部为 Markdown，固定保存在用户 home 下的 `.agents/memory/`。模型和文件工具由宿主提供，本库日常读写无需 Python。
 
@@ -11,6 +11,8 @@
 入口 `memory_summary.md` 提供少量要点和导航，`MEMORY.md` 保存当前有效知识，`notes/YYYY-MM/` 保留有用工作与变化。没有新增价值可以不写文件。
 
 换端接手时先查用户更正，再按项目定位。跨批次整理可用 [changes](skills/xmemory/references/changes.md) 比较两次清单，跳过只换了位置的副本，保留仍有效的旧知识。
+
+[换机和合并](docs/usage.md#换机和合并)时，可将另一份 XMemory 指定为只读来源，先比较差异或按项目合并到当前库。用 `status --portable` 检查需要复核的路径、文件名和库内链接。
 
 需要从长会话补证时，按[提取流程](skills/xmemory/references/pipeline.md)核对窗口、分段、作者和可选工具回执。两种模型协议共用候选校验。正式写入交给整合 Agent。
 

@@ -2,7 +2,13 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.14.0 / Client Readers 0.8.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.15.0 / Client Readers 0.8.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.15.0 与 Client Readers 0.8.0
+
+[双库演练](../evals/portable/README.md)由同一 Agent 在 macOS 的两套隔离夹具中执行，使用解压后的技能和虚构项目。只比较时两库都没有变化。按项目合并后，目标库更新了入口、主记忆和一篇笔记，保留双方的更正、独有条件和来源。来源库及其他项目不变。重复合并没有改动文件内容或修改时间。把目标库单独复制到新的用户目录后，从入口与主记忆即可接续，并能区分特定设备的预览要求。此演练未覆盖两台物理电脑、实际客户端自动选择技能或并发写入。
+
+可选的 `status --portable` 通过[路径与文件名测试](../tests/test_xmemory_status.py)及[独立 CLI 检查](../tests/test_xmemory_pipeline.py)。本地 Python 3.11 全套 411 项、Python 3.9 运行时 372 项、解包检查 133 项通过，各套件存在重叠。检查命令见[开发指南](development.md)。
 
 ## 1.14.0 与 Client Readers 0.8.0
 

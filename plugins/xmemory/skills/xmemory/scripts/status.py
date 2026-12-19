@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import string
+import unicodedata
 from urllib.parse import unquote
 
 OPEN_BRACKET = re.compile(r'(?<!\\)\[')
@@ -15,13 +16,19 @@ CODE_SPAN = re.compile(r'(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)', re.S)
 ESCAPE = re.compile(r'\\([' + re.escape(string.punctuation) + r'])')
 TITLE = r'''(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^)\\\n])*\))'''
 INLINE_END = re.compile(r'\s*(?:' + TITLE + r'\s*)?\)')
+# 正文里单个斜杠词可能是命令。普通绝对路径需有下一级或文件扩展名，链接另查。
+LOCAL_PATH = re.compile(
+    r'(?<![a-z0-9_./:\\=])(?:file:/|[a-z]:[\\/]|~[\\/]|\\\\[^\\\s]+\\|'
+    r'/(?:Users|Volumes|home|root|mnt|media|work(?:space)?|opt|srv|tmp)/)'
+    r"""|(?:^|[\s"'`（(【\[<：])/(?!/)[^/\s`"'，、。；（）()<>]*(?:/|\.\w)""", re.I)
+WINDOWS_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]|[. ](?:/|$)|'
+                          r'(?:^|/)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[./]|$)', re.I)
 
 
-def markdown_body(text):
-    """检查导航时跳过围栏代码及成对反引号包围的行内代码。"""
-    lines = []
+def unfenced_lines(text):
+    """保留原行号。路径常在行内代码中，只有检查导航时才跳过行内代码。"""
     fence = None
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         match = re.match(r'^\s{0,3}(`{3,}|~{3,})', line)
         if match:
             token = match[1]
@@ -31,8 +38,12 @@ def markdown_body(text):
                 fence = None
             continue
         if fence is None:
-            lines.append(line)
-    return CODE_SPAN.sub(lambda match: re.sub(r'[^\n]', ' ', match[0]), '\n'.join(lines))
+            yield number, line
+
+
+def markdown_body(text):
+    body = '\n'.join(line for _, line in unfenced_lines(text))
+    return CODE_SPAN.sub(lambda match: re.sub(r'[^\n]', ' ', match[0]), body)
 
 
 def link_destination(text, start):
@@ -166,9 +177,38 @@ def has_symlink(root, path):
     return False
 
 
-def inspect(root):
+def needs_link_review(raw, target):
+    """正文已按行提示的绝对路径不重复列出。另查转义、越界和分隔符。"""
+    if not raw or raw.startswith(('#', '?', '//')) or LOCAL_PATH.match(raw):
+        return False
+    if re.match(r'^[a-z][a-z0-9+.-]+:', raw, re.I) and not raw.lower().startswith('file:'):
+        return False
+    return target is None or '\\' in unquote(re.split(r'[?#]', raw, maxsplit=1)[0])
+
+
+def portable_names(paths, links):
+    """用清单的真实拼写核对链接，避免当前卷忽略大小写而漏报。"""
+    def key(path):
+        return unicodedata.normalize('NFC', path).casefold()
+
+    names = {}
+    for path in sorted(paths):
+        if WINDOWS_NAME.search(path):
+            yield 'Windows 不兼容的名称：' + path
+        other = names.setdefault(key(path), path)
+        if other != path:
+            yield '忽略大小写或规范化后重名：' + other + ' 与 ' + path
+    for source, target in sorted(links):
+        if target not in paths and key(target) in names:
+            yield '链接拼写与文件名不一致：' + source + ' → ' + names[key(target)]
+
+
+def inspect(root, *, portable=False):
     root = Path(os.path.abspath(str(Path(root).expanduser())))
     report = {'root': str(root), 'ok': True, 'files': [], 'issues': [], 'entry': False, 'memory': False}
+    if portable:
+        report['portability'] = []
+        links = set()
     if root.is_symlink() or not root.is_dir():
         report['ok'] = False
         report['issues'].append('记忆根不存在、不可读或是符号链接；请检查指定目录。')
@@ -211,15 +251,28 @@ def inspect(root):
                     report['issues'].append('入口达到 10,000 字节，建议检查重复内容和导航：' + relative)
             elif relative == 'MEMORY.md':
                 report['memory'] = True
+            check_links = False
+            if portable:
+                lines = [str(n) for n, line in unfenced_lines(text) if LOCAL_PATH.search(line)]
+                if lines:
+                    report['portability'].append('核对设备路径：' + relative + ' 第 ' + '、'.join(lines) + ' 行')
             for raw in markdown_links(text):
                 target = local_target(root, path, raw)
+                if portable:
+                    if target is not None:
+                        links.add((relative, target.relative_to(root).as_posix()))
+                    check_links = check_links or needs_link_review(raw, target)
                 if target is None:
                     continue
                 if has_symlink(root, target):
                     report['issues'].append('链接经过符号链接，未读取：' + relative)
                 elif not target.is_file():
                     report['issues'].append('内部链接目标缺失：' + relative + ' → ' + target.relative_to(root).as_posix())
+            if check_links:
+                report['portability'].append('核对库外链接或反斜杠路径：' + relative)
     report['files'].sort(key=lambda item: item['path'])
+    if portable:
+        report['portability'].extend(portable_names({item['path'] for item in report['files']}, links))
     return report
 
 
@@ -237,7 +290,18 @@ def render(report, summary=False):
         lines += ['| {} | {} |'.format(escaped(item['path']), item['bytes']) for item in report['files']]
     lines += ['', '## 检查结果', '']
     lines += ['- ' + escaped(issue) for issue in report['issues']] or ['未发现内部文件结构问题。']
-    lines += ['', '本报告仅盘点文件和内部链接的文件目标，不校验标题锚点，不判断记忆正确性、来源覆盖或整理完成情况。']
+    if 'portability' in report:
+        lines += ['', '## 换机提示', '']
+        lines += ['- ' + escaped(item) for item in report['portability']]
+        if not report['ok']:
+            lines.append('检查不完整，请先处理上面的读取问题。')
+        elif not report['portability']:
+            lines.append('本次未发现需核对的路径。')
+        else:
+            lines += ['', '历史位置可以保留。请按当前设备确认工作区，库内导航使用相对路径。']
+        lines += ['', '未检查外部路径是否存在，未校验标题锚点或记忆内容。']
+    else:
+        lines += ['', '本报告仅盘点文件和内部链接的文件目标，不校验标题锚点，不判断记忆正确性、来源覆盖或整理完成情况。']
     return '\n'.join(lines) + '\n'
 
 
@@ -247,13 +311,14 @@ def arguments(parser):
     status = sub.add_parser('status', help='只读检查共享记忆，不创建任何文件')
     status.add_argument('--root', type=Path, default=argparse.SUPPRESS, help='仅用于明确的测试或诊断根')
     status.add_argument('--summary', action='store_true', help='省略逐文件清单')
+    status.add_argument('--portable', action='store_true', help='提示换机时需核对的本机路径、链接和文件名')
     status.add_argument('--json', action='store_true', help='输出 JSON，便于检查结构和内部链接')
     return sub
 
 
 def show(args):
     root = args.root if args.root is not None else Path.home() / '.agents' / 'memory'
-    report = inspect(root)
+    report = inspect(root, portable=args.portable)
     if args.json:
         report['file_count'] = len(report['files'])
         report['bytes'] = sum(item['bytes'] for item in report['files'])
