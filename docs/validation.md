@@ -2,7 +2,13 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.15.0 / Client Readers 0.8.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.16.0 / Client Readers 0.8.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+
+## 1.16.0 与 Client Readers 0.8.0
+
+[分层整理演练](../evals/sections/README.md)使用虚构项目和独立用户目录。每页正文限制为 160 字节，入口第三页的更正与主记忆中的月末条件都能取回。整合后仍可从入口定位两个主题。重复整理没有改动文件，新增站点特例只改了对应的主记忆章节和笔记。把整理后的库复制到新的隔离目录后，仅靠入口和对应章节即可接续。演练由同一 Agent 执行，未覆盖独立新会话的技能选择或真实设备迁移。
+
+[只读回归](../tests/test_xmemory_status.py)涵盖重复导航、同名标题、嵌套章节、围栏代码、超长入口、UTF-8 续读及修订变化。[解包检查](../tools/verify_release.py)同时运行完整包和独立技能包中的入口精简、章节读取与文件不变检查。macOS 本地 Python 3.11 全套 420 项、Python 3.9 运行时 381 项、解包后 133 项通过，套件有重叠。
 
 ## 1.15.0 与 Client Readers 0.8.0
 

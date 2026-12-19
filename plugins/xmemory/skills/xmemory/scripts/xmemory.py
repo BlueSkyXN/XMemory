@@ -18,11 +18,13 @@ import status
 import sources
 import extraction
 import changes
+import sections
 
 
 def parser():
     app = argparse.ArgumentParser(description='检查共享库、复用原生记忆或提取指定会话。CLI 不写记忆。', allow_abbrev=False)
     commands = status.arguments(app)
+    sections.arguments(commands)
     for name, title in (('changes', '核对两次来源清单，只报告需复核的变化，不读取共享库或调用模型'),
                         ('reuse', '只读原生记忆，不查会话正文，不调用模型'),
                         ('extract', '读取一个会话的问答，按需调用指定程序或交给 Agent')):
@@ -88,9 +90,11 @@ def main(argv=None):
     if args.command == 'status':
         return status.show(args)
     try:
-        if args.root is not None:
-            raise sources.Failure('root_scope', '--root 只用于 status 检查，指定会话原件请用 --session-root')
-        if args.command == 'changes':
+        if args.command == 'read':
+            result = sections.run(args)
+        elif args.root is not None:
+            raise sources.Failure('root_scope', '--root 只用于 status 或 read，指定会话原件请用 --session-root')
+        elif args.command == 'changes':
             result = changes.run(args)
         elif args.part is not None and args.part < 1:
             raise sources.Failure('invalid_part', '分段从 1 开始')

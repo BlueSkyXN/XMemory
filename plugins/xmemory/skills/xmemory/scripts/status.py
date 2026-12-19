@@ -16,6 +16,8 @@ CODE_SPAN = re.compile(r'(?<![\\`])(`+)(?!`)(.*?)(?<!`)\1(?!`)', re.S)
 ESCAPE = re.compile(r'\\([' + re.escape(string.punctuation) + r'])')
 TITLE = r'''(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^)\\\n])*\))'''
 INLINE_END = re.compile(r'\s*(?:' + TITLE + r'\s*)?\)')
+HEADING = re.compile(r'^ {0,3}(#{1,6})(?:[ \t]+(.*))?$')
+NAV_LINK = re.compile(r'^( {0,3}[-*+][ \t]+)\[([^\[\]]+)\]\((notes/[^\\()#?%\s]+\.md)\)')
 # 正文里单个斜杠词可能是命令。普通绝对路径需有下一级或文件扩展名，链接另查。
 LOCAL_PATH = re.compile(
     r'(?<![a-z0-9_./:\\=])(?:file:/|[a-z]:[\\/]|~[\\/]|\\\\[^\\\s]+\\|'
@@ -34,7 +36,7 @@ def unfenced_lines(text):
             token = match[1]
             if fence is None:
                 fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence):
+            elif token[0] == fence[0] and len(token) >= len(fence) and not line[match.end():].strip():
                 fence = None
             continue
         if fence is None:
@@ -44,6 +46,28 @@ def unfenced_lines(text):
 def markdown_body(text):
     body = '\n'.join(line for _, line in unfenced_lines(text))
     return CODE_SPAN.sub(lambda match: re.sub(r'[^\n]', ' ', match[0]), body)
+
+
+def headings(text):
+    """返回每个 ATX 标题和子树的起止行（从 1 开始，含尾行）。"""
+    result, parents = [], []
+    last = len(text.splitlines())
+    for number, line in unfenced_lines(text):
+        match = HEADING.match(line)
+        if not match:
+            continue
+        level = len(match[1])
+        title = (match[2] or '').strip()
+        before_hashes = title.rstrip('#')
+        if not before_hashes or before_hashes.endswith((' ', '\t')):
+            title = before_hashes.rstrip()
+        while parents and parents[-1]['level'] >= level:
+            parents.pop()['end'] = number - 1
+        item = dict(line=number, end=last, level=level, title=title,
+                    parents=[p['title'] for p in parents])
+        result.append(item)
+        parents.append(item)
+    return result
 
 
 def link_destination(text, start):
@@ -148,6 +172,51 @@ def markdown_links(text):
         position = start + 1
 
 
+def compact_entry(entry, main):
+    """只折叠主记忆同名章节中已有的笔记链接，保留标题、提示与所有例外。"""
+    if not main or not any(link.partition('#')[0] == 'MEMORY.md' for link in markdown_links(entry)):
+        return entry, 0
+    lines = main.splitlines(keepends=True)
+    sections = headings(main)
+    targets = {}
+    for index, section in enumerate(sections):
+        title = section['title']
+        # 到下一标题为止，不把子主题的引用误记到父级。重名时保留原链接。
+        stop = sections[index + 1]['line'] - 1 if index + 1 < len(sections) else len(lines)
+        body = ''.join(lines[section['line']:stop])
+        targets[title] = set() if title in targets else set(markdown_links(body))
+
+    lines = entry.splitlines(keepends=True)
+    protected = set()
+    for section in headings(entry):
+        if section['title'].startswith(('待处理', '整理约束')):
+            protected.update(range(section['line'], section['end'] + 1))
+    count = 0
+    for number, line in unfenced_lines(entry):
+        match = NAV_LINK.match(line)
+        if not match or number in protected:
+            continue
+        prefix, title, link = match.groups()
+        if link not in targets.get(title, ()) or any(p.startswith('.') for p in link.split('/')):
+            continue
+        lines[number - 1] = prefix + title + lines[number - 1][match.end():]
+        count += 1
+    return ''.join(lines), count
+
+
+def layer_sizes(files, entry, main):
+    compact, count = compact_entry(entry, main)
+    sizes = dict(entry_bytes=len(entry.encode()), compact_entry_bytes=len(compact.encode()),
+                 repeated_links=count, main_bytes=len(main.encode()), topics_bytes=0, notes_bytes=0,
+                 other_bytes=0)
+    for item in files:
+        path = item['path']
+        if path not in ('MEMORY.md', 'memory_summary.md'):
+            folder = path.partition('/')[0]
+            sizes[(folder if folder in ('topics', 'notes') else 'other') + '_bytes'] += item['bytes']
+    return sizes
+
+
 def is_inside(path, root):
     try:
         path.relative_to(root)
@@ -203,9 +272,10 @@ def portable_names(paths, links):
             yield '链接拼写与文件名不一致：' + source + ' → ' + names[key(target)]
 
 
-def inspect(root, *, portable=False):
+def inspect(root, *, portable=False, layers=False):
     root = Path(os.path.abspath(str(Path(root).expanduser())))
     report = {'root': str(root), 'ok': True, 'files': [], 'issues': [], 'entry': False, 'memory': False}
+    entry = main = ''
     if portable:
         report['portability'] = []
         links = set()
@@ -247,10 +317,14 @@ def inspect(root, *, portable=False):
             report['files'].append({'path': relative, 'bytes': len(data)})
             if relative == 'memory_summary.md':
                 report['entry'] = True
+                if layers:
+                    entry = text
                 if len(data) >= 10000:
-                    report['issues'].append('入口达到 10,000 字节，建议检查重复内容和导航：' + relative)
+                    report['issues'].append('入口达到 10,000 字节，建议检查重复导航，无需按长度截断：' + relative)
             elif relative == 'MEMORY.md':
                 report['memory'] = True
+                if layers:
+                    main = text
             check_links = False
             if portable:
                 lines = [str(n) for n, line in unfenced_lines(text) if LOCAL_PATH.search(line)]
@@ -271,6 +345,8 @@ def inspect(root, *, portable=False):
             if check_links:
                 report['portability'].append('核对库外链接或反斜杠路径：' + relative)
     report['files'].sort(key=lambda item: item['path'])
+    if layers:
+        report['layers'] = layer_sizes(report['files'], entry, main)
     if portable:
         report['portability'].extend(portable_names({item['path'] for item in report['files']}, links))
     return report
@@ -285,6 +361,11 @@ def render(report, summary=False):
              '- 入口：' + ('存在' if report['entry'] else '未创建'),
              '- 主记忆：' + ('存在' if report['memory'] else '未创建'),
              '- Markdown：{} 个，共 {} 字节'.format(len(report['files']), sum(item['bytes'] for item in report['files']))]
+    if 'layers' in report:
+        sizes = report['layers']
+        lines += ['', '## 分层用量（UTF-8 字节）', '',
+                  '- 入口 {entry_bytes}，折叠 {repeated_links} 处重复链接后 {compact_entry_bytes}'.format(**sizes),
+                  '- 主记忆 {main_bytes}，独立主题 {topics_bytes}，笔记 {notes_bytes}，其他 {other_bytes}'.format(**sizes)]
     if not summary and report['files']:
         lines += ['', '| 文件 | 字节 |', '|---|---:|']
         lines += ['| {} | {} |'.format(escaped(item['path']), item['bytes']) for item in report['files']]
@@ -312,13 +393,14 @@ def arguments(parser):
     status.add_argument('--root', type=Path, default=argparse.SUPPRESS, help='仅用于明确的测试或诊断根')
     status.add_argument('--summary', action='store_true', help='省略逐文件清单')
     status.add_argument('--portable', action='store_true', help='提示换机时需核对的本机路径、链接和文件名')
+    status.add_argument('--layers', action='store_true', help='统计各层字节数和可折叠的重复导航')
     status.add_argument('--json', action='store_true', help='输出 JSON，便于检查结构和内部链接')
     return sub
 
 
 def show(args):
     root = args.root if args.root is not None else Path.home() / '.agents' / 'memory'
-    report = inspect(root, portable=args.portable)
+    report = inspect(root, portable=args.portable, layers=args.layers)
     if args.json:
         report['file_count'] = len(report['files'])
         report['bytes'] = sum(item['bytes'] for item in report['files'])

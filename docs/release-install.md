@@ -1,14 +1,16 @@
-# XMemory 1.15.0 安装说明
+# XMemory 1.16.0 安装说明
 
-XMemory 1.15.0 包含三个记忆技能，随附 Client Readers 0.8.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
+XMemory 1.16.0 包含三个记忆技能，随附 Client Readers 0.8.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.15.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.15.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
+| XMemory-1.16.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.16.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
 | ClientReaders-0.8.0-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
+
+从 1.15.0 升级可沿用原有记忆目录和 Client Readers 0.8.0。更新独立技能时请完整替换三个入口及共享资源，保留新增的 `skills/xmemory/scripts/sections.py`。精简入口和分段读取只改变返回的文本，原有 Markdown 无需转换。
 
 从 1.14.0 升级可沿用原有 Markdown 和 Client Readers 0.8.0。换机时，若目标为空，可以复制整份 `~/.agents/memory/`。两边都有记忆时，把另一份库放在单独目录，告诉 Agent “只比较两份 XMemory 的差异”或“把指定项目的新决定合入当前库”。客户端数据库、会话和采集清单留在各自设备上。
 
@@ -45,6 +47,11 @@ python3 -I -B tools/xmemory_openai.py --check --api responses --model MODEL --ef
 ```bash
 python3 -B /absolute/path/to/skills/xmemory/scripts/xmemory.py status
 python3 -B /absolute/path/to/skills/xmemory/scripts/xmemory.py status --portable --summary
+python3 -B /absolute/path/to/skills/xmemory/scripts/xmemory.py status --layers --summary
+python3 -B /absolute/path/to/skills/xmemory/scripts/xmemory.py read --compact
+python3 -B /absolute/path/to/skills/xmemory/scripts/xmemory.py read --outline
 ```
+
+先读入口中的更正和约束，再用 `read --section "标题"` 读取对应章节。出现同名标题时按父标题和行号选择。若 `next_offset` 非空，使用原命令加 `--offset <next_offset> --revision <source_revision>` 续读。详见技能包内的 `skills/xmemory/references/status.md`。
 
 完整包内查看 plugins/xmemory/docs/install.md 与 usage.md；仓库资料见 https://github.com/BlueSkyXN/XMemory 。
