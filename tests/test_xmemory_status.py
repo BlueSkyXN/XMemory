@@ -51,6 +51,10 @@ class StatusTests(unittest.TestCase):
     def test_missing_root_is_not_created(self):
         missing = self.root / 'missing'
         self.assertFalse(status.inspect(missing)['ok'])
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(status.main(['status', '--portable', '--root', str(missing)]), 2)
+        self.assertIn('检查不完整', output.getvalue())
+        self.assertNotIn('未发现', output.getvalue())
         self.assertFalse(missing.exists())
 
     def test_empty_root_has_no_required_schema(self):
@@ -78,6 +82,71 @@ class StatusTests(unittest.TestCase):
         self.write('notes/a b.md', '# 笔记\n')
         self.write('memory_summary.md', '[笔记](notes/a%20b.md)\n~~~md\n[示例](missing.md)\n~~~\n')
         self.assertEqual(status.inspect(self.root)['issues'], [])
+
+    def test_portability_is_opt_in_and_reports_lines_without_body(self):
+        self.write('MEMORY.md', r'''# 工作区
+本机 `/workspace/private-name`
+~~~
+示例 /example/ignored
+~~~
+旧盘 `D:\private-name\Maple`
+家目录 ~/private-name
+共享盘 `\\server\private-name`
+[原件](file:///private-name)
+项目在D:\private-name\Maple
+挂载在/mnt/private-name
+[资料](/workspace/private-name)
+''')
+        before = snapshot(self.root)
+        ordinary = status.inspect(self.root)
+        self.assertNotIn('portability', ordinary)
+        report = status.inspect(self.root, portable=True)
+        hints = report.pop('portability')
+        self.assertEqual(report, ordinary)
+        self.assertEqual(len(hints), 1)
+        self.assertIn('MEMORY.md', hints[0])
+        self.assertIn('2、6、7、8、9、10、11、12', hints[0])
+        self.assertNotIn('private-name', str(hints))
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_portable_links_stay_inside_and_do_not_probe_external_targets(self):
+        self.write('MEMORY.md', '[笔记](notes/a%20b.md#导航)\n[远端](https://example.invalid/one?path=/mnt/sample)\n')
+        self.write('notes/a b.md', '[入口](../MEMORY.md)\n[锚点](#导航)\n[远端](//example.invalid/page)\n')
+        self.assertEqual(status.inspect(self.root, portable=True)['portability'], [])
+        self.write('notes/source.md', '[原件][src]\n[src]: ../../external.md\n')
+        self.write('notes/encoded.md', '[原件](%2Fexternal.md)\n')
+        self.write('notes/windows.md', r'[原件](..\..\external.md)')
+        original = Path.is_file
+
+        def guarded(path):
+            self.assertTrue(path.is_relative_to(self.root))
+            return original(path)
+
+        with mock.patch.object(Path, 'is_file', guarded):
+            report = status.inspect(self.root, portable=True)
+        self.assertEqual(len(report['portability']), 3)
+        for name in ('source', 'encoded', 'windows'):
+            self.assertIn('notes/' + name + '.md', str(report['portability']))
+        self.assertNotIn('external.md', str(report['portability']))
+
+    def test_portable_link_case_does_not_depend_on_current_volume(self):
+        self.write('MEMORY.md', '[笔记](notes/my%20note.md#正文)\n')
+        self.write('notes/My Note.md', '# 正文')
+        with redirect_stdout(io.StringIO()) as output:
+            code = status.main(['status', '--root', str(self.root), '--portable', '--summary'])
+        self.assertEqual(code, 0)
+        self.assertIn('链接拼写与文件名不一致', output.getvalue())
+        self.assertIn('notes/My Note.md', output.getvalue())
+
+    def test_portable_names_cover_collisions_and_windows_components(self):
+        # 不需要在当前文件系统上实际创建重名或保留名。
+        paths = {'notes/Café.md', 'Notes/CAFE\u0301.md', 'CON.md', 'notes/a:b.md',
+                 'notes/aux/ok.md', 'notes/a./ok.md', 'notes/console.md'}
+        warnings = list(status.portable_names(paths, set()))
+        self.assertEqual(len(warnings), 5)
+        self.assertIn('Café.md', str(warnings))
+        self.assertNotIn('console.md', str(warnings))
+        self.assertEqual(list(status.portable_names({'notes/a.md', 'notes/b.md'}, set())), [])
 
     def test_parenthesized_and_escaped_link_destinations(self):
         self.write('notes/review(1).md', '# 笔记\n')
