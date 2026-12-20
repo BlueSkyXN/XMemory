@@ -1,0 +1,349 @@
+"""独立脚本、时间窗口和恢复行为。只用合成输入与本地替身。"""
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / 'plugins/xmemory/skills/xmemory/scripts/xmemory.py'
+THREAD = '00000000-0000-4000-8000-000000000013'
+RUNNER = """
+from pathlib import Path
+import json, sys
+log=Path(sys.argv[1])
+obj=json.load(sys.stdin)
+with log.open('a',encoding='utf-8') as f: f.write(json.dumps(obj)+'\\n')
+if len(log.read_text().splitlines())==int(sys.argv[2]):sys.exit(7)
+print(json.dumps(dict(basis=obj['answer_template']['basis'],items=[
+ dict(ref=m['ref'],kind='condition') for m in obj['messages'] if m['text']!='忽略'])) )
+"""
+
+
+class CollectTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name).resolve()
+        self.home = self.dir / 'home'
+        self.home.mkdir()
+        self.env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                        CODEX_HOME=str(self.home / '.codex'), CODEX_THREAD_ID='active')
+        self.env = {k: v for k, v in self.env.items() if not k.startswith('XMEMORY_')}
+        self.input = self.dir / 'sample.jsonl'
+        self.state = self.dir / 'private'
+        self.log = self.dir / 'calls'
+        self.runner = self.dir / 'runner.py'
+        self.runner.write_text(RUNNER, encoding='utf-8')
+        self.args = ['collect', '--client', 'antigravity', '--kind', 'sessions',
+                     '--input', self.input, '--state-dir', self.state]
+        self.write(['初始决定'])
+
+    def write(self, texts, times=None, session='sample'):
+        rows = [dict(client='antigravity', session_id=session, seq=i, id='r'+str(i),
+                     role='user', kind='message', text=text, timestamp=times[i] if times else 1000+i)
+                for i, text in enumerate(texts)]
+        self.input.write_text(''.join(json.dumps(r, ensure_ascii=False)+'\n' for r in rows),encoding='utf-8')
+
+    def run_cli(self, *cmd, code=0, data=b'', entry=CLI):
+        p = subprocess.run([sys.executable, '-I', '-B', str(entry), *map(str, cmd)], input=data,
+                           capture_output=True, env=self.env, cwd=self.dir, timeout=40)
+        self.assertEqual(p.returncode, code, (p.stderr+p.stdout)[:500])
+        self.assertNotIn(b'PRIVATE_FIXTURE', p.stdout+p.stderr)
+        return json.loads(p.stdout)
+
+    def invoke(self, *args, code=0, fail=0):
+        return self.run_cli(*self.args, '--runner', sys.executable, '--runner-arg=-I', '--runner-arg=-B',
+                            '--runner-arg', self.runner, '--runner-arg', self.log, '--runner-arg', fail,
+                            *args, code=code)
+
+    def sent(self):
+        return [[m['text'] for m in json.loads(l)['messages']] for l in self.log.read_text().splitlines()]
+
+    def test_no_effect_until_run_and_no_duplicate_after_resume(self):
+        for flags in [[], ['--dry-run']]:
+            plan = self.invoke(*flags)
+            self.assertTrue(plan['dry_run'])
+            self.assertEqual(plan['planned_calls'], 1)
+            self.assertFalse(self.log.exists() or self.state.exists())
+        r = self.invoke('--run')
+        self.assertEqual((r['model_calls'], r['candidates']), (1, 1))
+        self.assertNotIn('初始决定', str(r))
+        self.assertEqual(self.invoke('--run')['model_calls'], 0)
+        self.write(['初始决定','后续更正'])
+        self.invoke('--run')
+        self.assertEqual(self.sent(), [['初始决定'], ['后续更正']])
+        self.assertFalse((self.home/'.agents/memory').exists())
+
+    def test_half_open_and_delayed_old_event(self):
+        times = ['2026-12-18T23:59:59+08:00','2026-12-19T00:00:00+08:00','2026-12-20T00:00:00+08:00']
+        self.write(['周五','午夜','周日'], times)
+        self.invoke('--run','--since','2026-12-19','--until','2026-12-20','--timezone','+08:00')
+        self.assertEqual(self.sent(), [['午夜']])
+        self.invoke('--run')
+        self.write(['周五','午夜','周日','迟到'], times+['2026-12-15T13:00:00Z'])
+        self.invoke('--run')
+        self.assertEqual(self.sent(), [['午夜'],['周五','周日'],['迟到']])
+        self.assertEqual(self.invoke('--run','--recheck')['model_calls'], 0)
+
+    def test_recheck_detects_same_size_edits_and_does_not_repeat_empty(self):
+        self.write(['五月','忽略'])
+        self.invoke('--run')
+        mtime = self.input.stat().st_mtime_ns
+        self.write(['六月','忽略'])
+        os.utime(self.input, ns=(mtime,mtime))
+        self.invoke('--run','--recheck')
+        self.invoke('--run','--recheck')
+        self.assertEqual(self.sent(), [['五月','忽略'], ['六月']])
+
+    def test_call_limit_and_confirmation_after_runner_failure(self):
+        self.write(['甲'*550,'乙'*550])
+        opts=['--run','--budget','4096','--max-calls','1']
+        first=self.invoke(*opts,code=3)
+        self.assertEqual(first['status'],'partial')
+        self.assertEqual(len(self.sent()),1)
+        failed=self.invoke(*opts,fail=2,code=3)
+        self.assertIn('runner_failed',str(failed))
+        self.assertEqual(len(self.sent()),2)
+        self.invoke(*opts,code=3)
+        self.assertEqual(len(self.sent()),2)
+        self.invoke(*opts,'--retry-failed')
+        self.assertEqual([s[0][0] for s in self.sent()],['甲','乙','乙'])
+        self.assertEqual(self.invoke(*opts)['model_calls'],0)
+
+    def test_automatic_native_collection_does_not_invoke_model(self):
+        self.args[4]='memory'
+        self.input.write_text(json.dumps(dict(client='antigravity',id='note',role='topic',text='PRIVATE_FIXTURE'))+'\n')
+        d=self.invoke('--run')
+        self.assertEqual((d['native'],d['model_calls']),(1,0))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.invoke('--run')['native'],0)
+        self.input.write_text('')
+        d=self.invoke('--run')
+        self.assertEqual(d['missing'],1)
+        self.assertEqual(self.invoke('--run')['missing'],1)
+
+    def test_p1_single_pipe_and_prompt(self):
+        self.args=['p1','--input','-']
+        prompt=self.dir/'prompt.md'
+        prompt.write_text('优先找到下次操作的依据。',encoding='utf-8')
+        data=self.input.read_bytes()
+        a=self.run_cli(*self.args,'--prompt-file',prompt,'--dry-run',data=data)
+        self.assertEqual(a['planned_calls'],1)
+        self.assertFalse(self.log.exists())
+        result=self.run_cli(*self.args,'--prompt-file',prompt,'--runner',sys.executable,
+                            '--runner-arg',self.runner,'--runner-arg',self.log,'--runner-arg=0',
+                            '--revision',a['source_revision'],data=data)
+        self.assertEqual(result['candidates'][0]['quote'],'初始决定')
+        self.assertIn('优先找到下次操作的依据。',json.loads(self.log.read_text())['instruction'])
+        prompt.write_text('只选明确更正。',encoding='utf-8')
+        self.assertEqual(self.run_cli(*self.args,'--prompt-file',prompt,'--dry-run','--revision',
+                                     a['source_revision'],data=data,code=2)['error'],'source_changed')
+
+    def test_calendar_and_rolling_periods(self):
+        sys.path.insert(0, str(CLI.parent))
+        self.addCleanup(sys.path.remove, str(CLI.parent))
+        from collection import interval
+        from xmemory import parser
+        now = datetime(2026, 12, 20, 17, 30, tzinfo=timezone.utc)  # 当地周一凌晨
+        cases = [(['--yesterday'], '2026-12-19T16:00', '2026-12-20T16:00'),
+                 (['--last-week'], '2026-12-13T16:00', '2026-12-20T16:00'),
+                 (['--days', '7'], '2026-12-13T17:30', '2026-12-20T17:30')]
+        for flags, start, end in cases:
+            args = parser().parse_args(['collect', '--timezone', '+08:00', *flags])
+            self.assertEqual([v.isoformat()[:16] for v in interval(args, now)], [start, end])
+        self.assertEqual(self.invoke('--until', '2026-01-01', '--last-week', code=2)['error'], 'invalid_period')
+        self.write(['无时间'], [None])
+        self.assertEqual(self.invoke('--run', '--yesterday', code=3)['errors'], {'unknown_time': 1})
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.invoke('--run')['model_calls'], 1)
+
+    def test_native_agy_file_and_earlier_insertion(self):
+        transcript = self.home/'.gemini/antigravity-cli/brain'/THREAD/'.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True)
+        self.args = ['collect', '--client', 'antigravity', '--source', 'file', '--state-dir', self.state]
+        def update(indexes):
+            transcript.write_text(''.join(json.dumps(dict(
+                source='USER_EXPLICIT', type='USER_INPUT', step_index=i,
+                created_at=f'2026-10-01T01:00:0{i}Z', content=f'内容{i}'))+'\n' for i in indexes), encoding='utf-8')
+        update([2, 3])
+        self.assertIn('index_excluded', self.invoke('--run', code=3)['scopes'][0]['warnings'])
+        self.assertFalse(self.log.exists())
+        self.args.extend(['--session-root', transcript])
+        self.invoke('--run')
+        update([1, 2, 3])
+        self.invoke('--run')
+        self.assertEqual(self.sent(), [['内容2', '内容3'], ['内容1']])
+        stamp = transcript.stat().st_mtime_ns
+        raw = transcript.read_bytes()
+        transcript.write_bytes(raw.replace(b'\\u5185\\u5bb92', b'\\u5220\\u65392'))
+        os.utime(transcript, ns=(stamp, stamp))
+        self.assertEqual(self.invoke('--run')['model_calls'], 0)
+        self.assertEqual(self.invoke('--run', '--recheck')['model_calls'], 1)
+        self.assertEqual(self.sent()[-1], ['删改2'])
+
+    def test_codex_thread_eligibility_and_file_scope(self):
+        root = self.home / '.codex'
+        (root / 'sessions').mkdir(parents=True)
+        (root / 'archived_sessions').mkdir()
+        source = root / 'sessions' / ('rollout-' + THREAD + '.jsonl')
+        source.write_text('\n'.join(json.dumps(r) for r in [
+            dict(type='session_meta', payload=dict(id=THREAD, cwd=str(self.home))),
+            dict(type='response_item', timestamp='2026-10-01T00:00:00Z', payload=dict(
+                type='message', role='user', content=[dict(type='input_text', text='复查后发布')]))]), encoding='utf-8')
+        with closing(sqlite3.connect(root/'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, memory_mode TEXT, archived INTEGER)')
+            db.execute('INSERT INTO threads VALUES(?,?,?,0)', (THREAD, str(self.home), 'polluted'))
+        with closing(sqlite3.connect(root/'thread_history_1.sqlite')) as db, db:
+            db.execute('CREATE TABLE thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json)')
+        self.args = ['collect', '--client', 'codex', '--kind', 'sessions', '--with-state', '--state-dir', self.state]
+        self.assertEqual(self.invoke('--run', '--source', 'file', code=2)['error'], 'state_scope')
+        self.assertEqual(self.invoke('--run')['scopes'][0]['excluded'], 1)
+        self.assertFalse(self.log.exists())
+        with closing(sqlite3.connect(root/'state_5.sqlite')) as db, db:
+            db.execute("UPDATE threads SET memory_mode='enabled'")
+        self.invoke('--run')
+        self.assertEqual(self.sent(), [['复查后发布']])
+
+    def test_dual_antigravity_sources_use_verified_steps_only(self):
+        from tests.test_dual_sources import field, step
+        root = self.home / '.gemini/antigravity-cli'
+        transcript = root/'brain'/THREAD/'.system_generated/logs/transcript_full.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps(dict(source='USER_EXPLICIT', type='USER_INPUT', step_index=0,
+                                               created_at='2026-10-01T01:00:02Z', content='两处都有'))+'\n')
+        with closing(sqlite3.connect(root/'conversation_summaries.db')) as db, db:
+            db.executescript('CREATE TABLE conversation_summaries(conversation_id,title,workspace_uris,'
+                             'parent_conversation_id,last_modified_time,step_count);'
+                             'CREATE TABLE conversations_fts(conversation_id,chunk_index,user_body,agent_body,'
+                             'user_step_byte_offsets,agent_step_byte_offsets);')
+            db.execute('INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?)',
+                       (THREAD, 'demo', '[]', None, 1790818200, 2))
+            db.execute('INSERT INTO conversations_fts VALUES(?,0,?,?,?,?)',
+                       (THREAD, '两处都有\n只有索引', '', '[[0,0],[1,13]]', '[]'))
+        self.args = ['collect', '--client', 'antigravity', '--state-dir', self.state]
+        self.assertEqual(self.invoke('--run', code=3)['errors'], {'projection_only': 1})
+        self.assertEqual(self.sent(), [['两处都有']])
+        (root/'conversations').mkdir()
+        with closing(sqlite3.connect(root/'conversations'/(THREAD+'.db'))) as db, db:
+            db.executescript('CREATE TABLE trajectory_meta(cascade_id);'
+                             'CREATE TABLE steps(idx,step_type,status,step_format,step_payload);')
+            db.execute('INSERT INTO trajectory_meta VALUES(?)', (THREAD,))
+            for i, text in enumerate(('两处都有', '步骤库独有')):
+                payload = step(14, field(3, field(1, text)), status=5, stamp=1790816402+i)
+                db.execute('INSERT INTO steps VALUES(?,14,5,0,?)', (i, payload))
+        self.invoke('--run')
+        self.assertEqual(self.sent(), [['两处都有'], ['步骤库独有']])
+        self.assertEqual(self.invoke('--recheck', '--run')['model_calls'], 0)
+
+    def test_configured_native_and_overview_collect_into_private_batches(self):
+        self.home.rmdir()
+        runpy.run_path(str(ROOT / 'evals/v1.11.0/make_fixture.py'))['build'](self.home)
+        cfg = self.dir / 'config.json'
+        cfg.write_text(json.dumps(dict(collection=dict(clients=['codex'], overview=True, state_dir='private',
+                                                       run=True))), encoding='utf-8')
+        self.args = ['collect', '--config', cfg]
+        for flags in (['--dry-run'], ['--client', 'codex'], ['--recheck']):
+            info = self.run_cli(*self.args, *flags)
+            self.assertTrue(info['dry_run'])
+            self.assertFalse(self.state.exists())
+        result = self.run_cli(*self.args)
+        receipts = [json.loads(p.read_bytes()) for p in self.state.rglob('*.jsonl')]
+        self.assertEqual(sorted(r['kind'] for r in receipts), ['memory', 'overview'])
+        self.assertEqual(result['model_calls'], 0)
+        self.assertEqual(result['native'], sum(len(r['changes']) for r in receipts))
+        self.assertNotIn('节假日', str(receipts))
+        self.assertEqual(self.run_cli(*self.args)['native'], 0)
+        cfg.write_text('{"p1":{"api_key":"PRIVATE_FIXTURE"}}')
+        self.assertEqual(self.run_cli(*self.args, code=2)['error'], 'invalid_config')
+
+    def test_native_dates_do_not_acknowledge_other_copies_or_need_model_config(self):
+        self.home.rmdir()
+        runpy.run_path(str(ROOT / 'evals/v1.11.0/make_fixture.py'))['build'](self.home)
+        for path in (self.home/'.codex').rglob('*.md'):
+            os.utime(path, (1800000000, 1800000000))
+        self.args = ['collect', '--client', 'codex', '--with-state', '--provider', 'codex',
+                     '--state-dir', self.state, '--run', '--timezone', '+00:00']
+        october = ['--since', '2026-10-01', '--until', '2026-10-02']
+        self.assertEqual(self.run_cli(*self.args, *october)['native'], 2)
+        batch = json.loads(next(self.state.rglob('*.jsonl')).read_bytes())
+        self.assertTrue(all(r['backend'] == 'sqlite' for c in batch['changes'] for r in c['sources']))
+        self.assertEqual(self.run_cli(*self.args, *october)['native'], 0)
+        self.assertGreater(self.run_cli(*self.args)['native'], 0)
+        self.assertEqual(self.run_cli(*self.args)['native'], 0)
+
+    @unittest.skipIf(os.name == 'nt', '测试使用 Unix 文件锁与虚拟环境符号链接')
+    def test_overlap_blocked_and_venv_path_preserved(self):
+        import fcntl
+        self.state.mkdir()
+        with (self.state/'collect.lock').open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.invoke('--run', code=2)['error'], 'collection_busy')
+        self.assertFalse(self.log.exists())
+        sys.path.insert(0, str(CLI.parent))
+        self.addCleanup(sys.path.remove, str(CLI.parent))
+        from standalone import configure
+        from xmemory import parser
+        venv = self.dir / 'venv-python'
+        venv.symlink_to(sys.executable)
+        config = self.dir / 'config.json'
+        config.write_text(json.dumps(dict(p1=dict(provider='openai-compatible', provider_python=venv.name))))
+        args = parser().parse_args(['p1', '--config', str(config)])
+        configure(args)
+        self.assertEqual(args.provider_python, venv)
+
+    def test_progress_recovery_and_invalid_state(self):
+        self.invoke('--run')
+        state = next((self.state / 'state').glob('*.json'))
+        info = json.loads(state.read_bytes())
+        key = 'session:sample'
+        path = next(self.state.rglob('*.jsonl'))
+        record = json.loads(path.read_bytes())
+        info.update(done={}, pending={key: dict(batch=record['batch'], file=str(path.relative_to(self.state)),
+                                                tokens=info['fragments'].pop(key), done=None)})
+        state.write_text(json.dumps(info), encoding='utf-8')
+        self.assertEqual(self.invoke('--run')['model_calls'], 0)
+        self.assertFalse(json.loads(state.read_bytes())['pending'])
+        state.write_text('{"schema":"truncated"')
+        self.assertIn('invalid_state', self.invoke('--run', code=3)['errors'])
+        self.assertEqual(state.read_text(), '{"schema":"truncated"')
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_no_formal_writes_and_explicit_model_route(self):
+        library = self.home / '.agents/memory'
+        library.mkdir(parents=True)
+        self.assertEqual(self.invoke('--run', '--state-dir', library, code=2)['error'], 'output_scope')
+        self.assertEqual(self.run_cli('p1', '--input', self.input, '--output', library/'file', code=2)['error'],
+                         'output_scope')
+        self.assertFalse(list(library.iterdir()))
+        self.env.update(XMEMORY_MODEL='environment-model', XMEMORY_API='chat')
+        cfg = self.dir / 'config.json'
+        cfg.write_text(json.dumps(dict(p1=dict(provider='openai-compatible', model='saved-model', effort='high'),
+                                       limits=dict(max_calls=3))))
+        task = ['p1', '--input', self.input, '--config', cfg, '--dry-run']
+        self.assertEqual(self.run_cli(*task)['provider']['model'], 'environment-model')
+        route = self.run_cli(*task, '--model', 'argument-model')['provider']
+        self.assertEqual(route, dict(model='argument-model', effort='high', api='chat', source='openai-compatible'))
+        self.assertFalse((self.home / '.codex').exists())
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), 'TOML 需要 Python 3.11+')
+    def test_codex_default_and_standalone_toml(self):
+        cfg = self.home/'.codex/config.toml'
+        cfg.parent.mkdir()
+        cfg.write_text('model_provider="demo"\nmodel="configured-model"\nmodel_reasoning_effort="persistent"\n'
+                       '[model_providers.demo]\nwire_api="responses"\nenv_key="FIXTURE_KEY"\n', encoding='utf-8')
+        standalone = self.dir / 'p1.toml'
+        standalone.write_text('[p1]\nprovider="codex"\n[limits]\noutput_tokens=4096', encoding='utf-8')
+        task = ['p1', '--config', standalone, '--input', self.input, '--dry-run']
+        info = self.run_cli(*task)
+        self.assertEqual(info['provider'], dict(source='codex', api='responses', model='configured-model',
+                                                effort='persistent'))
+        self.assertEqual(info['limits']['output_tokens'], 4096)
+        self.assertEqual(self.run_cli(*task, '--effort', 'high')['provider']['effort'], 'high')

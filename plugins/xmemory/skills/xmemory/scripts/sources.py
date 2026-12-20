@@ -26,6 +26,9 @@ def reader_script(client, explicit=None):
     if explicit is None:
         # 同一发行包或同一市场的配套版本。不要按目录时间猜测最新版。
         locations = [skills]
+        standalone = Path(__file__).resolve().parent / 'readers'
+        if standalone.is_dir():
+            locations = [standalone]
         if skills.parent.name == 'xmemory' and skills.parent.parent.name == 'plugins':
             locations.append(skills.parent.parent / 'client-readers' / 'skills')
         plugin = skills.parent
@@ -196,6 +199,9 @@ def dialogue(args):
                 or not isinstance(row.get('text'), str) or row.get('truncated') is not False
                 or not row.get('record_ref') or not row.get('source_ref')):
             raise Failure('invalid_dialogue', '角色、记录范围或会话身份不完整，请核对原件')
+        if getattr(args, 'stream_input', False):
+            # 标准输入的临时文件名不属于来源身份。预览与执行需能校验同一份输入。
+            row['source_ref'] = 'stdin#' + row['record_ref']
     return report
 
 

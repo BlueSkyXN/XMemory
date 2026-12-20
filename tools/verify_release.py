@@ -184,6 +184,11 @@ def smoke(directory, xmemory, readers):
             delta = json.loads(run(*compare, '--baseline', prior, '--only-changes'))
             require(not delta['changes'] and delta['counts'] == {'no_activity_signal': 1},
                     '解包后的同源复核误报会话变化')
+            for command in ('p1', 'collect'):
+                result = json.loads(run(cli, command, '--client', 'antigravity', '--input', transcript,
+                                        '--dry-run', *args))
+                require(result['model_calls'] == 0 and result['planned_calls'] == 1 and '只限月末' not in str(result),
+                        '解包后的 P1 或增量采集预览失败')
             call = [cli, 'extract', '--client', 'antigravity', '--input', transcript, '--session', 'demo',
                     '--mode', 'agent', *args]
             evidence = json.loads(run(*call))

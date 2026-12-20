@@ -9,6 +9,7 @@
 | `plugins/xmemory/skills/` | 三个正式技能、模板、参考与只读 status |
 | `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点和 Markdown 分析、`sections.py` 只读章节及分页、`sources.py` 取材、`changes.py` 比较清单、`overview.py` 识别整合记忆与活动线索、`extraction.py` 会话分段与引用校验 |
 | `tools/xmemory_openai.py` | 可选的独立 SDK 适配器，由明确的供应商指令调用 |
+| `tools/build_standalone.py` | 将相同的 CLI 与六端读取器组装到独立目录。`standalone.py` 处理输入和配置，`collection.py` 执行一轮采集，`progress.py` 管理私有进度 |
 | `tools/client_readers/` | 六端读取器公共维护源及两份输出契约 |
 | `plugins/client-readers/skills/read-*/scripts/` | 同步生成的包装脚本与运行时副本 |
 | `plugins/client-readers/skills/read-*/references/` | 每端布局说明，以及同步生成的公共输出契约 |
@@ -91,7 +92,14 @@ python3 -B tools/verify_release.py dist/release-check
 
 构建还生成各包外部 `.zip.sha256` 与内部 `SHA256SUMS`。归档文件名来自插件清单版本；写入 ZIP 使用固定时间与权限，便于比较相同载荷的构建结果。构建拒绝覆盖已有归档。
 
-仅构建读取器时：
+独立脚本在源码仓库中单独构建，保留现有发行附件清单。测试将输出目录移动到独立位置，用合成输入运行，检查调用上限、增量、日期、失败续跑和正式库隔离。使用方式见[脚本采集说明](../plugins/xmemory/skills/xmemory/references/collection.md)。
+
+```bash
+python3 -B tools/build_standalone.py --output dist/xmem-cli
+python3 -B -m unittest tests.test_collection tests.test_package tests.test_xmemory_provider -v
+```
+
+仅构建读取器时
 
 ```bash
 python3 -B tools/build_client_readers.py --output dist/readers-check
