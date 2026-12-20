@@ -41,15 +41,19 @@ def provider():
     url = entry.get('base_url')
     if not isinstance(url, str):
         raise ValueError('missing_url')
-    route = urlsplit(url)
-    local = route.hostname in ('localhost', '127.0.0.1', '::1')
-    if (not route.hostname or route.username or route.password or route.query or route.fragment or
-            not (route.scheme == 'https' or (local and route.scheme == 'http'))):
-        raise ValueError('invalid_url')
     if any(entry.get(k) for k in ('http_headers', 'env_http_headers', 'query_params', 'auth')):
         raise ValueError('unsupported_provider_options')
     name = entry.get('env_key')
     key = os.environ.get(name) if name else entry.get('experimental_bearer_token')
+    return credentials(url, key)
+
+
+def credentials(url, key):
+    route = urlsplit(url or '')
+    local = route.hostname in ('localhost', '127.0.0.1', '::1')
+    if (not route.hostname or route.username or route.password or route.query or route.fragment or
+            not (route.scheme == 'https' or (local and route.scheme == 'http'))):
+        raise ValueError('invalid_url')
     if not isinstance(key, str) or not key.strip():
         raise ValueError('missing_provider_key')
     return url, key
@@ -81,7 +85,7 @@ def invoke(client, task, args):
         response = client.responses.create(
             model=args.model, instructions=system, input=content,
             # 一些兼容渠道拒绝 Responses 的结构化输出选项。两种协议共用本地候选校验。
-            reasoning={'effort': args.effort},
+            **({'reasoning': {'effort': args.effort}} if args.effort else {}),
             max_output_tokens=args.output_tokens, store=False)
         if response.status != 'completed':
             details = getattr(response, 'incomplete_details', None)
@@ -90,7 +94,7 @@ def invoke(client, task, args):
     else:
         response = client.chat.completions.create(
             model=args.model, messages=[{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
-            reasoning_effort=args.effort, response_format={'type': 'json_object'},
+            **({'reasoning_effort': args.effort} if args.effort else {}), response_format={'type': 'json_object'},
             max_completion_tokens=args.output_tokens, store=False)
         choice = response.choices[0]
         if choice.finish_reason != 'stop':
@@ -107,8 +111,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--check', action='store_true', help='仅核对本机环境和渠道，不验证远端可用性')
     parser.add_argument('--model', required=True)
+    parser.add_argument('--provider', choices=('codex', 'openai-compatible'), default='codex')
     parser.add_argument('--api', choices=('responses', 'chat'), required=True)
-    parser.add_argument('--effort', choices=('low', 'medium', 'high'), required=True)
+    parser.add_argument('--effort')
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--output-tokens', type=int, default=12288)
     args = parser.parse_args()
@@ -116,7 +121,10 @@ def main():
         return 12
     logging.disable(logging.CRITICAL)
     try:
-        url, key = provider()
+        if args.provider == 'codex':
+            url, key = provider()
+        else:
+            url, key = credentials(os.environ.get('XMEMORY_BASE_URL'), os.environ.get('XMEMORY_API_KEY'))
         from openai import OpenAI, DefaultHttpxClient
     except ImportError:
         return 10

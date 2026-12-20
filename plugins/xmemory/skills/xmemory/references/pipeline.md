@@ -4,6 +4,8 @@
 
 ## 选择入口
 
+直接接脚本时用 [p1 或 collect](collection.md)。`p1` 只处理指定会话，`collect` 按私有进度采集多端变化，可由外部程序定时触发。两者共用下文的分段与引用校验规则。
+
 [CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.9.0 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
 
 - **比较**。补充上次以来的变化时，先用 [changes](changes.md) 找到需要复核的来源。只有活动线索时先确认提问和回复。
@@ -47,7 +49,7 @@ agy 的文件和逐会话 SQLite 可互补。出现封装不完整或缺少早�
 
 `--runner EXECUTABLE` 可指定可信程序，重复 `--runner-arg=值` 传参数。命令行不传会话或密钥。程序从标准输入读一个 UTF-8 JSON 请求，向标准输出写一个 JSON 对象。一次调用计的是一次启动，第三方程序内部网络请求、日志、工具权限和数据去向由其实现决定。
 
-完整包与 XMemory 独立包的 `tools/xmemory_openai.py` 是可选适配器，需要单独可用的 Python 3.11+ 与官方 OpenAI Python SDK。它只取当前 Codex 配置中自定义供应商的地址与已有认证，禁止自动改道和重试。只使用用户授权的渠道。随包解压时可自动定位，宿主仅安装插件时用 `--provider-script` 指定该文件。默认选择当前解释器，可显式用 `--provider-python`。配置和 SDK 不满足时保留 Agent 路径，不代装依赖或修改配置。
+完整包与 XMemory 独立包的 `tools/xmemory_openai.py` 是可选适配器，需要单独可用的 Python 3.11+ 与官方 OpenAI Python SDK。只使用用户授权的渠道，禁止自动改道和重试。随包解压时可自动定位，宿主仅安装插件时用 `--provider-script` 指定该文件。默认选择当前解释器，可显式用 `--provider-python`。配置和 SDK 不满足时保留 Agent 路径，不代装依赖或修改配置。
 
 ```bash
 python3 -B "$xm" extract --client antigravity --session ID --mode single --provider codex --api responses --model MODEL --effort high --dry-run
@@ -55,7 +57,9 @@ python3 -B "$xm" extract --client antigravity --session ID --mode single --provi
 
 `--api chat` 使用 Chat Completions。去掉预览参数才会向所选供应商发送预检后正文，可能计费。模型只收到正文、角色、片段编号、提取指令及必要的结构标记。文件定位信息留在本机，正文仍可能包含私有信息。开关、模型、推理强度、可用额度和数据范围须符合本次授权。请求不带工具，关闭 SDK 自动重试，要求服务端不保存响应。服务商侧实际保存和计费以该服务商为准。
 
-适配器只读取 `CODEX_HOME/config.toml` 或默认的 `~/.codex/config.toml`，使用顶层 `model_provider` 指向的自定义渠道。支持 HTTPS 或本机回环 HTTP，以及 `env_key` 或已有的 `experimental_bearer_token`。需要额外头、查询参数、交互登录、命名配置或宿主临时覆盖时，请用已确认的 `--runner` 或让 Agent 提取。用适配器的 `--check` 配合相同的 `--api`、`--model` 和 `--effort` 可在不请求模型时检查本机配置和 SDK。
+`--provider codex` 读取 `CODEX_HOME/config.toml` 或默认的 `~/.codex/config.toml`，使用顶层 `model_provider` 指向的自定义渠道。省略模型、强度或协议时从该配置补齐，认证使用 `env_key` 或已有的 `experimental_bearer_token`。`--provider openai-compatible` 另用 `XMEMORY_BASE_URL` 和 `XMEMORY_API_KEY`。两者支持 HTTPS 或本机回环 HTTP。需要额外头、查询参数、交互登录、命名配置或宿主临时覆盖时，请用已确认的 `--runner` 或让 Agent 提取。用适配器的 `--check` 配合相同的渠道、协议、模型和强度可在不请求模型时检查本机配置和 SDK。
+
+`--prompt-file` 可替换提取重点，输出结构、作者类别和引文要求保持不变。调整提示词后重新预览，沿用新修订号。
 
 先拿一个短任务核实输入范围、实际时长和输出用量，再决定长任务的分段。高推理模式可能主要消耗推理额度。若渠道允许，可组合 `--context-tokens 131072 --budget 48000 --output-tokens 32768 --timeout 600`。超限后由使用者在该渠道支持的范围内重选预算，脚本不会自动调高预算或重发。
 

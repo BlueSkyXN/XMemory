@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from urllib.parse import unquote
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from check_package import SKILLS, SKILL_DIRS, check  # noqa: E402
 from build_release import build  # noqa: E402
+import build_standalone  # noqa: E402
 
 PLUGIN = ROOT / "plugins" / "xmemory"
 SKILL = PLUGIN / "skills" / "xmemory"
@@ -28,13 +31,36 @@ def copy_repo(root: Path):
 
 
 class PackageTests(unittest.TestCase):
+    def test_standalone_moves_without_skills_or_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            folder = base / 'standalone'
+            build_standalone.build(folder)
+            with self.assertRaises(FileExistsError):
+                build_standalone.build(folder)
+            folder = folder.rename(base / 'portable cli')
+            self.assertFalse(list(folder.rglob('SKILL.md')))
+            self.assertEqual(len(list(folder.rglob('read.py'))), 6)
+            self.assertTrue((folder/'README.md').is_file())
+            self.assertTrue((folder/'xmemory_openai.py').is_file())
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('CODEX_', 'XMEMORY_'))}
+            env.update(HOME=str(base), USERPROFILE=str(base))
+            raw = json.dumps(dict(client='claude', session_id='demo', seq=1, role='user',
+                                  kind='message', id='row', text='只保留明确决定')).encode()
+            p = subprocess.run([sys.executable, '-I', '-B', str(folder/'xmem'), 'p1', '--input', '-', '--dry-run'],
+                               cwd=base, input=raw, env=env, capture_output=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(json.loads(p.stdout)['planned_calls'], 1)
+            self.assertFalse((base/'.agents').exists())
+
     def test_package_contract(self):
         self.assertEqual(check(), [])
 
     def test_runtime_code_only_in_skill_scripts(self):
         code = {p.relative_to(PLUGIN).as_posix() for p in PLUGIN.rglob("*") if p.suffix in {".py", ".js", ".sh"}}
         self.assertEqual(code, {f"skills/xmemory/scripts/{name}.py" for name in
-                                ("xmemory", "status", "sections", "sources", "extraction", "changes", "overview")})
+                                ("xmemory", "status", "sections", "sources", "extraction", "changes", "overview",
+                                 "standalone", "collection", "progress")})
         for name in ("hooks", "commands", "node_modules"):
             self.assertFalse((PLUGIN / name).exists())
 
@@ -135,7 +161,7 @@ class PackageTests(unittest.TestCase):
             skills = base / "extracted" / archive_path.stem / "skills"
             self.assertEqual({p.name for p in skills.iterdir()}, SKILL_DIRS)
             for name in ("xmemory.py", "status.py", "sections.py", "sources.py", "extraction.py", "changes.py",
-                         "overview.py"):
+                         "overview.py", "standalone.py", "collection.py", "progress.py"):
                 self.assertTrue((skills / "xmemory" / "scripts" / name).is_file(), name)
             self.assertEqual({p.relative_to(skills).parts[0] for p in skills.rglob("*.py")}, {"xmemory"})
             skill = skills

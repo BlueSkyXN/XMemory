@@ -4,6 +4,14 @@
 
 本分支为 XMemory 1.17.0 / Client Readers 0.9.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
 
+## 独立采集脚本的本地验证（未发布）
+
+[脚本采集](../plugins/xmemory/skills/xmemory/references/collection.md)在隔离用户目录和合成数据下验证。把便携目录移动到无 Skill 的位置后，六种客户端的 Reader JSONL 均可提取，重复运行的模型调用数均为零。1,000 条原生材料合成一批复核清单，两轮都没有调用模型。测试覆盖相邻日期、迟到消息、同长度且修改时间不变的编辑、跨日的同线程多份来源、重复触发、失败续跑和写入边界。
+
+独立 Python 环境中的官方 SDK 向本机回环服务发出四次请求，覆盖 Chat Completions、Responses、配置继承、模型和强度覆盖及自定义提示词。修正了跟随解释器符号链接导致虚拟环境失效的问题。真实模型的提取质量、实际费用、生产库耗时和系统定时任务尚未验证。
+
+本机 Python 3.11 全量 463 项通过。Python 3.9 运行时通过 421 项，跳过一个需要 Python 3.11 的 TOML 用例。三个归档的内容、校验值、解包入口及 136 项读取器回归通过。各套件有重叠。
+
 ## 1.17.0 与 Client Readers 0.9.0
 
 [跨轮维护演练](../evals/continuity/README.md#维护线程持续出现时)在隔离用户目录里复现了三处问题。修复前，只写在 rollout 文件名里的线程 ID 被漏掉，章节外定义的笔记链接返回零命中且未报缺口，维护转述又让已核对的独立变化在每轮重复出现。

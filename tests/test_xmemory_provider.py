@@ -79,6 +79,19 @@ class ProviderTests(unittest.TestCase):
         self.client.responses.create.assert_called_once()
         self.client.chat.completions.create.assert_not_called()
 
+    def test_optional_effort_and_independent_provider(self):
+        self.args.effort = None
+        self.client.responses.create.return_value = SimpleNamespace(status='completed', output_text=self.answer)
+        provider.invoke(self.client, TASK, self.args)
+        self.assertNotIn('reasoning', self.client.responses.create.call_args.kwargs)
+        argv = ['adapter', '--check', '--model', 'example', '--provider', 'openai-compatible', '--api', 'chat']
+        with patch.object(sys, 'argv', argv), patch.object(provider, 'provider', side_effect=AssertionError):
+            self.assertEqual(provider.main(), 11)
+            with patch.dict(os.environ, XMEMORY_API_KEY='fixture', XMEMORY_BASE_URL='https://example.invalid/v1'), \
+                    patch.dict(sys.modules, {'openai': MagicMock()}), redirect_stdout(io.StringIO()) as result:
+                self.assertEqual(provider.main(), 0)
+                self.assertEqual(json.loads(result.getvalue())['requests'], 0)
+
     def test_chat_one_request_no_store_no_tools(self):
         self.args.api = 'chat'
         msg = SimpleNamespace(content=self.answer)
