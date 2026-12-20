@@ -1,8 +1,10 @@
 # Client Readers 验证记录
 
-Client Readers **0.8.0** 对应 XMemory 1.14.0。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
+Client Readers **0.9.0** 对应 XMemory 1.17.0。文件优先与原地读事务的合成回归随源码运行。0.3.0 随 XMemory v1.8.2 加入 Antigravity CLI 支持，0.2.1 随 XMemory v1.6.1 首发。[0.4.1 发行包](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.9.1) · [读取器指南](../README.md)
 
 ## 验证范围速查
+
+0.9.0 使用合成文件核对 Codex 的维护线程标记。用例覆盖独立 ID、普通和压缩的 rollout 文件名、逻辑线程与物理分段的区分，以及相似 ID 不被误判。扫描期间新增或改动所选角色的文件会提示重新核对，其他角色的变化不影响本轮。
 
 0.8.0 覆盖同一摘要在文件与 SQLite 之间的正文比较、原始字节与正文校验值分离、线程项目或资格变化、工作区发现范围，以及单次会话清单的分页和空页。会话活动只能提示复核方向。
 

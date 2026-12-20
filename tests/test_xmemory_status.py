@@ -124,6 +124,85 @@ class StatusTests(unittest.TestCase):
         self.assertNotIn('South', listing['text'])
         self.assertEqual(snapshot(self.root), before)
 
+    def test_find_hidden_decision_under_selected_topic(self):
+        self.write('MEMORY.md', '# 规则\n## 北港\n本地工具见[历史](notes/a.md)\n[同一份](notes/a.md)\n'
+                   '## 南港\nMP-17 [南港](notes/b.md)\n')
+        self.write('notes/a.md', '# 日志\n## 镜像选择\nMP-17 保留本地工具，取消官方 CDN。\n[转述](b.md)')
+        self.write('notes/b.md', '# 其他项目\nMP-17 另有规则。')
+        before = snapshot(self.root)
+        args = ['read', '--root', self.root, '--section', '北港', '--find', 'mp17', '--find', '官方CDN']
+        self.assertEqual(self.cli(*args)['matches'], 0)
+        result = self.cli(*args, '--include-notes')
+        self.assertEqual(result['matches'], 1)
+        self.assertTrue(result['scan_complete'])
+        self.assertEqual(result['text'], 'notes/a.md\t2\t3\t镜像选择\n')
+        follow = self.cli('read', '--root', self.root, '--file', 'notes/a.md', '--line', 2)
+        self.assertIn('MP-17 保留本地工具', follow['text'])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_find_limits_anchors_flags_missing_material_and_binds_pages(self):
+        self.write('topics/ports.md', '# 设置\n## 北港\n[依据](../notes/a.md#北港)\n'
+                   '[未定](../notes/missing.md)\n[外部](../../other.md)\n'
+                   '~~~\n[样例](../notes/example.md)\n~~~\n')
+        note = self.write('notes/a.md', '# 记录\n## 北港\nMP-17 可用\nMP-18 待核\n## 南港\nMP-19 生效\n')
+        self.write('notes/example.md', '# 样例\nMP-20')
+        args = ['read', '--root', self.root, '--file', 'topics/ports.md', '--line', 2,
+                '--find', 'MP', '--include-notes']
+        result = self.cli(*args)
+        self.assertFalse(result['scan_complete'])
+        self.assertEqual(result['gaps'], [{'file': 'notes/missing.md', 'reason': 'unavailable_file'}])
+        self.assertEqual(result['matches'], 2)
+        self.assertNotIn('南港', str(result))
+        self.assertNotIn('example', str(result))
+        page = self.cli(*args, '--max-bytes', 9)
+        note.write_bytes(note.read_bytes().replace(b'MP-17', b'MP-23'))
+        self.assertEqual(self.cli(*args, '--offset', page['next_offset'], '--revision', page['source_revision'],
+                                  code=2)['error'], 'revision_changed')
+        for extra in (['--include-notes'], ['--find', 'mirror', '--include-notes'],
+                      ['--find', 'mp', '--outline'], ['--find', 'mp', '--compact']):
+            self.assertEqual(self.cli('read', '--root', self.root, *extra, code=2)['error'], 'find_scope')
+
+    def test_find_resolves_document_references_without_following_sibling_links(self):
+        self.write('MEMORY.md', '[first]: notes/a.md#约定\n## Maple\n[依据][Detail] [first][] [last]\n'
+                   '\x60[示范][demo]\x60\n~~~\n[detail]: notes/other.md\n[示范][demo]\n~~~\n'
+                   '## Cedar\n[无关][other]\n\n[detail]: notes/b.md\n[last]: notes/c.md\n'
+                   '[first]: notes/other.md\n[other]: notes/other.md\n')
+        self.write('notes/a.md', '## 约定\nMP-17\n## 其他\nMP-17\n')
+        self.write('notes/b.md', 'MP-17\n')
+        self.write('notes/c.md', 'MP-17\n')
+        self.write('notes/other.md', '~~~\nMP-17\n')
+        args = ['read', '--root', self.root, '--find', 'MP17', '--include-notes']
+        result = self.cli(*args, '--section', 'Maple')
+        self.assertEqual(result['text'], 'notes/b.md\t0\t1\t\nnotes/a.md\t1\t2\t约定\nnotes/c.md\t0\t1\t\n')
+        self.assertTrue(result['scan_complete'])
+        self.assertEqual(self.cli(*args, '--line', 2)['text'], result['text'])
+        self.write('notes/b.md', '已更正\n')
+        self.assertEqual(self.cli(*args, '--section', 'Maple', '--revision', result['source_revision'],
+                                  code=2)['error'], 'revision_changed')
+
+    def test_find_unresolved_explicit_reference_is_a_gap(self):
+        self.write('MEMORY.md', '## Maple\n[依据][missing] [Task 1]\n## Cedar\n[其他][unrelated]\n')
+        result = self.cli('read', '--root', self.root, '--section', 'Maple', '--find', 'MP17', '--include-notes')
+        self.assertFalse(result['scan_complete'])
+        self.assertEqual(result['gaps'], [dict(file='MEMORY.md', reason='unresolved_reference')])
+        self.assertFalse(result['matches'])
+
+    def test_find_never_follows_symlinks_or_incomplete_fences(self):
+        self.write('MEMORY.md', '## 北港\n[a](notes/a.md)\n')
+        note = self.write('notes/a.md', '# 北港\n~~~\n## 南港\nMP-19')
+        args = ['read', '--root', self.root, '--section', '北港', '--find', 'MP', '--include-notes']
+        result = self.cli(*args)
+        self.assertEqual(result['matches'], 0)
+        self.assertEqual(result['gaps'][0]['reason'], 'unclosed_fence')
+        self.assertEqual(self.cli('read', '--file', 'notes/a.md', '--root', self.root, '--line', 1,
+                                  code=2)['error'], 'unclosed_fence')
+        if os.name != 'nt':
+            note.unlink()
+            note.symlink_to(self.write('notes/b.md', '## 其他\nMP 另案'))
+            result = self.cli(*args)
+            self.assertEqual(result['matches'], 0)
+            self.assertEqual(result['gaps'][0]['reason'], 'unavailable_file')
+
     def test_disambiguation_returns_no_neighboring_prose(self):
         self.write('topics/scope.md', '## 甲\n### 日报\n一号\n## 乙\n### 日报\n二号')
         args = ('read', '--root', self.root, '--file', 'topics/scope.md')

@@ -1,6 +1,6 @@
 # 安装与首次使用
 
-XMemory 1.16.0 提供三个 Skill。基本使用需要宿主能够发现技能、读取和编辑文本文件，并定位当前用户 home。普通 Markdown 任务不需要 Python。
+XMemory 1.17.0 提供三个 Skill。基本使用需要宿主能够发现技能、读取和编辑文本文件，并定位当前用户 home。普通 Markdown 任务不需要 Python。
 
 ## 安装方式
 
@@ -20,6 +20,6 @@ XMemory 1.16.0 提供三个 Skill。基本使用需要宿主能够发现技能�
 
 ## 读取外部来源与可选检查
 
-从客户端取原生记忆正文时，另装所需的 Client Readers 0.8.0 和 Python 3.9+。缺少兼容读取器时保留来源缺口，本库 Markdown、当前上下文和用户提供的已脱敏材料仍可用。
+从客户端取原生记忆正文时，另装所需的 Client Readers 0.9.0 和 Python 3.9+。缺少兼容读取器时保留来源缺口，本库 Markdown、当前上下文和用户提供的已脱敏材料仍可用。
 
 Python 3.9+ 可运行 [只读检查](../skills/xmemory/references/status.md)。`status` 只检查当前库。[复用与单次提取](../skills/xmemory/references/pipeline.md)走独立命令，默认不联网，不写记忆。仅显式指定的外部命令或适配器可能向模型发送正文。定时、后台、异步发起由外部宿主安排，多写入任务顺序执行。

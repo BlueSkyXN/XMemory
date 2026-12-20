@@ -104,10 +104,18 @@ def smoke(directory, xmemory, readers):
         home = base / "home"
         memory = home / ".agents/memory"
         memory.mkdir(parents=True)
-        (memory / "MEMORY.md").write_text("# Sample\n## Maple\n仅限月末。\n## Cedar\n其他条件。\n", encoding="utf-8")
+        (memory / "MEMORY.md").write_text("# Sample\n## Maple\n仅限月末。\n[依据][detail]\n"
+                                          "## Cedar\n其他条件。\n\n[detail]: notes/maple.md\n", encoding="utf-8")
+        (memory / 'notes').mkdir()
+        (memory / 'notes/maple.md').write_text('# 约定\n## 镜像\nMP-17 保留本地工具。\n', encoding='utf-8')
         (memory / "memory_summary.md").write_text("[Sample](MEMORY.md)\n## 待处理\n先等回执。\n", encoding="utf-8")
-        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
-        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()}
+        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / '.codex'),
+                   CODEX_THREAD_ID='fixture-maintenance')
+
+        def snapshot():
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.rglob('*.md')}
+
+        before = snapshot()
 
         def run(*args, stdin=None):
             return subprocess.check_output([sys.executable, "-I", "-B", *args], cwd=home, env=env,
@@ -119,16 +127,47 @@ def smoke(directory, xmemory, readers):
             require("未发现内部文件结构问题" in report, "打包后的 status 未通过")
             require('先等回执。' in json.loads(run(cli, 'read', '--compact'))['text'], '精简入口遗漏待处理提示')
             page = json.loads(run(cli, 'read', '--section', 'Maple'))
-            require(page['text'].splitlines() == ['## Maple', '仅限月末。'] and page['next_offset'] is None,
+            require(page['text'].splitlines() == ['## Maple', '仅限月末。', '[依据][detail]']
+                    and page['next_offset'] is None,
                     '解包后读取主记忆的范围错误')
-        require(before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()},
-                "只读检查或分段读取改动了隔离记忆库")
+            hits = json.loads(run(cli, 'read', '--section', 'Maple', '--find', 'MP17', '--include-notes'))
+            require(hits['scan_complete'] and hits['text'] == 'notes/maple.md\t2\t3\t镜像\n',
+                    '解包后无法按编号找到关联笔记')
+        require(before == snapshot(), "只读检查或分段读取改动了隔离记忆库")
         for package in (full / "plugins/client-readers", cr):
             for client, skill in READER_SKILLS.items():
                 result = json.loads(run(package / "skills" / skill / "scripts/read.py", "memory", "files", "--format", "jsonl"))
                 require(result["client"] == client and result["items"] == [], f"请检查打包后的 {skill} 入口")
 
-        # 完整市场包按相对位置发现读取器，两个独立包按明确路径协作。只用虚构问答。
+        # 完整市场包按相对位置发现读取器，两个独立包按明确路径协作。
+        native = home / '.codex/memories/MEMORY.md'
+        native.parent.mkdir(parents=True, exist_ok=True)
+        for package, args in [(full / 'plugins/xmemory', []), (xm, ['--reader', cr / 'skills/read-codex/scripts/read.py'])]:
+            cli = package / 'skills/xmemory/scripts/xmemory.py'
+            compare = [cli, 'changes', '--client', 'codex', '--kind', 'overview', '--version', 'v1', *args]
+            native.write_text('# Task Group: Cedar\n南港\n', encoding='utf-8')
+            prior = home / 'overview.json'
+            prior.write_text(run(*compare), encoding='utf-8')
+            with native.open('a', encoding='utf-8') as f:
+                f.write('# Task Group: Maple\n北港待核\n')
+                f.write('# 维护\nrollout-2026-04-05T08-00-00-00000000-0000-4000-8000-000000000013.jsonl.zst\n')
+            mark = ['--maintenance-thread', '00000000-0000-4000-8000-000000000013']
+            delta = json.loads(run(*compare, '--baseline', prior, '--only-changes', *mark))
+            require(delta['counts'] == {'new': 1, 'unchanged': 1} and delta['review_only']
+                    and delta['excluded'] == 1 and not delta['scan_complete'],
+                    '解包后整合记忆定位错误')
+            row = delta['changes'][0]['sources'][0]
+            part = json.loads(run(cli, 'reuse', '--client', 'codex', '--path', row['ref'],
+                                  '--from-change', row['digest'], *mark, *args))
+            require(part['review_only'] and part['documents'][0]['text'] == '# Task Group: Maple\n北港待核',
+                    '解包后读取的任务组范围错误')
+            saved = home / 'checkpoint.json'
+            saved.write_text(run(*compare, '--baseline', prior, *mark, '--revision', delta['revision'],
+                                 '--reviewed', delta['changes'][0]['id']), encoding='utf-8')
+            retry = json.loads(run(*compare, '--baseline', saved))
+            require(not retry['scan_complete'] and retry['excluded'] == 1 and not retry['changes']
+                    and retry['counts'] == {'unchanged': 2}, '解包后部分基线漏记缺口或重复报告已核对的组')
+
         transcript = home / 'audit.jsonl'
         transcript.write_text(json.dumps(dict(client='antigravity', session_id='demo', id='q1', seq=1,
                                               role='user', kind='message', text='只限月末')) + '\n', encoding='utf-8')
@@ -153,8 +192,7 @@ def smoke(directory, xmemory, readers):
             checked = json.loads(run(*call, '--answer-stdin', stdin=json.dumps(answer)))
             require(checked['candidates'][0]['quote'] == '只限月末' and checked['model_calls'] == 0,
                     '解包后的 CLI 取材或出处复核失败')
-        require(before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in memory.iterdir()},
-                '提取命令修改了正式内容')
+        require(before == snapshot(), '提取命令修改了隔离记忆库')
 
         # 六份运行时已逐字节核对。先导入解压包，再复用已有的范围、分页、WAL 用例。
         scripts = cr / "skills/read-zcode/scripts"

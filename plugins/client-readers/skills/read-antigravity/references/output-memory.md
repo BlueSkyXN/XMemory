@@ -44,6 +44,8 @@ read.py memory jobs --version v2 [--thread ID]
 
 ## 比较不同时间的原生记忆
 
+Codex 文件核查会在读取前后比较所选版本和文件角色的成员与修订，包括整合记忆和活动摘要。指定角色时，其他角色的内容变化不会使该次检查失效。`memory check --source file --fingerprints` 可重复加 `--mark-thread ID`，预检后的正文完整提及任一给定线程标识时返回 `mentions_thread=true`。也识别 `rollout-…-线程UUID[_分段UUID].jsonl[.zst]` 文件名，只取逻辑线程 ID。此标记仅用于复核来源，不表明作者或记忆资格。
+
 使用 `memory check --fingerprints --format jsonl` 核对选中材料。可用 `--role` 缩小范围。预检成功后，每项的 `sha256` 对应完整原始字节，`content_sha256` 用于比较正文。Codex 文件摘要仅在能识别文件头、分隔行和末尾换行时去除封装，与同线程同版本的 SQL 摘要比较。其他正文沿用原始校验值。缺少正文、封装无法确认或隔离时保留缺口，不把空值当作相等。默认的 check 和 files 行为不变。
 
 该选项不返回正文，不能同时使用 `--summary` 或 `--include-text`。检查 `coverage.fingerprints`、`scan_complete`、`privacy` 和末页。若显式指定 Codex `--with-state`，只查询线程 ID、工作区及记忆资格，在前后两次短事务中复核这些字段。与归属无关的活动时间刷新不影响本次核对。记忆文件和提取库仍检查读取期间的变化。
@@ -68,7 +70,7 @@ read.py memory jobs --version v2 [--thread ID]
 
 ## 单文件上限与本地预检
 
-- Client Readers 0.8.0 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
+- Client Readers 0.9.0 对记忆正文按原始字节限制为每文件 8 MiB。清单仍列出大文件。超过上限时返回 `memory_file_too_large`、大小、上限和经遮蔽的来源定位。点读保留该项但没有 `text`，检索或编目报告覆盖缺口，其他可读文件继续。调整 `--max-chars` 只改变输出分页。
 - 生成章节、检索、分页前，统一遮蔽密码、口令、密钥、令牌等已知中英文赋值和常见凭据，内联图片、音频数据 URL 替换为 `[媒体已省略]`。结构化敏感字段的值整体遮蔽，包括嵌套值。路径、标题和告警同样检查。已遮蔽的定位字段不可当作原路径使用。
 - `秘钥`、`私钥`、`secret`、`client_secret`、`private_key` 等赋值也会遮蔽。YAML 缩进的块值按整体处理。普通资源定位字段 `token` 保留，已知凭据格式仍会遮蔽。仅提及媒体类型或省略号示例的文字保留。
 

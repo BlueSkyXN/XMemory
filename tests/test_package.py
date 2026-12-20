@@ -34,7 +34,7 @@ class PackageTests(unittest.TestCase):
     def test_runtime_code_only_in_skill_scripts(self):
         code = {p.relative_to(PLUGIN).as_posix() for p in PLUGIN.rglob("*") if p.suffix in {".py", ".js", ".sh"}}
         self.assertEqual(code, {f"skills/xmemory/scripts/{name}.py" for name in
-                                ("xmemory", "status", "sections", "sources", "extraction", "changes")})
+                                ("xmemory", "status", "sections", "sources", "extraction", "changes", "overview")})
         for name in ("hooks", "commands", "node_modules"):
             self.assertFalse((PLUGIN / name).exists())
 
@@ -134,7 +134,8 @@ class PackageTests(unittest.TestCase):
                 archive.extractall(base / "extracted")
             skills = base / "extracted" / archive_path.stem / "skills"
             self.assertEqual({p.name for p in skills.iterdir()}, SKILL_DIRS)
-            for name in ("xmemory.py", "status.py", "sections.py", "sources.py", "extraction.py", "changes.py"):
+            for name in ("xmemory.py", "status.py", "sections.py", "sources.py", "extraction.py", "changes.py",
+                         "overview.py"):
                 self.assertTrue((skills / "xmemory" / "scripts" / name).is_file(), name)
             self.assertEqual({p.relative_to(skills).parts[0] for p in skills.rglob("*.py")}, {"xmemory"})
             skill = skills

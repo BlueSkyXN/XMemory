@@ -4,7 +4,7 @@
 
 ## 按资料定位
 
-先核实用户选定的数据根。按来源使用对应的 Client Readers 0.8.0 或更新的兼容版本。脚本位于该读取技能的 `scripts/read.py`。独立安装时可核对该技能的 `references/output-memory.md` 是否包含下述预检和超限处理。
+先核实用户选定的数据根。按来源使用对应的 Client Readers 0.9.0 或更新的兼容版本。脚本位于该读取技能的 `scripts/read.py`。独立安装时可核对该技能的 `references/output-memory.md` 是否包含下述预检和超限处理。
 
 | 客户端和读取技能 | 原生记忆与提取记录 | 会话正文及辅助来源 |
 |---|---|---|

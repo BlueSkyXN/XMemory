@@ -1,6 +1,6 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.16.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.17.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -35,6 +35,8 @@ python3 -B "$xm" read --compact
 python3 -B "$xm" read --section "Maple 北港日报"
 ```
 
+回顾过去的设想和决定时，先利用宿主原生记忆，再查共享库对应主题，合并各自独有的条件。用户限定来源时遵守范围。主记忆里只有概括时，可用 `read --section "Maple 维护" --find "默认镜像" --include-notes` 只查这节和直接关联笔记的命中位置。
+
 不确定标题时用 `read --outline`。结果较长时按 `next_offset` 和 `source_revision` 续读。所有视图都从原文件生成，返回文本的长度限制不改变存储内容。
 
 ## 准备跨端初始化
@@ -49,7 +51,7 @@ python3 -B "$xm" read --section "Maple 北港日报"
 - “继续这个项目，先查过去的约定与未完成事项。”
 - “记住：这个要求只适用于当前项目。”
 
-查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.8.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。定时和后台触发由客户端负责。
+查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.9.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。定时和后台触发由客户端负责。
 
 ## CLI 和 Skill 怎么配合
 
@@ -66,6 +68,8 @@ python3 -B "$xm" extract --client antigravity --session ID --dry-run
 已有原生记忆直接复用。需要从 Session 提取时，P1 可交给当前 Agent 或明确选用的单次模型程序。P2 由一个 Agent 整合三层 Markdown。默认不调用外部模型。可选 SDK 适配器支持 Codex 当前自定义渠道，能选择 Responses 或 Chat Completions。详见[提取流程与命令](plugins/xmemory/skills/xmemory/references/pipeline.md)。
 
 需要补充上次以来的材料时，用 [changes](plugins/xmemory/skills/xmemory/references/changes.md) 对照两轮私有清单。它会区分正文更新、新增版本、副本移动和来源缺口。原生摘要减少时保留共享库已有的决定与例外。会话清单只提示哪里可能有新问答。
+
+核对 Codex 整合记忆时，另用 `changes --client codex --kind overview`。它能发现仅出现在主记忆中的进展，按变化的任务组点读。明确选定已保存的屏幕活动摘要时用 `--kind activity`。两种清单都只提供复核线索。宿主可按[单轮维护模板](plugins/xmemory/skills/xmemory/templates/maintenance-cycle.md)重复检查。
 
 ## 换电脑
 
