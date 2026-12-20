@@ -27,7 +27,11 @@ WINDOWS_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]|[. ](?:/|$)|'
                           r'(?:^|/)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:[./]|$)', re.I)
 
 
-def unfenced_lines(text):
+class IncompleteFence(ValueError):
+    """不能可靠判定后续标题的范围。"""
+
+
+def unfenced_lines(text, *, strict=False):
     """保留原行号。路径常在行内代码中，只有检查导航时才跳过行内代码。"""
     fence = None
     for number, line in enumerate(text.splitlines(), 1):
@@ -41,6 +45,8 @@ def unfenced_lines(text):
             continue
         if fence is None:
             yield number, line
+    if strict and fence is not None:
+        raise IncompleteFence()
 
 
 def markdown_body(text):
@@ -48,11 +54,11 @@ def markdown_body(text):
     return CODE_SPAN.sub(lambda match: re.sub(r'[^\n]', ' ', match[0]), body)
 
 
-def headings(text):
+def headings(text, *, strict=False):
     """返回每个 ATX 标题和子树的起止行（从 1 开始，含尾行）。"""
     result, parents = [], []
     last = len(text.splitlines())
-    for number, line in unfenced_lines(text):
+    for number, line in unfenced_lines(text, strict=strict):
         match = HEADING.match(line)
         if not match:
             continue
@@ -123,8 +129,8 @@ def bracketed_label(text, start):
     return None, start + 1
 
 
-def markdown_links(text):
-    """提取行内链接和已定义的完整、折叠、简写引用式链接。"""
+def markdown_links(text, *, document=None, unresolved=None):
+    """只提取所选文字的链接。引用定义以整份文档中首次有效的定义为准。"""
     definitions = {}
 
     def definition(match):
@@ -134,6 +140,9 @@ def markdown_links(text):
         definitions.setdefault(reference_key(match[1]), raw)
         return ' ' * len(match[0])
 
+    if document is not None:
+        for match in REFERENCE.finditer(markdown_body(document)):
+            definition(match)
     body = REFERENCE.sub(definition, markdown_body(text))
     position = 0
     while True:
@@ -163,6 +172,8 @@ def markdown_links(text):
                 yield ESCAPE.sub(r'\1', raw)
                 position = ref_end
                 continue
+            if unresolved is not None:
+                unresolved.add(reference_key(key))
         else:
             raw = definitions.get(reference_key(label_text))
             if raw is not None:

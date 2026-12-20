@@ -18,6 +18,7 @@ import status
 import sources
 import extraction
 import changes
+import overview
 import sections
 
 
@@ -36,10 +37,17 @@ def parser():
         command.add_argument('--with-state', action='store_true', help='明确允许额外查询 Codex 线程索引')
         command.add_argument('--project', help='只取指定工作区')
         command.add_argument('--exclude-session', action='append', default=[], metavar='ID', help='排除维护或遗忘的会话，可重复')
+        if name in ('changes', 'reuse'):
+            command.add_argument('--maintenance-thread', action='append', default=[], metavar='ID',
+                                 help='核查 Codex 全局文件时标记已知维护线程，可重复。限定来源仍按线程读取')
         if name == 'changes':
-            command.add_argument('--kind', choices=('memory', 'sessions'), default='memory',
-                                 help='默认只查原生记忆。明确选择 sessions 才核对会话活动')
+            command.add_argument('--kind', choices=('memory', 'sessions', 'overview', 'activity'), default='memory',
+                                 help='默认查原生记忆。sessions 查会话，Codex 的 overview 查整合记忆和入口，activity 单查屏幕活动摘要')
+            command.add_argument('--version', choices=('v1', 'v2'), help='限定本机 Codex 原生记忆版本')
             command.add_argument('--baseline', type=Path, help='上次同范围 changes 输出的完整 JSON 文件')
+            command.add_argument('--reviewed', action='append', metavar='ID',
+                                 help='只为已核对的 overview 或 activity 条目生成部分基线，可重复')
+            command.add_argument('--revision', help='与 --reviewed 一起使用，传入本轮盘点的 revision')
             command.add_argument('--resolve-project', action='store_true', help='允许从会话元数据发现工作区记忆')
             view = command.add_mutually_exclusive_group()
             view.add_argument('--summary', action='store_true', help='只显示统计和覆盖缺口，不能用作下轮基线')
@@ -52,6 +60,8 @@ def parser():
         command.add_argument('--revision', help='仅在材料仍与上次返回的 source_revision 一致时继续')
         if name == 'reuse':
             command.add_argument('--version', choices=('v1', 'v2'), help='指定 Codex 记忆版本')
+            command.add_argument('--from-change', action='append', metavar='DIGEST',
+                                 help='配合 --path，按 overview 或 activity 清单的 digest 只读指定任务组或文件')
             select = command.add_mutually_exclusive_group()
             select.add_argument('--thread', help='合看指定 Codex 线程的记忆版本与来源')
             select.add_argument('--path', help='已知原生记忆文件，只读该文件')
@@ -98,8 +108,10 @@ def main(argv=None):
             result = changes.run(args)
         elif args.part is not None and args.part < 1:
             raise sources.Failure('invalid_part', '分段从 1 开始')
+        elif args.command == 'reuse':
+            result = overview.reuse(args)
         else:
-            result = sources.reuse(args) if args.command == 'reuse' else extraction.run(args)
+            result = extraction.run(args)
     except sources.Failure as exc:
         print(json.dumps(dict(error=exc.code, message=str(exc), **exc.details), ensure_ascii=False))
         return 2

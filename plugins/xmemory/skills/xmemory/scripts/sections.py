@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 from pathlib import Path
+import unicodedata
+from urllib.parse import unquote
 
 from sources import Failure
 import status
@@ -17,6 +19,8 @@ def arguments(commands):
     mode.add_argument('--outline', action='store_true', help='只列标题、起始行、含子章节的字节数')
     mode.add_argument('--section', metavar='TITLE', help='优先匹配完整标题，其次匹配唯一的标题片段')
     mode.add_argument('--line', type=int, metavar='N', help='按标题所在行选择，从 1 开始')
+    read.add_argument('--find', action='append', metavar='TEXT', help='按关键词列出命中位置，可重复提供同义词')
+    read.add_argument('--include-notes', action='store_true', help='同时查所选主记忆章节直接引用的笔记')
     read.add_argument('--max-bytes', type=int, default=8000, help='每页正文的 UTF-8 字节上限，默认 8000')
     read.add_argument('--offset', type=int, default=0, help='上页返回的 next_offset')
     read.add_argument('--revision', help='续读时提供上页的 source_revision')
@@ -85,6 +89,68 @@ def page(text, offset, limit):
                 next_offset=end if end < len(data) else None)
 
 
+def checked_headings(text):
+    try:
+        return status.headings(text, strict=True)
+    except status.IncompleteFence:
+        raise Failure('unclosed_fence', '代码围栏未闭合，无法确定章节边界，请核对原文') from None
+
+
+def normalized(text):
+    # 保留标点型查询。只兼容型号、编号中常见的空格和连接号变体。
+    return ''.join(c for c in unicodedata.normalize('NFKC', text).casefold()
+                   if not c.isspace() and c not in '-‐‑')
+
+
+def locations(name, text, start, keys):
+    titles = {s['line']: s['title'] for s in checked_headings(text)}
+    heading, title = 0, ''
+    for n, line in status.unfenced_lines(text):
+        if n in titles:
+            heading, title = start + n - 1, titles[n]
+        candidate = normalized(line)
+        if any(k in candidate for k in keys):
+            yield f'{name}\t{heading}\t{start + n - 1}\t{title}\n'
+
+
+def find(args, root, name, text, document, result, digest):
+    keys = [normalized(term) for term in args.find]
+    if not all(keys):
+        raise Failure('empty_query', '请提供非空关键词')
+    digest.update(repr((keys, args.include_notes)).encode())
+    hits = list(locations(name, text, result.get('start_line', 1), keys))
+    scanned, gaps = set(), []
+    if args.include_notes:
+        unresolved = set()
+        for link in status.markdown_links(text, document=document, unresolved=unresolved):
+            target = status.local_target(root, root / name, link)
+            if not target or not status.is_inside(target, root / 'notes') or target.suffix.lower() != '.md':
+                continue
+            relative = target.relative_to(root).as_posix()
+            anchor = unquote(link.partition('#')[2])
+            if (relative, anchor) in scanned:
+                continue
+            scanned.add((relative, anchor))
+            try:
+                note = load(root, relative)
+                digest.update(b'\0' + relative.encode() + b'\0' + note.encode())
+                start = 1
+                if anchor:
+                    choices = [s for s in checked_headings(note) if s['title'].casefold() == anchor.casefold()]
+                    if len(choices) != 1:
+                        raise Failure('unresolved_anchor', '无法唯一定位笔记标题')
+                    start = choices[0]['line']
+                    note = ''.join(note.splitlines(keepends=True)[start - 1:choices[0]['end']])
+                hits.extend(locations(relative, note, start, keys))
+            except Failure as exc:
+                gaps.append(dict(file=relative, reason=exc.code))
+        if unresolved:
+            gaps.append(dict(file=name, reason='unresolved_reference'))
+    digest.update(repr(gaps).encode())
+    result.update(view='find', matches=len(hits), scan_complete=not gaps, gaps=gaps)
+    return ''.join(hits)
+
+
 def run(args):
     root = (args.root if args.root is not None else Path.home() / '.agents/memory').expanduser().absolute()
     if root.is_symlink() or not root.is_dir():
@@ -97,8 +163,13 @@ def run(args):
         raise Failure('revision_required', '续读需提供上页的 --revision')
 
     by_heading = args.outline or args.section is not None or args.line is not None
-    name = args.file if args.file is not None else ('MEMORY.md' if by_heading else 'memory_summary.md')
-    text = load(root, name)
+    name = args.file if args.file is not None else ('MEMORY.md' if by_heading or args.find else 'memory_summary.md')
+    if args.find and (args.compact or args.outline):
+        raise Failure('find_scope', '查找时可选 --section 或 --line，不能同时精简或列目录')
+    if args.include_notes and (not args.find or not by_heading or
+                               (name != 'MEMORY.md' and not name.startswith('topics/'))):
+        raise Failure('find_scope', '--include-notes 需要 --find 和主记忆的 --section 或 --line')
+    document = text = load(root, name)
     # 续读绑定原文件与所选范围。即使标题被删除，也先报告修订变化。
     scope = (name, args.compact, args.outline, args.section, args.line)
     digest = hashlib.sha256(str(scope).encode() + b'\0' + text.encode())
@@ -112,7 +183,7 @@ def run(args):
                 result['warning'] = exc.code
         digest.update(b'\0' + main.encode())
     revision = digest.hexdigest()
-    if args.revision is not None and args.revision != revision:
+    if not args.find and args.revision is not None and args.revision != revision:
         raise Failure('revision_changed', '文件或读取范围已变化，请从第一页重新定位')
 
     if args.compact:
@@ -120,7 +191,7 @@ def run(args):
         result.update(view='compact', folded_links=count)
     elif by_heading:
         lines = text.splitlines(keepends=True)
-        items = status.headings(text)
+        items = checked_headings(text)
         if args.outline:
             text = outline(lines, items)
             result.update(view='outline', headings=len(items))
@@ -129,4 +200,9 @@ def run(args):
             text = ''.join(lines[section['line'] - 1:section['end']])
             result.update(view='section', start_line=section['line'], end_line=section['end'],
                           parents=section['parents'])
+    if args.find:
+        text = find(args, root, name, text, document, result, digest)
+        revision = digest.hexdigest()
+        if args.revision is not None and args.revision != revision:
+            raise Failure('revision_changed', '查找范围或文件已变化，请重新查找')
     return dict(**result, source_revision=revision, **page(text, args.offset, args.max_bytes))

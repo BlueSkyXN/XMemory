@@ -10,7 +10,7 @@ import sys
 
 CLIENTS = ('codex', 'claude', 'zcode', 'qodercn', 'workbuddy', 'antigravity')
 PAGE_CHARS = 24000
-UPGRADE = '请核对 Client Readers 0.8.0 或兼容版本及对应技能路径'
+UPGRADE = '请核对 Client Readers 0.9.0 或兼容版本及对应技能路径'
 
 
 class Failure(Exception):
@@ -31,7 +31,7 @@ def reader_script(client, explicit=None):
         plugin = skills.parent
         if (plugin.parent.name == 'xmemory' and plugin.parent.parent.name == 'xmemory-marketplace'
                 and plugin.parent.parent.parent.name == 'cache'):
-            locations.append(plugin.parent.parent / 'client-readers' / '0.8.0' / 'skills')
+            locations.append(plugin.parent.parent / 'client-readers' / '0.9.0' / 'skills')
         scripts = [folder / name / 'scripts/read.py' for folder in locations]
     else:
         scripts = [explicit.expanduser().absolute()]
@@ -43,6 +43,35 @@ def reader_script(client, explicit=None):
 
 def read(args, *command):
     return _request(args, command, pages=False)[0]
+
+
+def file_text(args, path):
+    """一次预检后拼接同一文件的连续正文页。清单分页和正文偏移是两套边界。"""
+    cmd = ('memory', 'read', '--path=' + path, '--format', 'jsonl', '--max-chars', '100000')
+    pages = _request(args, cmd, pages=True)
+    pieces, offset, first = [], 0, None
+    expected = str(Path(path).expanduser().resolve())
+    for n, page in enumerate(pages):
+        coverage = page['coverage']
+        if (page['warnings'] or coverage.get('scan_complete') is not True or page.get('has_more') is not False
+                or len(page['items']) != 1 or not isinstance(page['items'][0], dict)):
+            raise Failure('incomplete_text', '文件预检或分页不完整，请用 Reader 核查来源', warnings=warning_codes(page))
+        row = page['items'][0]
+        if first is None:
+            first = dict(row, coverage=coverage)
+        text = row.get('text')
+        if (not isinstance(text, str) or not isinstance(row.get('sha256'), str)
+                or row.get('source_ref') != expected
+                or not row.get('role') or row.get('text_offset') != offset
+                or any(row.get(k) != first.get(k) for k in ('role', 'sha256', 'text_chars'))):
+            raise Failure('incomplete_text', '文件身份、修订或偏移不一致，请重新读取')
+        offset += len(text)
+        more = n + 1 < len(pages)
+        if ('next_text_offset' not in row or row['next_text_offset'] != (offset if more else None)
+                or (more and not text) or (not more and row.get('text_chars') != offset)):
+            raise Failure('incomplete_text', '正文页缺失或超出范围，请重新读取')
+        pieces.append(text)
+    return first, ''.join(pieces)
 
 
 def inventory(args, *command):
@@ -206,7 +235,7 @@ def documents(args, report):
     return docs
 
 
-def reuse(args):
+def reuse(args, *, review=None):
     selected = args.thread or args.path or args.ref
     if not selected and (args.part or args.revision):
         raise Failure('part_requires_source', '指定 --thread、--path 或 --ref 后才能选择分段')
@@ -233,6 +262,18 @@ def reuse(args):
             raise Failure('reader_incompatible', UPGRADE)
         check_session(args, args.thread, coverage.get('thread_memory_mode'))
     docs = documents(args, report)
+    if args.client == 'codex' and args.path and report['items'] and review:
+        role = report['items'][0].get('role')
+        if role in ('consolidated', 'index', 'activity', 'raw_extract'):
+            # 单页已有完整预检结果。长文必须在切页前检查其他段的维护引用。
+            row = report['items'][0]
+            if row.get('text_offset') == 0 and row.get('text') and row.get('next_text_offset') is None:
+                first, text = dict(row, coverage=coverage), row['text']
+            else:
+                first, text = file_text(args, args.path)
+            if first['role'] != role or first['sha256'] != report['items'][0].get('sha256'):
+                raise Failure('source_changed', '文件在预检期间发生变化，请重新读取')
+            return review(args, role, first, text)
     result['source_revision'] = revision(args, [
         (row.get('source_ref'), row.get('sha256'), row.get('memory_mode'), row.get('comparison'))
         for row in report['items']])

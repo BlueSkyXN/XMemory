@@ -9,13 +9,17 @@ from . import memory, portable
 from .clients import codex
 from .common import (PrivacyReport, ReaderError, columns, database, database_files, database_request, epoch,
                      iso, redact, scrub)
-from .sessions import match_start
+from .sessions import UUID_TEXT, match_start
 
 
 V2_SECTIONS = {"## User Profile", "## User preferences", "## General Tips", "## What's in Memory"}
 
 VERSIONS = {'v1': 'memories', 'v2': 'memories_v2'}
 FIELDS = {'rollout_summary': 'session_summary', 'raw_memory': 'raw_extract'}
+# rollout 文件名中的第二个 UUID 是物理分段。与独立 XMemory 包的 overview.mentions 保持一致。
+THREAD_MENTION = re.compile(
+    rf'rollout-(?:[a-z0-9_-]+-)?({UUID_TEXT})(?:_{UUID_TEXT})?\.jsonl(?:\.zst)?(?![a-z0-9_-]|\.[a-z0-9_])'
+    r'|[a-z0-9_-]+', re.I | re.ASCII)
 
 
 def latest_db(root, prefix):
@@ -382,6 +386,7 @@ def _run(ctx, args, *, routing=None):
     checked = 0
     include_text = getattr(args, 'include_text', False)
     fingerprints = getattr(args, 'fingerprints', False)
+    marked = set(getattr(args, 'mark_thread', ()))
     total_bytes = 0
     for n, row in enumerate(entries(), 1):
         if args.role and row['role'] not in args.role:
@@ -407,6 +412,8 @@ def _run(ctx, args, *, routing=None):
                 row['memory_mode'] = index.get(row.get('thread_id'), {}).get('memory_mode') or 'unknown'
         checked += int(text is not None)
         if fingerprints:
+            if marked and text is not None:
+                row['mentions_thread'] = any((m[1] or m[0]) in marked for m in THREAD_MENTION.finditer(text))
             # 文件头和最后一个换行由 Codex 写入。只在能确认该封装时和 SQL 正文比较。
             row['content_sha256'] = row.get('_payload' if file_summary else 'sha256')
             if text is not None and not row['content_sha256']:
@@ -534,12 +541,22 @@ def _snapshot(root, args):
                 snapshot.update(database_files(db))
         if args.source != 'sqlite':
             directory = root / name
-            for p in [directory, directory / 'memory_summary.md', directory / 'rollout_summaries']:
-                if p.exists():
+            if not directory.is_dir():
+                continue
+            # 与 file_entries 使用相同的角色。目录 mtime 会受无关文件影响。
+            snapshot[directory] = memory.file_version(directory.stat())[:2]
+            store = dict(path=directory, layout='codex-' + v,
+                         _exclude=('automations', 'local') if v == 'v1' else ())
+            roles = {'session_summary'} if args.thread or args.project else args.role
+            for p in memory.store_paths(store, []):
+                role = codex.role(store, p)
+                if ((roles and role not in roles) or role == 'unknown'
+                        or (role == 'backup' and not args.include_backups)):
+                    continue
+                try:
                     snapshot[p] = memory.file_version(p.stat())
-            for p in (directory / 'rollout_summaries').glob('*.md'):
-                if not p.is_symlink():
-                    snapshot[p] = memory.file_version(p.stat())
+                except OSError:
+                    raise ReaderError('source_changed_during_read: 核对期间文件已变化') from None
     if args.with_state and not args.fingerprints:
         db = codex.state_database(root)
         if db:

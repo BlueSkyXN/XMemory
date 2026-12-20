@@ -38,6 +38,8 @@ def parser(client):
             command.add_argument('--summary', action='store_true', help='check 只输出汇总，不列逐条记录')
             command.add_argument('--fingerprints', action='store_true',
                                  help='check 对选中记录预检并返回正文校验值，不输出正文')
+            command.add_argument('--mark-thread', action='append', default=[], metavar='ID',
+                                 help='Codex 文件清单预检时标明是否提及指定线程，不查询线程库')
             command.add_argument('--include-text', action='store_true',
                                  help='check --thread ID 时附上同一轮核对的 Codex 记忆正文')
             command.add_argument('--store')
@@ -104,6 +106,9 @@ def _main(client, argv):
                     raise ReaderError('summary_requires_check')
                 if args.fingerprints and (args.action != 'check' or args.summary or args.include_text):
                     raise ReaderError('fingerprints_require_check: 使用 memory check --fingerprints，不同时取正文或汇总')
+                if args.mark_thread and (not args.fingerprints or client != 'codex' or args.source != 'file'
+                                         or args.input or not all(args.mark_thread)):
+                    raise ReaderError('mark_thread_scope: 仅支持 Codex 文件 check --fingerprints')
                 if args.include_text and (client != 'codex' or args.action != 'check' or not args.thread
                                           or args.summary or args.input):
                     raise ReaderError('text_scope: --include-text 只用于 Codex 原生 memory check --thread ID')

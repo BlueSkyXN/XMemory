@@ -1,20 +1,22 @@
-# XMemory 1.16.0 安装说明
+# XMemory 1.17.0 安装说明
 
-XMemory 1.16.0 包含三个记忆技能，随附 Client Readers 0.8.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
+XMemory 1.17.0 包含三个记忆技能，随附 Client Readers 0.9.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.16.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.16.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
-| ClientReaders-0.8.0-skills.zip | 可按客户端选择的六个读取技能 |
+| XMemory-1.17.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.17.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
+| ClientReaders-0.9.0-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 
-从 1.15.0 升级可沿用原有记忆目录和 Client Readers 0.8.0。更新独立技能时请完整替换三个入口及共享资源，保留新增的 `skills/xmemory/scripts/sections.py`。精简入口和分段读取只改变返回的文本，原有 Markdown 无需转换。
+从 1.16.0 或更早版本升级可沿用原有三层 Markdown。使用原生记忆时请同时更新对应的 Client Readers 至 0.9.0。独立安装时完整更新三个入口和共享资源，确认 `skills/xmemory/scripts/` 包含 `sections.py` 和 `overview.py`。
 
-从 1.14.0 升级可沿用原有 Markdown 和 Client Readers 0.8.0。换机时，若目标为空，可以复制整份 `~/.agents/memory/`。两边都有记忆时，把另一份库放在单独目录，告诉 Agent “只比较两份 XMemory 的差异”或“把指定项目的新决定合入当前库”。客户端数据库、会话和采集清单留在各自设备上。
+原有默认范围的增量清单可以继续比较。需要核对 Codex 整合记忆时，为 `changes --client codex --kind overview` 单独建立基线。只有明确选择屏幕活动摘要时才使用 `--kind activity`。检查共享库时，`read --section "主题" --find "关键词" --include-notes` 可定位直接关联的笔记。
 
-从 XMemory 1.9.x 或 1.10.x 升级可沿用现有三层 Markdown。初始化或更新时按主题抽取知识。要从客户端读取原生记忆正文，请一起更新对应的 Client Readers 至 0.8.0，使用 Python 3.9+。单篇记忆仍限 8 MiB。使用对应技能的 `scripts/read.py memory check --source both --summary` 查看来源范围。Codex 可单独指定 `--version v2`。核查不修改客户端配置，不启动迁移。
+换机时，若目标为空，可以复制整份 `~/.agents/memory/`。两边都有记忆时，把另一份库放在单独目录，告诉 Agent “只比较两份 XMemory 的差异”或“把指定项目的新决定合入当前库”。客户端数据库、会话和采集清单留在各自设备上。
+
+读取器使用 Python 3.9+。单篇原生记忆仍限 8 MiB。使用对应技能的 `scripts/read.py memory check --source both --summary` 查看来源范围。Codex 可单独指定 `--version v2`。核查不修改客户端配置，不启动迁移。
 
 从 XMemory 1.8.3 升级时，如果使用了 Client Readers，请同时更新读取器。1.8.3 随附的读取器查询 SQLite 时会复制主库和日志，0.4.0 起改为原地只读查询。
 

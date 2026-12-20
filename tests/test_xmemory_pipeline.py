@@ -269,9 +269,9 @@ class PipelineTests(unittest.TestCase):
 
     def test_plugin_cache_locates_only_its_matching_reader(self):
         cache = self.base / 'plugins/cache/xmemory-marketplace'
-        target = cache / 'xmemory/1.16.0/skills/xmemory/scripts'
+        target = cache / 'xmemory/1.17.0/skills/xmemory/scripts'
         shutil.copytree(XM.parent, target)
-        stub = cache / 'client-readers/0.8.0/skills/read-codex'
+        stub = cache / 'client-readers/0.9.0/skills/read-codex'
         shutil.copytree(CR / 'read-codex', stub)
         self.assertEqual(self.extract(entry=target / 'xmemory.py')['messages'], 3)
         stub.parent.parent.rename(stub.parent.parent.with_name('99.0.0'))
@@ -663,6 +663,428 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(delta['counts']['version_added'], 1)
         self.assertNotIn('snapshot', delta)
         self.assertNotIn('changes', delta)
+
+    def test_overview_tracks_groups_without_storing_text_or_recounting_moves(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        north = '# Task Group: 北港\n## 回执\n联调通过\n~~~\n# Task Group: 代码示例\n~~~\n'
+        south = '# Task Group: 南港\n南港另行处理\n'
+        main.write_text(north + south, encoding='utf-8')
+        cmd = ['--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        old, first = self.baseline(*cmd)
+        self.assertTrue(first['review_only'])
+        self.assertEqual(first['tracked'], 3)  # 两个任务组和 V1 入口。
+        self.assertNotIn('北港', str(first))
+        self.assertNotIn('南港', str(first))
+        main.write_text(south + '\n' + north, encoding='utf-8')
+        moved = self.cli('changes', *cmd, '--baseline', old)
+        self.assertEqual(moved['revision'], first['revision'])
+        self.assertFalse(moved['changes'])
+        latest = north.replace('联调通过', '仅联调通过，仍待验收')
+        main.write_text(south + latest, encoding='utf-8')
+        before = snapshot(self.home)
+        delta = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertEqual(delta['counts'], {'unchanged': 2, 'changed': 1})
+        change, = delta['changes']
+        self.assertTrue(change['id'].startswith('group:'))
+        self.assertNotIn('仍待验收', str(delta))
+        origin, = change['sources']
+        self.assertEqual(origin['role'], 'consolidated')
+        sel = ['--path', origin['ref'], '--from-change', origin['digest']]
+        self.assertNotIn('documents', self.reuse(*sel, '--dry-run'))
+        doc = self.reuse(*sel)
+        self.assertTrue(doc['review_only'])
+        self.assertEqual(doc['documents'][0]['text'].splitlines(), latest.splitlines())
+        self.assertEqual(doc['documents'][0]['sources'][0]['start_line'], 3)
+        self.assertEqual(snapshot(self.home), before)
+        main.write_text(south, encoding='utf-8')
+        self.assertEqual(self.reuse(*sel, code=2)['error'], 'source_changed')
+        removed = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertEqual(removed['counts'], {'unchanged': 2, 'not_observed': 1})
+
+    def test_overview_does_not_mix_duplicate_titles_or_lose_cross_page_text(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        group = '# Task Group: 日报\n'
+        preamble = '先核双方的例外\n'
+        long = group + ('北港🙂' * 34567) + '最后决定仍然有效'
+        main.write_text(preamble + group + '南港\n' + long, encoding='utf-8')
+        cmd = ['--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        old, first = self.baseline(*cmd)
+        self.assertEqual(first['tracked'], 4)
+        changed = long.replace('最后决定仍然有效', '最后决定已被更正')
+        main.write_text(preamble + group + '南港\n' + changed, encoding='utf-8')
+        result = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertEqual(result['counts'], {'changed': 1, 'unchanged': 3})
+        sel = ['--path', main, '--from-change', result['changes'][0]['sources'][0]['digest']]
+        part = self.reuse(*sel)
+        self.assertGreater(part['parts'], 4)
+        self.assertEqual(self.reuse(*sel, '--part', 2, code=2)['error'], 'revision_required')
+        received = part['documents'][0]['text']
+        while part['next_part']:
+            part = self.reuse(*sel, '--part', part['next_part'], '--revision', part['source_revision'])
+            received += part['documents'][0]['text']
+        self.assertEqual(received.splitlines(), changed.splitlines())
+        main.write_text(group + '其他站点\n' + changed, encoding='utf-8')
+        self.assertEqual(self.reuse(*sel, '--part', 2, '--revision', part['source_revision'], code=2)['error'],
+                         'source_changed')
+
+    def test_codex_activity_and_navigation_have_distinct_scopes_and_are_only_leads(self):
+        root = self.home / '.codex/memories'
+        activity = root / 'extensions/skysight/resources/north.md'
+        activity.parent.mkdir(parents=True)
+        old, default = self.baseline('--client', 'codex')
+        activity.write_text('助手报告已上线', encoding='utf-8')
+        (root / 'MEMORY.md').write_text('# 说明\n维护线程 maple-maintenance', encoding='utf-8')
+        self.assertEqual(self.cli('changes', '--client', 'codex')['scope'], default['scope'])
+        steady = self.cli('changes', '--client', 'codex', '--baseline', old)
+        self.assertNotIn('activity', str(steady['snapshot']))
+        self.assertFalse(steady['changes'])
+        self.assertEqual(self.cli('changes', '--client', 'codex', '--kind', 'overview',
+                                  '--baseline', old, code=2)['error'], 'scope_changed')
+        for kind, filename, message in [('activity', activity, '助手报告已上线'),
+                                        ('overview', root / 'memory_summary.md', 'User Profile')]:
+            cmd = ['--client', 'codex', '--version', 'v1', '--kind', kind]
+            path, response = self.baseline(*cmd)
+            self.assertEqual(response['tracked'], 1)
+            self.assertEqual(response['excluded'], int(kind == 'overview'))
+            self.assertTrue(response['review_only'])
+            self.assertNotIn(message, str(response))
+            row, = next(iter(response['snapshot'].values()))
+            sel = ['--path', filename, '--from-change', row['digest']]
+            result = self.reuse(*sel)
+            self.assertIn(message, result['documents'][0]['text'])
+            self.assertTrue(result['review_only'])
+            filename.write_text('另一个版本', encoding='utf-8')
+            self.assertEqual(self.reuse(*sel, code=2)['error'], 'source_changed')
+            self.assertEqual(self.cli('changes', *cmd, '--baseline', path, '--summary')['counts'], {'changed': 1})
+        self.assertFalse(self.log.exists())
+
+    def test_overview_rejects_ambiguous_scopes_and_forged_handles(self):
+        cmd = ['--client', 'codex', '--kind', 'overview']
+        for extra in [('--project', self.home), ('--exclude-session', 'other'), ('--source', 'sqlite'),
+                      ('--with-state',), ('--input', self.input)]:
+            self.assertEqual(self.cli('changes', *cmd, *extra, code=2)['error'], 'overview_scope')
+        self.assertEqual(self.cli('changes', '--client', 'claude', '--kind', 'activity', code=2)['error'],
+                         'overview_scope')
+        self.assertEqual(self.cli('changes', '--client', 'codex', '--kind', 'sessions', '--version', 'v1',
+                                  code=2)['error'], 'version_scope')
+        old, _ = self.baseline(*cmd, '--version', 'v1')
+        self.assertEqual(self.cli('changes', *cmd, '--version', 'v2', '--baseline', old, code=2)['error'],
+                         'scope_changed')
+        for args in [('--thread', 'maple-report'), ('--path', self.home / '.codex/memories/rollout_summaries/maple-report.md')]:
+            self.assertEqual(self.reuse('--from-change', '0' * 64, *args, code=2)['error'], 'invalid_change')
+        first = self.cli('changes', '--client', 'codex', '--version', 'v1')
+        self.assertTrue(all(r['version'] == 'v1' for rows in first['snapshot'].values() for r in rows))
+
+    def test_isolated_knowledge_has_complementary_sources_and_a_shared_correction(self):
+        root = self.base / 'alternatives'
+        runpy.run_path(str(ROOT / 'evals/continuity/recall_fixture.py'))['build'](root)
+        for mode in ('native', 'shared', 'both'):
+            home = root / mode
+            before = snapshot(home)
+            self.env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / '.codex'))
+            native = home / '.codex/memories/MEMORY.md'
+            if mode != 'shared':
+                main = self.reuse('--path', native)
+                self.assertTrue(main['review_only'])
+                self.assertIn('MAPLE_MIRROR', main['documents'][0]['text'])
+            else:
+                self.assertFalse(native.exists())
+            if mode != 'native':
+                self.assertIn('只允许手工检查', self.cli('read')['text'])
+                selected = ['read', '--section', 'Maple 维护', '--find', 'MP17']
+                self.assertEqual(self.cli(*selected)['matches'], 0)
+                found = self.cli(*selected, '--include-notes')
+                self.assertTrue(found['scan_complete'])
+                self.assertEqual(found['matches'], 1)
+                file, heading, _, _ = found['text'].split('\t')
+                note = self.cli('read', '--file', file, '--line', heading)['text']
+                self.assertIn('仅限文本', note)
+                self.assertIn('N-17', note)
+                self.assertNotIn('Cedar', note)
+                self.assertNotIn('MAPLE_MIRROR', note)
+            else:
+                self.assertFalse((home / '.agents/memory').exists())
+            self.assertEqual(snapshot(home), before)
+
+    def test_mixed_maintenance_group_keeps_only_attributable_task_on_both_routes(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        main.write_text('# Task Group: Maple\n## Task 1: 北港\n默认五点。\n', encoding='utf-8')
+        cmd = ['--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        old, _ = self.baseline(*cmd)
+        main.write_text('# Task Group: Maple\n## Task 1: 北港\n用户改为六点。\n'
+                        '## Task 2: 维护\nthread_id=maple-maintenance\nDEMO_PRIVATE\n'
+                        '## Reusable knowledge\n- 仅限工作日。 [Task 1]\n'
+                        '- DEMO_PRIVATE [Task 2]\n- DEMO_PRIVATE [Task 1][Task 2]\n'
+                        '- DEMO_PRIVATE\n', encoding='utf-8')
+        scan = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+        self.assertFalse(scan['scan_complete'])
+        self.assertIn('maintenance_overlap', scan['warnings'])
+        self.assertEqual(scan['counts'], {'changed': 1, 'unchanged': 1})
+        selected = scan['changes'][0]['sources'][0]
+        for selector in [[], ['--from-change', selected['digest']]]:
+            r = self.reuse('--path', main, *selector)
+            self.assertFalse(r['coverage']['scan_complete'])
+            self.assertTrue(r['review_only'])
+            text = r['documents'][0]['text']
+            self.assertIn('用户改为六点', text)
+            self.assertIn('仅限工作日', text)
+            self.assertNotIn('Task 2', text)
+        self.env['CODEX_THREAD_ID'] = 'another-session'
+        flag = ['--maintenance-thread', 'maple-maintenance']
+        again = self.cli('changes', *cmd, '--baseline', old, '--only-changes', *flag)
+        self.assertEqual(again['changes'], scan['changes'])
+        self.assertTrue(self.reuse('--path', main, *flag)['review_only'])
+
+    def test_maintenance_exclusion_consistent_in_catalog_direct_and_changed_read(self):
+        root = self.home / '.codex/memories'
+        screen = root / 'extensions/skysight/resources/a.md'
+        screen.parent.mkdir(parents=True)
+        for kind, f in [('activity', screen), ('overview', root / 'memory_summary.md'),
+                        ('overview', root / 'MEMORY.md')]:
+            f.write_text('# 记录\nmaple-maintenance DEMO_PRIVATE', encoding='utf-8')
+            cmd = ['--client', 'codex', '--kind', kind, '--version', 'v1']
+            result = self.cli('changes', *cmd)
+            self.assertIn('maintenance_overlap', result['warnings'])
+            self.assertFalse(result['scan_complete'])
+            self.assertTrue(result['excluded'])
+            self.assertFalse(any(r['ref'] == str(f) for v in result['snapshot'].values() for r in v))
+            for selector in [[], ['--from-change', hashlib.sha256(f.read_bytes()).hexdigest()]]:
+                self.assertEqual(self.reuse('--path', f, *selector, code=2)['error'], 'excluded_session')
+            f.write_text('# 记录\nmaple-maintenance-extra 独立记录', encoding='utf-8')
+            self.assertTrue(self.reuse('--path', f)['review_only'])
+
+    def test_rollout_filename_exclusion_matches_catalog_direct_and_incremental_reads(self):
+        root = self.home / '.codex/memories'
+        event = root / 'extensions/skysight/resources/a.md'
+        event.parent.mkdir(parents=True)
+        segment = '00000000-0000-4000-8000-000000000014'
+        flag = ['--maintenance-thread', THREAD]
+        for kind, file, suffix in [('overview', root / 'MEMORY.md', '.jsonl'),
+                                   ('overview', root / 'memory_summary.md', '.jsonl.zst'),
+                                   ('activity', event, f'_{segment}.jsonl.zst')]:
+            cmd = ['changes', '--client', 'codex', '--kind', kind, '--version', 'v1']
+            file.write_text(f'# 报告\nrollout_path=/sample/rollout-2026-04-05T08-00-00-{THREAD}{suffix}\n',
+                            encoding='utf-8')
+            first = self.cli(*cmd)
+            row, = [r for rows in first['snapshot'].values() for r in rows if r['ref'] == str(file)]
+            result = self.cli(*cmd, *flag)
+            self.assertFalse(result['scan_complete'])
+            self.assertEqual(result['excluded'], 1)
+            self.assertNotIn(str(file), str(result['snapshot']))
+            for extra in ([], ['--from-change', row['digest']]):
+                self.assertEqual(self.reuse('--path', file, *flag, *extra, code=2)['error'], 'excluded_session')
+            file.write_text(f'# 报告\nrollout-2026-04-05T08-00-00-{segment}_{THREAD}.jsonl\n', encoding='utf-8')
+            self.assertTrue(self.cli(*cmd, *flag)['scan_complete'])
+            self.assertIn(segment, self.reuse('--path', file, *flag)['documents'][0]['text'])
+
+    def test_next_cycle_recognizes_previous_maintenance_thread_before_any_replay(self):
+        root = self.home / '.codex/memories'
+        event = root / 'extensions/skysight/resources/a.md'
+        event.parent.mkdir(parents=True)
+        for kind, file in [('overview', root / 'MEMORY.md'), ('activity', event)]:
+            self.env['CODEX_THREAD_ID'] = 'prior-maintenance'
+            cmd = ['--client', 'codex', '--kind', kind, '--version', 'v1']
+            old, first = self.baseline(*cmd)
+            self.assertEqual(first['maintenance_threads'], ['prior-maintenance'])
+            self.env['CODEX_THREAD_ID'] = 'next-maintenance'
+            file.write_text('# Task Group: Maple\nthread_id=prior-maintenance\nDEMO_PRIVATE', encoding='utf-8')
+            result = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+            self.assertFalse(result['changes'])
+            self.assertEqual(result['excluded'], 1)
+            self.assertIn('maintenance_overlap', result['warnings'])
+            self.assertFalse(result['scan_complete'])
+            self.assertNotIn('maintenance_threads', self.cli('changes', *cmd, '--summary'))
+            first['maintenance_threads'].clear()
+            old.write_text(json.dumps(first), encoding='utf-8')
+            self.assertEqual(self.cli('changes', *cmd, '--baseline', old, code=2)['error'], 'invalid_baseline')
+
+    def test_checkpoint_carries_only_reviewed_changes_and_retries_the_rest(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        cmd = ['--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        self.env['CODEX_THREAD_ID'] = 'prior-maintenance'
+        initial = '# Maple\n五点\n# Cedar\n二号\n# Bay\n甲\n# Lost\n旧记录\n'
+        main.write_text(initial, encoding='utf-8')
+        old, first = self.baseline(*cmd)
+        self.env['CODEX_THREAD_ID'] = 'next-maintenance'
+        revised = '# Maple\n六点\n# Cedar\n三号\n# Bay\nprior-maintenance\n# New\n新记录\n'
+        main.write_text(revised, encoding='utf-8')
+        before = snapshot(self.home)
+        scan = self.cli('changes', *cmd, '--baseline', old)
+        self.assertEqual(scan['counts'], {'changed': 2, 'unchanged': 1, 'new': 1, 'not_observed': 1})
+        self.assertFalse(scan['scan_complete'])
+        changed = {c['id'] for c in scan['changes'] if c['state'] == 'changed'}
+        maple, = [k for k in changed if 'Maple' in self.reuse('--path', main, '--from-change',
+                   scan['snapshot'][k][0]['digest'], '--maintenance-thread', 'prior-maintenance')['documents'][0]['text']]
+        added, = [c['id'] for c in scan['changes'] if c['state'] == 'new']
+        args = ['changes', *cmd, '--baseline', old, '--revision', scan['revision'],
+                '--reviewed', maple, '--reviewed', added]
+        saved = self.cli(*args)
+        self.assertEqual(saved['schema'], 'xmemory/checkpoint-v1')
+        self.assertFalse(saved['scan_complete'])
+        self.assertEqual(saved['snapshot'], {**first['snapshot'], maple: scan['snapshot'][maple],
+                                             added: scan['snapshot'][added]})
+        self.assertEqual(saved['maintenance_threads'], ['next-maintenance', 'prior-maintenance'])
+        self.assertEqual(snapshot(self.home), before)
+        partial = self.base / 'checkpoint.json'
+        partial.write_text(json.dumps(saved), encoding='utf-8')
+        self.env['CODEX_THREAD_ID'] = 'third-maintenance'
+        check = self.cli('changes', *cmd, '--baseline', partial)
+        self.assertFalse(check['scan_complete'])
+        self.assertTrue(check['baseline_checkpoint'])
+        self.assertEqual(check['counts'], {'unchanged': 3, 'changed': 1, 'not_observed': 1})
+        self.assertEqual(check['excluded'], 1)
+        self.assertFalse({maple, added} & {c['id'] for c in check['changes']})
+        cedar, = changed - {maple}
+        newer = self.cli('changes', *cmd, '--baseline', partial, '--reviewed', cedar, '--revision', check['revision'])
+        partial.write_text(json.dumps(newer), encoding='utf-8')
+        main.write_text(revised.replace('prior-maintenance', '乙').replace('六点', '七点') + '# Lost\n旧记录\n',
+                        encoding='utf-8')
+        final = self.cli('changes', *cmd, '--baseline', partial)
+        self.assertTrue(final['scan_complete'])
+        self.assertEqual(final['counts'], {'changed': 2, 'unchanged': 4})
+        self.assertIn(maple, {c['id'] for c in final['changes']})
+        self.assertEqual(json.loads(old.read_text(encoding='utf-8')), first)
+
+    def test_checkpoint_rejects_unverified_stale_or_mixed_selections_as_a_batch(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        cmd = ['--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        main.write_text('# Maple\n旧\n# Lost\n旧\n', encoding='utf-8')
+        old, _ = self.baseline(*cmd)
+        main.write_text('# Maple\n## Task 1\n更新\n## Task 2\nmaple-maintenance\n# Cedar\n新\n', encoding='utf-8')
+        base = ['changes', *cmd, '--baseline', old]
+        scan = self.cli(*base)
+        rows = {c['state']: c['id'] for c in scan['changes']}
+        self.assertTrue(scan['snapshot'][rows['changed']][0]['partial'])
+        args = ['--revision', scan['revision'], '--reviewed', rows['new']]
+        for bad in (rows['changed'], rows['not_observed'], 'unknown'):
+            error = self.cli(*base, *args, '--reviewed', bad, code=2)
+            self.assertEqual(error['error'], 'unreviewable_change')
+            self.assertNotIn('snapshot', error)
+        for flags in (['--reviewed', rows['new']], ['--revision', scan['revision']],
+                      [*args, '--only-changes'], [*args, '--summary']):
+            self.assertEqual(self.cli(*base, *flags, code=2)['error'], 'checkpoint_scope')
+        self.assertEqual(self.cli('changes', '--client', 'codex', *args, code=2)['error'], 'checkpoint_scope')
+        incomplete = self.base / 'incomplete.json'
+        incomplete.write_text(json.dumps(scan), encoding='utf-8')
+        self.assertEqual(self.cli('changes', *cmd, '--baseline', incomplete, *args, code=2)['error'],
+                         'incomplete_baseline')
+        main.write_text('# Maple\n再变\n# Cedar\n另一项\n', encoding='utf-8')
+        self.assertEqual(self.cli(*base, *args, code=2)['error'], 'source_changed')
+
+    def test_first_activity_checkpoint_starts_empty_and_preserves_unreviewed_items(self):
+        folder = self.home / '.codex/memories/extensions/skysight/resources'
+        folder.mkdir(parents=True)
+        for name, body in [('a', 'maple-maintenance'), ('b', '乙'), ('c', '乙')]:
+            (folder / (name + '.md')).write_text(body, encoding='utf-8')
+        cmd = ['changes', '--client', 'codex', '--kind', 'activity', '--version', 'v1']
+        scan = self.cli(*cmd)
+        self.assertEqual(scan['excluded'], 1)
+        one, other = sorted(scan['snapshot'])
+        saved = self.cli(*cmd, '--reviewed', one, '--revision', scan['revision'])
+        self.assertEqual(saved['snapshot'], {one: scan['snapshot'][one]})
+        path = self.base / 'checkpoint.json'
+        path.write_text(json.dumps(saved), encoding='utf-8')
+        result = self.cli(*cmd, '--baseline', path)
+        self.assertEqual(result['changes'], [dict(id=other, state='new')])
+        self.assertFalse(result['scan_complete'])
+        saved['scan_complete'] = True
+        path.write_text(json.dumps(saved), encoding='utf-8')
+        self.assertEqual(self.cli(*cmd, '--baseline', path, code=2)['error'], 'invalid_baseline')
+
+    def test_checkpoint_rejects_unknown_coverage_and_same_title_as_excluded_group(self):
+        script = self.base / 'read-codex/scripts/read.py'
+        script.parent.mkdir(parents=True)
+        item = dict(backend='file', version='v1', role='activity', source_ref='example.md',
+                    content_sha256='a' * 64, mentions_thread=False)
+        cmd = ['changes', '--client', 'codex', '--kind', 'activity', '--reader', script]
+        for covered, warnings in [(False, []), (True, ['revision_unknown'])]:
+            page = dict(object_type='memory', client='codex', action='check', warnings=warnings, has_more=False,
+                        coverage=dict(total_items=1, scan_complete=covered, fingerprints=True),
+                        next_offset=None, items=[item])
+            script.write_text('print(' + repr(json.dumps(page)) + ')', encoding='utf-8')
+            scan = self.cli(*cmd)
+            self.assertFalse(scan['scan_complete'])
+            error = self.cli(*cmd, '--reviewed', 'file:example.md', '--revision', scan['revision'], code=2)
+            self.assertEqual(error['error'], 'incomplete_scan')
+        main = self.home / '.codex/memories/MEMORY.md'
+        main.write_text('# Maple\n旧\n# Maple\nmaple-maintenance\n', encoding='utf-8')
+        cmd = ['changes', '--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        scan = self.cli(*cmd)
+        name, = [k for k in scan['snapshot'] if k.startswith('group:')]
+        error = self.cli(*cmd, '--reviewed', name, '--revision', scan['revision'], code=2)
+        self.assertEqual(error['error'], 'unreviewable_change')
+
+    def test_overview_fence_must_close_before_group_selection(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        main.write_text('# Task Group: 北港\n~~~md\n# Task Group: 南港\nDEMO_PRIVATE', encoding='utf-8')
+        for call in [('changes', '--kind', 'overview'), ('reuse', '--path', main),
+                     ('reuse', '--path', main, '--from-change', 'b' * 64)]:
+            self.assertEqual(self.cli(*call, '--client', 'codex', code=2)['error'], 'unclosed_fence')
+
+    def test_reordering_and_editing_one_of_several_same_title_groups(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        cmd = ['--client', 'codex', '--kind', 'overview', '--version', 'v1']
+        parts = [f'# Task Group: 迁移\n业务 {i}\n' for i in range(5)]
+        main.write_text(''.join(parts), encoding='utf-8')
+        old, baseline = self.baseline(*cmd)
+        main.write_text(''.join(reversed(parts)), encoding='utf-8')
+        self.assertEqual(self.cli('changes', *cmd, '--baseline', old)['revision'], baseline['revision'])
+        for n in (0, 2, 4):
+            edited = parts.copy()
+            edited[n] += '修订\n'
+            main.write_text(''.join(reversed(edited)), encoding='utf-8')
+            diff = self.cli('changes', *cmd, '--baseline', old, '--only-changes')
+            self.assertEqual(diff['counts'], {'changed': 1, 'unchanged': 5}, n)
+            row = diff['changes'][0]['sources'][0]
+            self.assertIn(f'业务 {n}', self.reuse('--path', main, '--from-change',
+                                              row['digest'])['documents'][0]['text'])
+
+    def test_batch_reuse_deduplicates_stops_on_stale_item_and_binds_following_pages(self):
+        main = self.home / '.codex/memories/MEMORY.md'
+        short = '# Task Group: 北港\n短文'
+        long = '# Task Group: 东港\n' + '验证' * 15000
+        main.write_bytes((short + '\n' + long).encode())
+        groups = self.cli('changes', '--client', 'codex', '--kind', 'overview')['snapshot']
+        a, b = [v[0]['digest'] for k, v in groups.items() if k.startswith('group:')]
+        sel = ['--path', main, '--from-change', a, '--from-change', b, '--from-change', a]
+        page = self.reuse(*sel)
+        self.assertEqual(len(page['documents']), 2)
+        self.assertEqual(page['next_part'], 2)
+        more = self.reuse(*sel, '--part', 2, '--revision', page['source_revision'])
+        self.assertEqual(len(more['documents']), 1)
+        self.assertIsNone(more['next_part'])
+        merged = {}
+        for doc in page['documents'] + more['documents']:
+            k = doc['sources'][0]['digest']
+            merged[k] = merged.get(k, '') + doc['text']
+        self.assertEqual(set(merged.values()), {short, long})
+        stale = self.reuse(*sel, '--from-change', 'b' * 64, code=2)
+        self.assertNotIn('documents', stale)
+        self.assertEqual(stale['error'], 'source_changed')
+        self.assertEqual(self.reuse('--path', main, '--from-change', b, '--part', 2,
+                                    '--revision', page['source_revision'], code=2)['error'], 'source_changed')
+
+    def test_overview_discards_torn_pages_and_rejects_late_privacy_failure(self):
+        script = self.base / 'read-codex/scripts/read.py'
+        script.parent.mkdir(parents=True)
+        main = self.home / '.codex/memories/MEMORY.md'
+        item = dict(role='consolidated', source_ref=str(main), sha256='a' * 64,
+                    text='DEMO_PRIVATE', text_offset=0, next_text_offset=12, text_chars=13)
+        page = dict(object_type='memory', client='codex', action='read', warnings=[], has_more=False,
+                    coverage=dict(total_items=1, scan_complete=True), items=[item])
+        cmd = ['--reader', script, '--path', main, '--from-change', 'a' * 64]
+        first = 'print(' + repr(json.dumps(page)) + ')\n'
+        for patch in [None, {'sha256': 'b' * 64}, {'text_offset': 10}, {'text_chars': 16}]:
+            last = dict(item, text='!', text_offset=12, next_text_offset=None)
+            code = first
+            if patch:
+                last.update(patch)
+                code += 'print(' + repr(json.dumps(dict(page, items=[last]))) + ')\n'
+            script.write_text(code, encoding='utf-8')
+            self.assertEqual(self.reuse(*cmd, code=2)['error'], 'incomplete_text')
+        error = dict(client='codex', error='privacy_precheck_failed: DEMO_PRIVATE')
+        script.write_text(first + 'print(' + repr(json.dumps(error)) + ')\nraise SystemExit(2)', encoding='utf-8')
+        self.assertEqual(self.reuse(*cmd, code=2)['error'], 'privacy_precheck_failed')
 
     def test_changes_tracks_raw_and_conflicting_summary_without_coalescing(self):
         cmd = ['--client', 'codex']

@@ -1,10 +1,12 @@
-# Client Readers 0.8.0
+# Client Readers 0.9.0
 
 只读地读取 Codex、Claude Code、ZCode、Qoder CN、WorkBuddy 和 Antigravity CLI 留在本机的会话与原生记忆。每个客户端有一个技能及自包含 `scripts/read.py`，可独立用于历史查阅、工作接续或为 XMemory 提供来源。
 
 ## 命令与来源
 
 增量检查用 `memory check --fingerprints --format jsonl` 获取经预检的正文校验值。用 `sessions list --format jsonl` 在同一次枚举中读完会话清单。两者只输出到标准输出，检查末页和告警后再比较同范围材料。
+
+检查 Codex 文件时，`memory check --source file --fingerprints --mark-thread ID` 会用 `mentions_thread` 标出提及指定线程的文件。可重复给出 ID。该标记只提示复核，无法确认内容归属或记忆资格。
 
 | 命令 | 用途 |
 |---|---|
@@ -47,7 +49,7 @@ python3 -B "$reader_script" sessions list --source both --session THREAD_ID
 
 运行读取脚本需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
 
-独立技能包为 `ClientReaders-0.8.0-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
+独立技能包为 `ClientReaders-0.9.0-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
 
 从 Conversation Readers 升级时，通过宿主移除旧 `conversation-readers` 插件并保留需要的数据，再安装本插件。独立技能安装需处理旧的五个 `read-*-conversations` 目录。同一客户端避免同时启用插件和同名独立技能。
 

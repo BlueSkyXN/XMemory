@@ -18,7 +18,7 @@ python3 -B /absolute/path/to/skills/xmemory/scripts/xmemory.py status
 
 ## 按标题读取
 
-`read` 只读指定的 XMemory 库，输出 JSON。默认根及诊断用 `--root` 与 `status` 相同。只接受库内普通 Markdown 的相对路径，目录之间用 `/`，不跟随链接去读其他文件。客户端原生记忆仍用对应 Reader。
+`read` 只读指定的 XMemory 库，输出 JSON。默认根及诊断用 `--root` 与 `status` 相同。只接受库内普通 Markdown 的相对路径，目录之间用 `/`，默认不跟随链接去读其他文件。客户端原生记忆仍用对应 Reader。
 
 ```bash
 xm=/absolute/path/to/skills/xmemory/scripts/xmemory.py
@@ -34,6 +34,20 @@ python3 -B "$xm" read --file topics/日报.md --section "月底例外" --max-byt
 - `--outline` 只列起始行、包含子章节的字节数和标题。识别 `#` 到 `######` 加空白的标题，跳过围栏代码。标题命令默认查 `MEMORY.md`。可用 `--file` 指定其他主题或笔记。没有这类标题时直接按文件读取。
 - `--max-bytes` 限制每页 `text` 的 UTF-8 字节数，默认 8,000，最小 4。JSON 元数据另计。按行分页，单行超长时按完整字符切分。`bytes` 是本页正文大小，`total_bytes` 是所选视图的总大小。命令在本机解析文件，不建立索引或保存切片。
 - `next_offset` 不为空时，原命令加 `--offset <next_offset> --revision <source_revision>` 继续，按顺序拼接 `text`。文件或视图发生变化就重新定位，不能沿用旧偏移。入口或选定章节没读完，不能推定没有更正或例外。出错时退出 2，检查 `error` 和 `message`。
+
+## 按关键词定位依据
+
+先应用共享入口中的更正和遗忘约束。只有需要补查细节时才用关键词定位，命中后按对应标题回读适用条件。搜索只返回位置和标题，不返回命中行的正文。
+
+```bash
+python3 -B "$xm" read --find "镜像"
+python3 -B "$xm" read --section "Maple 维护" --find "默认镜像" --find "MP-17" --include-notes
+python3 -B "$xm" read --file notes/2026-04/2026-04-01-Maple.md --line 5
+```
+
+- `--find` 默认只查主记忆，可用 `--file`、`--section` 或 `--line` 缩小范围。多个关键词命中任意一个即可。忽略大小写、空白和常用连接号的差异，跳过围栏示例，保留行内代码。
+- `--include-notes` 只查选定主记忆章节直接链接的库内笔记，不跨笔记继续展开。引用式链接按整份 Markdown 中首次有效的定义解析，只跟随所选章节里的引用。锚点只接受能唯一定位的原始标题。显式引用缺少定义时，`gaps` 会列出 `unresolved_reference`。断链、标题歧义或不可读时也要查 `scan_complete` 和 `gaps`。未命中只说明所查范围没有相应字样。
+- 按 `next_offset` 拼齐文本。每行依次给出相对路径、标题行、命中行、标题，使用制表符分隔。标题行是 0 时该行在第一个标题前。续页修订号同时核对关联笔记，原件或选择变化后重新查找。
 
 ## 换机检查
 

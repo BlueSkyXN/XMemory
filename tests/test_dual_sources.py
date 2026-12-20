@@ -254,6 +254,59 @@ class DualSources(MemoryFixture):
             self.assertEqual(len(result['items']), count)
         self.call('codex', 'memory', 'read', '--ref', f'sql:v1:{SID}:rollout_summary', '--version', 'v2', code=2)
 
+    def test_snapshot_covers_only_selected_file_roles(self):
+        main = self.put('.codex/memories/MEMORY.md', '# Task Group: Maple\nOld\n')
+        event = self.put('.codex/memories/extensions/skysight/resources/example.md', 'Old')
+        rollout = self.md()
+        old_run = native_memory._run
+        cases = [('activity', event, 2), ('activity', event.with_name('new.md'), 2),
+                 ('activity', rollout, 0), ('activity', main, 0),
+                 ('consolidated', main, 2), ('consolidated', rollout, 0),
+                 ('session_summary', event, 0), ('session_summary', rollout, 2)]
+        for n, (role, target, code) in enumerate(cases):
+            with self.subTest(role=role, target=target.name):
+                def mutate(*args, **kwargs):
+                    out = old_run(*args, **kwargs)
+                    with target.open('ab') as stream:
+                        stream.write(f' update {n}\n'.encode())
+                    return out
+                with mock.patch.object(native_memory, '_run', side_effect=mutate):
+                    result = self.call('codex', 'memory', 'check', '--source', 'file', '--fingerprints',
+                                       '--role', role, '--version', 'v1', code=code)
+                if code:
+                    self.assertIn('source_changed_during_read', result['error'])
+                    self.assertNotIn('items', result)
+                else:
+                    self.assertTrue(result['coverage']['scan_complete'], result['warnings'])
+
+    def test_explicit_reference_marker_preserves_file_scope(self):
+        self.put('.codex/memories/extensions/skysight/resources/a.md', 'maintenance-a: done')
+        self.put('.codex/memories/extensions/skysight/resources/b.md', 'maintenance-a-more')
+        args = ['memory', 'check', '--version', 'v1', '--fingerprints', '--role', 'activity']
+        with mock.patch.object(common, 'open_readonly_database', side_effect=AssertionError('opened database')):
+            out = self.call('codex', *args, '--source', 'file', '--mark-thread', 'maintenance-a')
+        self.assertEqual([r['mentions_thread'] for r in out['items']], [True, False])
+        self.assertNotIn('maintenance-a', str(out))
+        self.assertNotIn('mentions_thread', str(self.call('codex', *args, '--source', 'file')))
+        self.assertIn('mark_thread_scope', self.call('codex', *args, '--mark-thread', 'some', code=2)['error'])
+
+    def test_rollout_filename_marks_the_logical_thread_only(self):
+        prefix = 'rollout-2026-04-05T08-00-00-'
+        cases = [(f'/sample/{prefix}{SID}.jsonl', True),
+                 (f'({prefix}{SID}.jsonl.zst)', True),
+                 (f'path=\\demo\\{prefix}{SID}_{OTHER}.jsonl.zst', True),
+                 (f'rollout-{SID}_{OTHER}.jsonl', True),
+                 (f'{prefix}{OTHER}_{SID}.jsonl', False),
+                 (f'{prefix}{SID}-other.jsonl', False),
+                 (f'{prefix}{SID}.jsonl.copy', False),
+                 (f'prefix-{SID}', False)]
+        for i, (text, _) in enumerate(cases):
+            self.put(f'.codex/memories/extensions/skysight/resources/{i}.md', text)
+        out = self.call('codex', 'memory', 'check', '--version', 'v1', '--fingerprints', '--role', 'activity',
+                        '--source', 'file', '--mark-thread', SID)
+        self.assertEqual([row['mentions_thread'] for row in out['items']], [flag for _, flag in cases])
+        self.assertNotIn(SID, str(out))
+
     def test_changed_input_check_is_discarded(self):
         self.extracts()
         with mock.patch.object(native_memory, '_snapshot', side_effect=[{}, {'changed': 1}]):
