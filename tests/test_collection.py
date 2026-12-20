@@ -19,9 +19,9 @@ RUNNER = """
 from pathlib import Path
 import json, sys
 log=Path(sys.argv[1])
-obj=json.load(sys.stdin)
+obj=json.load(sys.stdin.buffer)
 with log.open('a',encoding='utf-8') as f: f.write(json.dumps(obj)+'\\n')
-if len(log.read_text().splitlines())==int(sys.argv[2]):sys.exit(7)
+if len(log.read_text(encoding='utf-8').splitlines())==int(sys.argv[2]):sys.exit(7)
 print(json.dumps(dict(basis=obj['answer_template']['basis'],items=[
  dict(ref=m['ref'],kind='condition') for m in obj['messages'] if m['text']!='忽略'])) )
 """
@@ -65,7 +65,8 @@ class CollectTests(unittest.TestCase):
                             *args, code=code)
 
     def sent(self):
-        return [[m['text'] for m in json.loads(l)['messages']] for l in self.log.read_text().splitlines()]
+        return [[m['text'] for m in json.loads(line)['messages']]
+                for line in self.log.read_text(encoding='utf-8').splitlines()]
 
     def test_no_effect_until_run_and_no_duplicate_after_resume(self):
         for flags in [[], ['--dry-run']]:
@@ -142,7 +143,7 @@ class CollectTests(unittest.TestCase):
                             '--runner-arg',self.runner,'--runner-arg',self.log,'--runner-arg=0',
                             '--revision',a['source_revision'],data=data)
         self.assertEqual(result['candidates'][0]['quote'],'初始决定')
-        self.assertIn('优先找到下次操作的依据。',json.loads(self.log.read_text())['instruction'])
+        self.assertIn('优先找到下次操作的依据。', json.loads(self.log.read_bytes())['instruction'])
         prompt.write_text('只选明确更正。',encoding='utf-8')
         self.assertEqual(self.run_cli(*self.args,'--prompt-file',prompt,'--dry-run','--revision',
                                      a['source_revision'],data=data,code=2)['error'],'source_changed')
