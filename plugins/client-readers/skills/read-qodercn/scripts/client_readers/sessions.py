@@ -18,7 +18,7 @@ import sys
 from .common import (CLIENTS, MAX_LINE, MEDIA_PLACEHOLDER, TEXT_TYPES, PrivacyReport, ReaderError, columns,
                      database, database_request, epoch, fingerprint, iso, json_rows, jsonl_stem, metadata_rows, parse_iso,
                      recent_activity, redact, scrub, tool_text, visible_text, zstd_rows, is_notice)
-from . import runtime
+from . import portable, runtime
 
 
 TOOL_KINDS = ('tool_call', 'tool_result')
@@ -1325,7 +1325,8 @@ def normalize_session(client, value):
 
 def run(client, args):
     warnings = []
-    with database_request(warnings):
+    needs_events = args.input and (args.action != 'list' or not fast_activity_list(args))
+    with database_request(warnings), portable.event_request(needs_events):
         return _run(client, args, warnings)
 
 
@@ -1684,10 +1685,8 @@ def date_arg(value):
         raise argparse.ArgumentTypeError("需要 ISO 日期或时间") from exc
 
 
-def main(client, argv=None):
-    if client not in CLIENTS:
-        raise ReaderError("unknown_client")
-    args = parser(client).parse_args(argv)
+def execute(client, args):
+    """普通命令与单轮批量读取共用参数检查、预检和错误回执。"""
     try:
         if args.limit > 200 or args.max_chars > 100000:
             raise ReaderError("limit_exceeded: --limit <= 200，--max-chars <= 100000；用分页展开")
@@ -1699,23 +1698,36 @@ def main(client, argv=None):
             raise ReaderError("text_offset_requires_record")
         if args.format == 'jsonl' and (args.action != 'list' or args.offset):
             raise ReaderError('jsonl_requires_full_list: 对话 JSONL 仅用于从头列出清单')
-        output = run(client, args)
+        return 0, run(client, args)
     except (ReaderError, OSError, sqlite3.Error, ValueError) as exc:
         error = dict(error=redact(str(exc)), object_type="session", client=client,
                      warnings=scrub(getattr(exc, "warnings", [])))
         if getattr(exc, 'candidates', None):
             error['candidates'] = scrub(exc.candidates)
-        print(json.dumps(error, ensure_ascii=False))
-        return 2
+        return 2, error
+
+
+def pages(output, limit):
+    rows = output.pop('items')
+    for offset in range(0, max(1, len(rows)), limit):
+        end = offset + limit
+        more = end < len(rows)
+        coverage = dict(output['coverage'], total_items=len(rows),
+                        scan_complete=output['coverage']['scan_complete'] and not more)
+        yield dict(output, coverage=coverage, items=rows[offset:end],
+                   has_more=more, next_offset=end if more else None)
+
+
+def main(client, argv=None):
+    if client not in CLIENTS:
+        raise ReaderError("unknown_client")
+    args = parser(client).parse_args(argv)
+    code, output = execute(client, args)
+    if code:
+        print(json.dumps(output, ensure_ascii=False))
+        return code
     if args.format == 'jsonl':
-        rows = output.pop('items')
-        for offset in range(0, max(1, len(rows)), args.limit):
-            end = offset + args.limit
-            more = end < len(rows)
-            coverage = dict(output['coverage'], total_items=len(rows),
-                            scan_complete=output['coverage']['scan_complete'] and not more)
-            page = dict(output, coverage=coverage, items=rows[offset:end],
-                        has_more=more, next_offset=end if more else None)
+        for page in pages(output, args.limit):
             print(json.dumps(page, ensure_ascii=False))
     elif args.format == "json":
         print(json.dumps(output, ensure_ascii=False, indent=2))

@@ -1,5 +1,5 @@
 """原生数据库、文件和显式材料的隔离回归。所有来源都是虚构的。"""
-from contextlib import closing, redirect_stdout, redirect_stderr
+from contextlib import closing, nullcontext, redirect_stdout, redirect_stderr
 from io import StringIO
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import sqlite3
 from unittest import mock
 
 from tests.test_client_memory import MemoryFixture
-from client_readers import cli, common, native_memory
+from client_readers import cli, common, native_memory, portable
 
 
 SID = '00000000-0000-4000-8000-000000000001'
@@ -139,6 +139,85 @@ class DualSources(MemoryFixture):
         for extra in (['list', '--offset', '1'], ['read', '--session', SID]):
             error = self.call('claude', 'sessions', *extra, '--format', 'jsonl', code=2)[0]
             self.assertIn('jsonl_requires_full_list', error['error'])
+
+    def test_interleaved_input_uses_one_scan_and_matches_unindexed_reader(self):
+        rows = [dict(client='claude', session_id=f's{i}', id=f'm{j}', timestamp=100+i+j,
+                     project='/demo/maple', seq=j, role='user', kind='message',
+                     text=f'第 {i} 组日报 {j}，密码=DEMO_PRIVATE。')
+                for j in range(3) for i in range(20)]
+        rows.insert(1, dict(rows[0], client='codex', text='DEMO_PRIVATE'))
+        rows.append(dict(rows[-1], session_id='other', project='/demo/birch', text='DEMO_PRIVATE'))
+        path = self.jsonl('联合材料.jsonl', rows)
+        before = self.snapshot()
+        common_args = ['--input', path, '--project', '/demo/maple']
+        for args in (['search', '--query', '日报', '--limit', '75'],
+                     ['search', '--query', '日报', '--offset', '7', '--limit', '5'],
+                     ['search', '--query', '不存在'], ['list', '--time-basis', 'dialogue'],
+                     ['read', '--view', 'dialogue', '--complete', '--session', 's3']):
+            with self.subTest(args=args):
+                cmd = ['sessions', *args, *common_args]
+                with mock.patch.object(portable, 'event_request', return_value=nullcontext()):
+                    expected = self.call('claude', *cmd)
+                with mock.patch.object(portable, 'json_rows', wraps=portable.json_rows) as scans:
+                    actual = self.call('claude', *cmd)
+                self.assertEqual(actual, expected)
+                self.assertEqual(scans.call_count, 1)
+        self.assertEqual(before, self.snapshot())
+
+    def test_index_keeps_invalid_rows_visible_and_rejects_changed_source(self):
+        from client_readers import projections
+        row = dict(client='codex', session_id='north', id='1', seq=1, timestamp=100,
+                   role='user', kind='message', text='初始约定')
+        path = self.jsonl('in.jsonl', [row, dict(row, session_id='south'), {'broken': True}])
+        with path.open('ab') as f:
+            f.write(b'{"partial":')
+        args = ['sessions', 'search', '--input', path, '--query', '约定']
+        result = self.call('codex', *args)
+        self.assertEqual(len(result['items']), 2)
+        self.assertFalse(result['coverage']['scan_complete'])
+        self.assertEqual({w.partition(':')[0] for w in result['warnings']},
+                         {'invalid_or_partial_record', 'invalid_supplied_schema'})
+
+        self.jsonl(path, [row, row])
+        self.assertIn('ambiguous_input', self.call('codex', *args, code=2)['error'])
+        self.jsonl(path, [row])
+        original = projections.catalogue
+
+        def replace_after_catalogue(*a):
+            found = original(*a)
+            self.jsonl('replacement.jsonl', [dict(row, text='DEMO_PRIVATE')]).replace(path)
+            return found
+
+        with mock.patch.object(projections, 'catalogue', side_effect=replace_after_catalogue):
+            changed = self.call('codex', *args, code=2)
+        self.assertIn('source_changed_during_read', changed['error'])
+        self.assertNotIn('items', changed)
+        self.jsonl(path, [dict(row, text='新约定')])
+        self.assertEqual(self.call('codex', *args)['items'][0]['text'], '新约定')
+
+    def test_one_input_index_survives_window_retry_and_rejects_another_file(self):
+        from client_readers import sessions
+        rows = [dict(client='codex', session_id=SID, id=str(i), seq=i, timestamp=100+i,
+                     role='user', kind='message', text=f'第{i}条决定。'*40) for i in range(8)]
+        path = self.jsonl('events.jsonl', rows)
+        other = self.put('another.db', 'DEMO_PRIVATE')
+        read = ['sessions', 'read', '--input', path, '--session', SID, '--view', 'dialogue', '--complete']
+        with portable.event_request(batch=True), mock.patch.object(sessions, 'MAX_DIALOGUE_BYTES', 3200), \
+                mock.patch.object(portable, 'json_rows', wraps=portable.json_rows) as scan:
+            self.call('codex', 'sessions', 'list', '--input', path)
+            self.assertIn('dialogue_too_large', self.call('codex', *read, code=2)['error'])
+            number, texts, digests = 1, [], set()
+            while number:
+                page = self.call('codex', *read, '--window', str(number))
+                window = page['coverage']['window']
+                texts.extend(r['text'] for r in page['items'])
+                digests.add(window['digest'])
+                number = window['next_window']
+            self.assertEqual(texts, [r['text'] for r in rows])
+            self.assertEqual((scan.call_count, len(digests)), (1, 1))
+            with mock.patch.object(common, 'open_readonly_database', side_effect=AssertionError('changed source')):
+                error = self.call('codex', 'sessions', 'read', '--input', other, '--session', SID, code=2)
+            self.assertIn('source_changed_during_read', error['error'])
 
     def test_compare_all_versions_disjoint_sources_and_readiness(self):
         self.extracts()

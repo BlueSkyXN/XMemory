@@ -269,9 +269,9 @@ class PipelineTests(unittest.TestCase):
 
     def test_plugin_cache_locates_only_its_matching_reader(self):
         cache = self.base / 'plugins/cache/xmemory-marketplace'
-        target = cache / 'xmemory/1.17.0/skills/xmemory/scripts'
+        target = cache / 'xmemory/1.18.0/skills/xmemory/scripts'
         shutil.copytree(XM.parent, target)
-        stub = cache / 'client-readers/0.9.0/skills/read-codex'
+        stub = cache / 'client-readers/0.10.0/skills/read-codex'
         shutil.copytree(CR / 'read-codex', stub)
         self.assertEqual(self.extract(entry=target / 'xmemory.py')['messages'], 3)
         stub.parent.parent.rename(stub.parent.parent.with_name('99.0.0'))

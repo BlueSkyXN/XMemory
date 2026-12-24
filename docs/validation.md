@@ -2,9 +2,26 @@
 
 本文按版本保留程序检查、模型评测与发布证据。每节中的测试数、未完成项和发布状态对应其日期与提交；当前用法见[文档导航](README.md)。
 
-本分支为 XMemory 1.17.0 / Client Readers 0.9.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
+本分支为 XMemory 1.18.0 / Client Readers 0.10.0。文件路径、查询范围和兼容调用见[来源读取方案](v1.9/README.md)。跨平台检查按 PR 提交查阅 [GitHub Actions](https://github.com/BlueSkyXN/XMemory/actions/workflows/validate.yml)。
 
-## 独立采集脚本的本地验证（未发布）
+## 1.18.0 与 Client Readers 0.10.0
+
+在 macOS 和 Python 3.11.9 上，用[合成对照脚本](../evals/reader-performance/benchmark.py)交替运行 `4c2e01c` 和本版各五次。下表为包含解释器启动的耗时中位数。各轮复用相同的输入文件，命令返回的完整 JSON 一致。采集只做预检，不含模型调用时间。
+
+| 操作 | 样本 | 4c2e01c | 本版 |
+|---|---|---:|---:|
+| `collect --dry-run --input` | 20 个会话、600 条消息，统一 JSONL | 2,081.7 ms | 226.4 ms |
+| `collect --dry-run --session-root` | 同样的问答，分为 20 份 Codex 格式文件并提供标题索引 | 1,967.2 ms | 210.4 ms |
+| `sessions search --input` | 20 个会话、6,000 条消息，统一 JSONL | 1,152.2 ms | 600.8 ms |
+| `sessions search --root` | 同样的问答，分为 20 份 Codex 格式文件 | 803.3 ms | 510.5 ms |
+
+单独跟踪 600 条消息的预检及检索。Reader 进程启动次数从 21 次降至 1 次，检索时打开同一 JSONL 文件从 21 次降至 2 次。两条命令的标准输出分别与基线逐字节一致。另用 205 个会话检查清单跨页、用残缺尾行和重复 ID 检查覆盖缺口，验证来源替换、中断、预检失败、旧版读取器回退和跨窗口续读。
+
+将六个客户端的同名会话交错写入一份合成 JSONL。按项目和会话排除条件筛选后，每端各保留两个会话、四条候选。使用本地模拟提取程序，输入和候选逐项与基线一致，第二轮调用数都为零。另用 9,315,970 字节的单会话跨窗预检，两版均计划 20 次调用，实际调用数均为零。原生格式的快速活动清单仍保留 `activity_index_only` 标记。上述数据只覆盖合成来源，未测实际模型费用和真实历史库的长期维护速度。
+
+Python 3.11 全量 472 项通过。Python 3.9 运行时 430 项通过，跳过 1 项需要 Python 3.11 的 TOML 配置测试。Python 3.15 的采集、双源、读取范围和运行环境专项 141 项通过。三个 ZIP 的内容、内外校验值和解包入口通过检查，解包读取器回归 140 项通过。各套件有重叠。
+
+## 独立采集脚本的合入前验证
 
 [脚本采集](../plugins/xmemory/skills/xmemory/references/collection.md)在隔离用户目录和合成数据下验证。把便携目录移动到无 Skill 的位置后，六种客户端的 Reader JSONL 均可提取，重复运行的模型调用数均为零。1,000 条原生材料合成一批复核清单，两轮都没有调用模型。测试覆盖相邻日期、迟到消息、同长度且修改时间不变的编辑、跨日的同线程多份来源、重复触发、失败续跑和写入边界。
 

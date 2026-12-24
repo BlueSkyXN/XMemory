@@ -8,14 +8,14 @@
     {
       "name": "xmemory",
       "source": "./plugins/xmemory",
-      "version": "1.17.0",
+      "version": "1.18.0",
       "description": "复用各端原生记忆，按会话正文提取候选，由 Agent 整理和查阅三层 Markdown。",
       "category": "productivity"
     },
     {
       "name": "client-readers",
       "source": "./plugins/client-readers",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "description": "只读地读取各 AI 客户端留在本机的会话与原生记忆，六个客户端各一个技能。",
       "category": "productivity"
     }

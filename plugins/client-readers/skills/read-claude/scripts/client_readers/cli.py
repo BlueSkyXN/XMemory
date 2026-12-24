@@ -79,6 +79,9 @@ def _main(client, argv):
     if sys.version_info < (3, 9):
         print(json.dumps({'error': 'python_requires_3_9', 'client': client}))
         return 2
+    if argv == ['--session-batch-v1']:
+        from .batch import serve
+        return serve(client)
     if argv and argv[0] == "sessions":
         return sessions.main(client, argv[1:])
     args = parser(client).parse_args(argv)

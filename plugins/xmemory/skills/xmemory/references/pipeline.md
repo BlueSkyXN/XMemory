@@ -6,7 +6,7 @@
 
 直接接脚本时用 [p1 或 collect](collection.md)。`p1` 只处理指定会话，`collect` 按私有进度采集多端变化，可由外部程序定时触发。两者共用下文的分段与引用校验规则。
 
-[CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.9.0 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
+[CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.10.0 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
 
 - **比较**。补充上次以来的变化时，先用 [changes](changes.md) 找到需要复核的来源。只有活动线索时先确认提问和回复。
 - **复用**。没有选定原件时仅盘点，选定后得到预检后的材料。限定文件加 `--source file`，限定 SQLite 加 `--source sqlite`。已知 SQL 引用用 `--ref`，已知 Markdown 用 `--path`。Codex 可用 `--thread` 核同一线程的两版内容，单独选版用 `--version v2`。只有明确允许查询线程索引时才加 `--with-state`。
