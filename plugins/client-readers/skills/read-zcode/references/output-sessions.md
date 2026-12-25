@@ -13,6 +13,8 @@
 - `coverage.sources` 按后端计数。Codex 的 `paginated_items` 是分段历史。Antigravity CLI 的 `step_dialogue` 是逐会话库的可见问答，`indexed_dialogue` 是总索引里的部分问答。都要检查 `original_history_complete` 和告警，完整过程优先核对原文件。`index_only` 只能定位，不能提供原话。缺少 SQL 表或文件时报告该侧缺口。
 - 六端均可单独使用 `--input PATH`，只读已有 JSONL 或 SQLite（`.db`、`.sqlite`），不与 `--root` 或原生目录混查。JSONL 每行一个对象，SQL 表名为 `reader_events`，列为 `client, session_id, id, seq, timestamp, project, role, kind, text`。例如 `{"client":"zcode","session_id":"s1","id":"e1","seq":1,"timestamp":null,"project":null,"role":"user","kind":"message","text":"确认项目范围"}`。用 `sessions read --input PATH --session s1`。每个会话的 id 唯一，seq 为递增非负整数。带时区时间、秒或毫秒均可，未知填 null。角色和事件类型沿用下文约定。不会猜测未知表或将模型调用日志当成对话。
 
+多会话 JSONL 的搜索和问答时间核对只完整扫描一次。程序在内存里按会话保存行首位置，按原始行序回读候选，再执行角色筛选、正文预检和去重。单次查询或一轮会话采集结束后释放位置表。发现文件变化时，丢弃失效位置并报告 `source_changed_during_read`。重新运行会从当前文件建立新位置表。
+
 ## 单次读取指定问答
 
 `sessions read --session ID --view dialogue --complete` 以一个读取请求返回当前范围的问答，不截断单条、不跨命令拼页。只能选一个明确的会话，使用 JSON 输出，不与关键词、单条展开或自定义分页同时使用。按需加 `--source`、`--project`、`--since` 或 `--until`。对限定的工作区或时间，无法确认归属的消息会排除并报告缺口。核对本机 Codex 线程资格可加 `--with-state`，不适用于 `--source file`、`--root` 或 `--input`。

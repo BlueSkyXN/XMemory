@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +68,99 @@ class CollectTests(unittest.TestCase):
     def sent(self):
         return [[m['text'] for m in json.loads(line)['messages']]
                 for line in self.log.read_text(encoding='utf-8').splitlines()]
+
+    def test_one_reader_for_multiple_inventory_pages_and_dialogues(self):
+        rows = [dict(client='antigravity', session_id=f's{i}', seq=1, id='r1', role='user',
+                     kind='message', text='PRIVATE_FIXTURE', timestamp=100+i) for i in range(205)]
+        self.input.write_text(''.join(json.dumps(r)+'\n' for r in rows), encoding='utf-8')
+        trace = """
+import ntpath, runpy, shlex, sys
+def watch(event, args):
+    if event != 'subprocess.Popen':
+        return
+    # Windows 审计事件提供带引号的命令行，POSIX 提供参数列表。
+    command = args[1]
+    if isinstance(command, str):
+        command = shlex.split(command, posix=False)
+    if any(ntpath.basename(str(v).strip('"')) == 'read.py' for v in command):
+        print('reader', file=sys.stderr)
+sys.addaudithook(watch)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        p = subprocess.run([sys.executable, '-I', '-B', '-c', trace, str(CLI), *map(str, self.args), '--dry-run'],
+                           env=self.env, cwd=self.dir, capture_output=True, timeout=40)
+        self.assertEqual(p.returncode, 0, p.stderr[:500])
+        self.assertEqual(p.stderr.splitlines(), [b'reader'])
+        self.assertNotIn(b'PRIVATE_FIXTURE', p.stdout)
+        report = json.loads(p.stdout)
+        self.assertEqual(report['scopes'][0]['tracked'], 205)
+        self.assertEqual((report['planned_calls'], report['model_calls'], report['errors']), (205, 0, {}))
+        self.assertFalse(self.state.exists())
+
+    def add_dialogue(self, sid, text):
+        with self.input.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(client='antigravity', session_id=sid, seq=1, id='r0',
+                                         role='user', kind='message', text=text, timestamp=2000))+'\n')
+
+    def test_batch_preserves_legacy_results_limits_and_session_isolation(self):
+        self.write(['第一条', '改为工作日'])
+        self.add_dialogue('other', '周五核对')
+        self.add_dialogue('excluded', 'PRIVATE_FIXTURE')
+        self.args.extend(['--exclude-session', 'excluded'])
+        reader = ROOT / 'plugins/client-readers/skills/read-antigravity/scripts/read.py'
+        legacy = self.dir/'read-antigravity/scripts/read.py'
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("import runpy,sys\nassert sys.argv[1]=='sessions'\n"
+                          f"runpy.run_path({str(reader)!r},run_name='__main__')\n", encoding='utf-8')
+        preview = self.invoke('--dry-run')
+        self.assertEqual(self.invoke('--dry-run', '--reader', legacy), preview)
+        self.assertEqual(preview['planned_calls'], 2)
+        first = self.invoke('--run', '--max-calls', '1', code=3)
+        self.assertEqual((first['model_calls'], first['errors']), (1, {'call_limit': 1}))
+        self.assertEqual(self.invoke('--run')['model_calls'], 1)
+        self.assertEqual(self.invoke('--run')['model_calls'], 0)
+        self.assertCountEqual(self.sent(), [['第一条', '改为工作日'], ['周五核对']])
+
+    def test_batch_does_not_use_offsets_after_source_changes(self):
+        self.add_dialogue('later', '新问答')
+        self.runner.write_text(RUNNER + "\nwith Path(" + repr(str(self.input)) +
+                               ").open('ab') as f: f.write(b'{}\\n')\n", encoding='utf-8')
+        r = self.invoke('--run', '--max-calls', '10', code=3)
+        self.assertEqual(r['errors'], {'source_changed_during_read': 1})
+        self.assertEqual(r['model_calls'], 1)
+        self.assertEqual(self.sent(), [['新问答']])
+
+    def test_failed_preflight_does_not_leak_or_poison_next_session(self):
+        self.add_dialogue('bad', '口令="PRIVATE_FIXTURE')
+        result = self.invoke('--run', '--max-calls', '3', code=3)
+        self.assertEqual(result['errors'], {'privacy_precheck_failed': 1})
+        self.assertEqual(self.sent(), [['初始决定']])
+        self.assertEqual(result['model_calls'], 1)
+        self.assertNotIn('PRIVATE_FIXTURE', self.log.read_text(encoding='utf-8'))
+        self.assertEqual(self.invoke('--run', code=3)['model_calls'], 0)
+
+    def test_session_batch_reaps_stalled_and_invalid_readers(self):
+        sys.path.insert(0, str(CLI.parent))
+        self.addCleanup(sys.path.remove, str(CLI.parent))
+        import sources
+        script = self.dir/'reader.py'
+        for body, code in [('import time; time.sleep(30)', 'reader_timeout'),
+                           ('print("[2,0,[{}]]", flush=True)', 'reader_unavailable'),
+                           ('print("PRIVATE_FIXTURE", flush=True)', 'reader_unavailable')]:
+            with self.subTest(code=code):
+                script.write_text(body, encoding='utf-8')
+                batch = sources._SessionBatch(script)
+                try:
+                    with mock.patch.object(sources, 'READER_TIMEOUT', 0.3 if code == 'reader_timeout' else 10):
+                        with self.assertRaises(sources.Failure) as fail:
+                            batch.request(['sessions', 'list'], True)
+                    self.assertEqual(fail.exception.code, code)
+                    self.assertNotIn('PRIVATE_FIXTURE', str(fail.exception))
+                finally:
+                    batch.close()
+                self.assertIsNotNone(batch.proc.poll())
+                self.assertTrue(batch.proc.stdin.closed and batch.proc.stdout.closed)
 
     def test_no_effect_until_run_and_no_duplicate_after_resume(self):
         for flags in [[], ['--dry-run']]:

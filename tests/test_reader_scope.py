@@ -17,6 +17,21 @@ def uid(n):
 
 
 class ReaderScopeTests(MemoryFixture):
+    def test_only_fixed_event_keys_reuse_privacy_checks(self):
+        fields = dict(common._EVENT_FIELDS)
+        for key, verdict in fields.items():
+            self.assertEqual(verdict, common._field_check(key))
+        obj = {'role': 'user', 'session_id': '口令是 DEMO_SECRET', 'api_key': 'DEMO_SECRET',
+               '密码=DEMO_SECRET': {'project': '密码=DEMO_SECRET'}, 'custom': '普通文字'}
+        with mock.patch.object(common, '_field_check', wraps=common._field_check) as check:
+            results = [common.scrub(obj, tool=True) for _ in range(3)]
+        self.assertNotIn('DEMO_SECRET', str(results))
+        self.assertEqual(results[0]['api_key'], '[REDACTED]')
+        self.assertEqual(results[0]['custom'], '普通文字')
+        self.assertEqual([call.args[0] for call in check.call_args_list],
+                         ['api_key', '密码=DEMO_SECRET', 'custom'] * 3)
+        self.assertEqual(fields, common._EVENT_FIELDS)
+
     def test_zcode_large_inventory_opens_only_selected_notes(self):
         root = self.home / '.zcode/cli/memories/projects' / zcode.key(str(self.project)) / 'memory'
         paths = [self.put(root / f'{n:03}.md', f'Maple {n}') for n in range(565)]

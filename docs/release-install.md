@@ -1,16 +1,18 @@
-# XMemory 1.17.0 安装说明
+# XMemory 1.18.0 安装说明
 
-XMemory 1.17.0 包含三个记忆技能，随附 Client Readers 0.9.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
+XMemory 1.18.0 包含三个记忆技能，随附 Client Readers 0.10.0。单独安装读取器的用户可直接更新所用客户端的技能目录。[下载分发包](https://github.com/BlueSkyXN/XMemory/releases)
 
 | 包 | 内容 |
 |---|---|
-| XMemory-1.17.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
-| XMemory-1.17.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
-| ClientReaders-0.9.0-skills.zip | 可按客户端选择的六个读取技能 |
+| XMemory-1.18.0.zip | 三端市场、XMemory 与 Client Readers 插件及说明 |
+| XMemory-1.18.0-skills.zip | 三个技能入口、共享资源目录、CLI、可选供应商适配器与许可证 |
+| ClientReaders-0.10.0-skills.zip | 可按客户端选择的六个读取技能 |
 
 按同名 `.zip.sha256` 核对归档；包内的 SHA256SUMS 用于核对文件。
 
-从 1.16.0 或更早版本升级可沿用原有三层 Markdown。使用原生记忆时请同时更新对应的 Client Readers 至 0.9.0。独立安装时完整更新三个入口和共享资源，确认 `skills/xmemory/scripts/` 包含 `sections.py` 和 `overview.py`。
+从 1.17.0 升级可沿用原有三层 Markdown。使用原生记忆时请同时更新对应的 Client Readers 至 0.10.0。独立安装时完整更新三个入口和共享资源，确认 `skills/xmemory/scripts/` 包含 `collection.py`、`progress.py` 和 `standalone.py`。
+
+要预览独立提取或增量采集，在 XMemory 的 `skills/` 目录运行 `python3 -B xmemory/scripts/xmemory.py p1 --help` 或 `python3 -B xmemory/scripts/xmemory.py collect --help`。用法见 `xmemory/references/collection.md`。完整市场包按相对位置找到配套读取器；独立安装可用 `--reader` 指向对应的 `read-<client>/scripts/read.py`。可移动的 `xmem` 目录由源码中的 `tools/build_standalone.py` 单独构建。
 
 原有默认范围的增量清单可以继续比较。需要核对 Codex 整合记忆时，为 `changes --client codex --kind overview` 单独建立基线。只有明确选择屏幕活动摘要时才使用 `--kind activity`。检查共享库时，`read --section "主题" --find "关键词" --include-notes` 可定位直接关联的笔记。
 

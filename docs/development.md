@@ -66,6 +66,7 @@ python3 -B -m unittest discover -s tests -v
 | 改动 | 测试模块 |
 |---|---|
 | 复用、单次程序、Agent 和可选供应商 | `tests.test_xmemory_pipeline`、`tests.test_xmemory_provider` |
+| 批量读取、调用限额、中断与按进度恢复 | `tests.test_collection`、`tests.test_dual_sources` |
 | status、入口精简、章节选择、续读与库内链接判断 | `tests.test_xmemory_status` |
 | 会话读取与引用 | `tests.test_client_readers` |
 | 原生记忆与项目候选 | `tests.test_client_memory` |
@@ -73,7 +74,9 @@ python3 -B -m unittest discover -s tests -v
 | 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope`、`tests.test_dual_sources` |
 | 清单、技能结构与打包 | `tests.test_package` |
 
-运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+
+用 `python3 -B evals/reader-performance/benchmark.py --baseline <基线源码目录> --rounds 5` 对照同一台机器上的两个版本。基线可从 `4c2e01c` 导出到新目录。脚本只用临时目录中的合成数据，交替运行两个版本，核对完整 JSON 后报告中位耗时。单元测试另查启动次数、完整扫描次数和隐私边界，不用绝对毫秒数判定 CI 成败。
 
 ## 构建与包内文档
 
@@ -86,9 +89,9 @@ python3 -B tools/verify_release.py dist/release-check
 
 | 当前产物 | 内容与文档位置 |
 |---|---|
-| `XMemory-1.17.0.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
-| `XMemory-1.17.0-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
-| `ClientReaders-0.9.0-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
+| `XMemory-1.18.0.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
+| `XMemory-1.18.0-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
+| `ClientReaders-0.10.0-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
 
 构建还生成各包外部 `.zip.sha256` 与内部 `SHA256SUMS`。归档文件名来自插件清单版本；写入 ZIP 使用固定时间与权限，便于比较相同载荷的构建结果。构建拒绝覆盖已有归档。
 

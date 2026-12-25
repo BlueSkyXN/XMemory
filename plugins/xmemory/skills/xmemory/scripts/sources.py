@@ -1,4 +1,5 @@
 """通过独立 Reader 的标准输出取材。仅核对来源和身份，不根据新旧或顺序判断知识。"""
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -10,7 +11,8 @@ import sys
 
 CLIENTS = ('codex', 'claude', 'zcode', 'qodercn', 'workbuddy', 'antigravity')
 PAGE_CHARS = 24000
-UPGRADE = '请核对 Client Readers 0.9.0 或兼容版本及对应技能路径'
+READER_TIMEOUT = 180
+UPGRADE = '请核对 Client Readers 0.10.0 或兼容版本及对应技能路径'
 
 
 class Failure(Exception):
@@ -34,7 +36,7 @@ def reader_script(client, explicit=None):
         plugin = skills.parent
         if (plugin.parent.name == 'xmemory' and plugin.parent.parent.name == 'xmemory-marketplace'
                 and plugin.parent.parent.parent.name == 'cache'):
-            locations.append(plugin.parent.parent / 'client-readers' / '0.9.0' / 'skills')
+            locations.append(plugin.parent.parent / 'client-readers' / '0.10.0' / 'skills')
         scripts = [folder / name / 'scripts/read.py' for folder in locations]
     else:
         scripts = [explicit.expanduser().absolute()]
@@ -96,18 +98,93 @@ def inventory(args, *command):
     return pages
 
 
-def _request(args, command, pages):
+class _SessionBatch:
+    """每个采集范围共用一个隔离子进程。每次只发送一项，保持调用限额和失败边界。"""
+
+    def __init__(self, script):
+        from concurrent.futures import ThreadPoolExecutor
+        self.proc = subprocess.Popen([sys.executable, '-I', '-B', str(script), '--session-batch-v1'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.number = 0
+        self.failed = False
+        self.io = ThreadPoolExecutor(max_workers=1)
+
+    def _exchange(self, request):
+        self.proc.stdin.write(request)
+        self.proc.stdin.flush()
+        return self.proc.stdout.readline()
+
+    def request(self, argv, pages):
+        from concurrent.futures import TimeoutError
+        self.number += 1
+        raw = json.dumps([self.number, argv]).encode('utf-8') + b'\n'
+        try:
+            # Windows 的匿名管道不能用 select。限制单次读写时间，等待模型时不计时。
+            reply = self.io.submit(self._exchange, raw).result(timeout=READER_TIMEOUT)
+            number, code, results = json.loads(reply)
+            if (not reply.endswith(b'\n') or type(number) is not int or number != self.number
+                    or type(code) is not int or code not in (0, 2)
+                    or not isinstance(results, list) or not results or (not pages and len(results) != 1)):
+                raise ValueError
+            return code, results
+        except TimeoutError:
+            self.failed = True
+            self.proc.kill()
+            raise Failure('reader_timeout', '读取超时，请缩小范围或定位到单个原件') from None
+        except (OSError, ValueError, TypeError, RecursionError):
+            self.failed = True
+            self.proc.kill()
+            raise Failure('reader_unavailable', UPGRADE) from None
+
+    def close(self):
+        with suppress(OSError):
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.io.shutdown()
+        self.proc.stdout.close()
+
+
+def open_session_batch(args):
     script = reader_script(args.client, args.reader)
-    cmd = [sys.executable, '-I', '-B', str(script), *command]
+    # 显式指定的旧版或独立脚本仍走原有的单次调用。已开始的请求不自动重发。
+    if not (script.parent / 'client_readers/batch.py').is_file():
+        return None
+    try:
+        return _SessionBatch(script)
+    except OSError:
+        raise Failure('reader_unavailable', UPGRADE) from None
+
+
+def _request(args, command, pages):
+    argv = list(command)
     for option in ('source', 'project', 'input', 'version', 'since', 'until'):
         value = getattr(args, option, None)
         if value is not None:
-            cmd.append('--' + option + '=' + value)
+            argv.append('--' + option + '=' + value)
     if args.with_state:
-        cmd.append('--with-state')
+        argv.append('--with-state')
+    batch = getattr(args, 'reader_batch', None)
+    if batch is not None:
+        code, results = batch.request(argv, pages)
+    else:
+        script = reader_script(args.client, args.reader)
+        code, results = _one_shot(script, argv, pages)
+    if not results:
+        raise Failure('incomplete_inventory', UPGRADE)
+    for result in results:
+        _validate(args, command, result, code, pages)
+    return results
+
+
+def _one_shot(script, argv, pages):
+    cmd = [sys.executable, '-I', '-B', str(script), *argv]
     try:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=180)
+                              stderr=subprocess.DEVNULL, timeout=READER_TIMEOUT)
         if pages:
             # 后一页的预检失败可能出现在已输出的正常页之后，只使用错误回执。
             lines = proc.stdout.splitlines()
@@ -118,11 +195,7 @@ def _request(args, command, pages):
         raise Failure('reader_timeout', '读取超时，请缩小范围或定位到单个原件') from None
     except (ValueError, OSError, RecursionError):
         raise Failure('reader_unavailable', UPGRADE) from None
-    if not results:
-        raise Failure('incomplete_inventory', UPGRADE)
-    for result in results:
-        _validate(args, command, result, proc.returncode, pages)
-    return results
+    return proc.returncode, results
 
 
 def _validate(args, command, result, code, pages):

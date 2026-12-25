@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "xmemory",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "description": "复用各端原生记忆，按会话正文提取候选，由 Agent 整理和查阅三层 Markdown。"
 }

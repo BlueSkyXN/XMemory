@@ -375,6 +375,22 @@ def _redact_text(text, counts):
     return text
 
 
+def _field_check(key):
+    name = key.lower()
+    sensitive = (re.sub(r"[ _-]", "", name) in SENSITIVE_KEYS or name.endswith(SENSITIVE_SUFFIXES)
+                 or _ENV_FIELD.fullmatch(name) is not None)
+    return redact(key), sensitive
+
+
+# 只复用读取器自己定义的字段名的检查结果。动态键和所有字段值仍逐项预检。
+_EVENT_FIELDS = {key: _field_check(key) for key in (
+    'session_ref', 'session_id', 'native_session_id', 'project', 'message_id', 'record_id',
+    'parent_id', 'turn_id', 'role', 'kind', 'timestamp', 'call_id', 'tool_name', 'source_ref',
+    'record_ref', 'thread_source', 'parent_session_id', 'agent_path', 'backend', 'representation',
+    'rollout_id', 'memory_mode', 'same_session_as',
+)}
+
+
 def scrub(value, *, tool=False, counts=None):
     """递归处理输出字段。工具内容在序列化前剔除隐藏块、折叠媒体、遮蔽敏感值。"""
     if isinstance(value, str):
@@ -414,9 +430,11 @@ def scrub(value, *, tool=False, counts=None):
                                               "reasoningcontent", "redactedthinking", "thinkingblocks",
                                               "encryptedreasoning", "reasoningdetails"}:
             continue
-        safe_key = redact(key) if isinstance(key, str) else key
-        if (re.sub(r"[ _-]", "", name) in SENSITIVE_KEYS or name.endswith(SENSITIVE_SUFFIXES)
-                or _ENV_FIELD.fullmatch(name)):
+        if isinstance(key, str):
+            safe_key, sensitive = _EVENT_FIELDS.get(key) or _field_check(key)
+        else:
+            safe_key, sensitive = key, False
+        if sensitive:
             _count(counts, 'redacted')
             result[safe_key] = "[REDACTED]"
         elif media_source and key == "source":

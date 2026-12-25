@@ -34,7 +34,8 @@ def check(plugin=PLUGIN):
         if not text.startswith(f"---\nname: {name}\ndescription: "):
             errors.append(f"Invalid skill metadata: {name}")
         for rel in ["scripts/read.py", "scripts/client_readers/common.py", "scripts/client_readers/sessions.py",
-                    "scripts/client_readers/cli.py", "scripts/client_readers/memory.py", "scripts/client_readers/runtime.py",
+                    "scripts/client_readers/cli.py", "scripts/client_readers/batch.py",
+                    "scripts/client_readers/memory.py", "scripts/client_readers/runtime.py",
                     "scripts/client_readers/projects.py", "scripts/client_readers/native_memory.py",
                     "scripts/client_readers/projections.py", "scripts/client_readers/portable.py",
                     "scripts/client_readers/clients/antigravity_steps.py",

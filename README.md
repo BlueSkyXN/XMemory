@@ -1,6 +1,6 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.17.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.18.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -51,7 +51,7 @@ python3 -B "$xm" read --section "Maple 北港日报"
 - “继续这个项目，先查过去的约定与未完成事项。”
 - “记住：这个要求只适用于当前项目。”
 
-查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.9.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。
+查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.10.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。
 
 ## 独立脚本和定时采集
 
@@ -64,6 +64,8 @@ dist/xmem-cli/xmem collect --client codex --client claude --dry-run
 ```
 
 将 `collect --config FILE --run` 交给外部定时器。日常按进度补新材料，每周可加 `--recheck` 查旧编辑。原生记忆只登记变化，选定的会话按段提取。结果进入私有候选目录，正式 Markdown 另行整合。时间范围、模型默认值、自定义程序和失败恢复见[脚本采集说明](plugins/xmemory/skills/xmemory/references/collection.md)。
+
+一轮采集中的同一客户端会话共用一个临时读取进程。读取多个会话的 JSONL 时，程序在内存里按会话记录行首位置，按需回读原件。退出后释放进程和位置表，无需运行后台服务。
 
 ## CLI 和 Skill 怎么配合
 

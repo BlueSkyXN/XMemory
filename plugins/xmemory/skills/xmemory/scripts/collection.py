@@ -10,7 +10,7 @@ import changes
 import extraction
 import overview
 from progress import Progress, directory, write
-from sources import Failure, dialogue, warning_codes
+from sources import Failure, dialogue, open_session_batch, warning_codes
 
 
 def arguments(cmd):
@@ -300,8 +300,11 @@ def run(args):
                 job.runner, job.runner_arg = args.runner, args.runner_arg
                 report = dict(client=job.client, kind=job.kind, scope=scope, warnings=[])
                 result['scopes'].append(report)
+                job.reader_batch = None
                 try:
                     progress = Progress(root, scope, args.dry_run, job.kind == 'sessions')
+                    if job.kind == 'sessions':
+                        job.reader_batch = open_session_batch(job)
                     if job.kind in overview.ROLES:
                         job.maintenance_thread.extend(progress.data.get('maintenance', []))
                         job.maintenance_thread = sorted(overview.maintenance_ids(job))
@@ -342,6 +345,10 @@ def run(args):
                                 report.setdefault('failures', []).append(dict(id=changes.digest(key)[:16],
                                                                               error=exc.code, message=str(exc),
                                                                               **exc.details))
+                            # 管道断开或整份输入失效时保留已完成的进度，其余留到下轮。
+                            if ((job.reader_batch is not None and job.reader_batch.failed)
+                                    or (job.input and exc.code == 'source_changed_during_read')):
+                                break
                     result['native'] += len(changeset)
                     if changeset and not job.dry_run:
                         progress.begin('native', done=accepted)
@@ -351,6 +358,9 @@ def run(args):
                     progress.save()
                 except Failure as exc:
                     result['errors'][exc.code] += 1
+                finally:
+                    if job.reader_batch is not None:
+                        job.reader_batch.close()
             result['status'] = 'partial' if result['errors'] else ('planned' if args.dry_run else 'complete')
             if not args.dry_run:
                 result['state_dir'] = str(root)
