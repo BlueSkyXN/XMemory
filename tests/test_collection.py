@@ -27,6 +27,12 @@ print(json.dumps(dict(basis=obj['answer_template']['basis'],items=[
  dict(ref=m['ref'],kind='condition') for m in obj['messages'] if m['text']!='忽略'])) )
 """
 
+HISTORY = """
+CREATE TABLE thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json);
+CREATE TABLE thread_history_projection_state(thread_id PRIMARY KEY,next_rollout_byte_offset);
+INSERT INTO thread_history_projection_state VALUES ('%s', 900);
+""" % THREAD
+
 
 class CollectTests(unittest.TestCase):
     def setUp(self):
@@ -68,6 +74,32 @@ class CollectTests(unittest.TestCase):
     def sent(self):
         return [[m['text'] for m in json.loads(line)['messages']]
                 for line in self.log.read_text(encoding='utf-8').splitlines()]
+
+    def test_codex_message_in_file_and_history_is_counted_once(self):
+        folder = self.home / '.codex/sessions/2026/12/01'
+        folder.mkdir(parents=True)
+        lines = [dict(type='session_meta', timestamp='2026-12-01T09:00:00Z', payload=dict(id=THREAD, cwd='/demo/maple', source='cli'))]
+        reply = '已改。\n<oai-mem-citation>\nMEMORY.md:1\n</oai-mem-citation>'
+        for n, (role, text) in enumerate((('user', '继续'), ('assistant', reply), ('user', '继续'), ('assistant', '完成。'))):
+            lines.append(dict(type='response_item', timestamp='2026-12-01T09:0%d:00Z' % n, payload=dict(
+                type='message', role=role, **(dict(phase='final_answer') if role == 'assistant' else {}),
+                content=[dict(type='output_text' if role == 'assistant' else 'input_text', text=text)])))
+        (folder / ('rollout-2026-12-01T09-00-00-%s.jsonl' % THREAD)).write_text(
+            ''.join(json.dumps(line, ensure_ascii=False) + '\n' for line in lines), encoding='utf-8')
+        # 数据库记录同样四条消息，时间戳略晚，正文不带引用标记。
+        with closing(sqlite3.connect(self.home / '.codex/thread_history_1.sqlite')) as db, db:
+            db.executescript(HISTORY)
+            for n, (kind, text) in enumerate((('userMessage', '继续'), ('agentMessage', '已改。'), ('userMessage', '继续'),
+                                              ('agentMessage', '完成。'))):
+                body = dict(type=kind, id='i%d' % n, **(dict(content=[dict(type='text', text=text)]) if kind == 'userMessage'
+                                                        else dict(text=text, phase='final_answer')))
+                db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?,?)', (THREAD, 't%d' % n, 'i%d' % n, n, 1796115600500 + n * 60000,
+                                                                           json.dumps(body, ensure_ascii=False)))
+        # 夹具没有线程索引，清单会注明未核全，不影响已定位会话的提取。
+        self.run_cli('collect', '--client', 'codex', '--kind', 'sessions', '--state-dir', self.state, '--run',
+                     '--runner', sys.executable, '--runner-arg=-I', '--runner-arg=-B', '--runner-arg', self.runner,
+                     '--runner-arg', self.log, '--runner-arg=0', code=3)
+        self.assertEqual(sorted(text.split('\n')[0] for text in self.sent()[0]), ['完成。', '已改。', '继续', '继续'])
 
     def test_one_reader_for_multiple_inventory_pages_and_dialogues(self):
         rows = [dict(client='antigravity', session_id=f's{i}', seq=1, id='r1', role='user',
