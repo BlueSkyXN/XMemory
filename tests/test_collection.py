@@ -74,9 +74,15 @@ class CollectTests(unittest.TestCase):
                      kind='message', text='PRIVATE_FIXTURE', timestamp=100+i) for i in range(205)]
         self.input.write_text(''.join(json.dumps(r)+'\n' for r in rows), encoding='utf-8')
         trace = """
-import runpy, sys
+import ntpath, runpy, shlex, sys
 def watch(event, args):
-    if event == 'subprocess.Popen' and any(str(v).endswith('read.py') for v in args[1]):
+    if event != 'subprocess.Popen':
+        return
+    # Windows 审计事件提供带引号的命令行，POSIX 提供参数列表。
+    command = args[1]
+    if isinstance(command, str):
+        command = shlex.split(command, posix=False)
+    if any(ntpath.basename(str(v).strip('"')) == 'read.py' for v in command):
         print('reader', file=sys.stderr)
 sys.addaudithook(watch)
 sys.argv = sys.argv[1:]
