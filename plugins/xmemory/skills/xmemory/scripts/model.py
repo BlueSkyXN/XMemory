@@ -123,7 +123,8 @@ class Api:
         self.model, self.effort = options.get('model'), options.get('effort')
         if self.api not in APIS or not isinstance(self.model, str) or not self.model.strip():
             raise Failure('provider_options', '请核对协议和模型，协议可选 responses、chat、messages')
-        self.limit = int(options.get('output_tokens') or 32768)
+        # 高强度推理也计入输出，上限过小会在写出正文前用完。
+        self.limit = int(options.get('output_tokens') or 65536)
         # 两次数据之间的最长间隔，不限制整个回答的时长。
         self.timeout = int(options.get('timeout') or 120)
         self.url, self.key = url.rstrip('/'), key

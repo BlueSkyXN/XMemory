@@ -114,6 +114,9 @@ class Calls:
         try:
             text, usage = self.model(system, user)
             outcome = '输出 %s token' % usage.get('output_tokens', '未知')
+        except Failure as exc:
+            outcome = '失败（%s）' % exc.code
+            raise
         finally:
             print('[%s] 第 %d 次请求，输入 %d KB，%s，用时 %.0f 秒' % (
                 stage, number, len(user.encode('utf-8')) // 1024, outcome, time.monotonic() - began), file=sys.stderr, flush=True)

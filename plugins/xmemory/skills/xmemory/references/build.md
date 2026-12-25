@@ -34,6 +34,7 @@ provider = "codex"     # 借用 Codex 配置里选中的渠道，直接发 HTTP 
 model = "MODEL"
 effort = "high"
 # api = "responses"    # 还可选 chat、messages，默认沿用渠道设置
+# output_tokens = 65536 # 含推理的输出上限，渠道不接受时调低
 # agent = "agy"        # 或改用 agy、claude 的非交互模式和它们自己的模型
 ```
 
