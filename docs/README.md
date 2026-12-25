@@ -8,6 +8,8 @@
 - [更正、恢复与遗忘](../plugins/xmemory/skills/xmemory/references/maintenance.md)
 - [原生记忆抽取与防回流](../plugins/xmemory/skills/xmemory/references/initialization.md)
 - [比较两次来源清单](../plugins/xmemory/skills/xmemory/references/changes.md)
+- [用三道流水线生成分层记忆库](../plugins/xmemory/skills/xmemory/references/build.md)
+- [三道流水线的设计说明](pipeline-design.md)
 - [独立提取和增量采集](../plugins/xmemory/skills/xmemory/references/collection.md)
 - [换机和合并](../plugins/xmemory/docs/usage.md#换机和合并)
 - [两份 XMemory 的合并评测](../evals/portable/README.md)

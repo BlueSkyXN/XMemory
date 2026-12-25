@@ -8,6 +8,7 @@
 |---|---|
 | `plugins/xmemory/skills/` | 三个正式技能、模板、参考与只读 status |
 | `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点和 Markdown 分析、`sections.py` 只读章节及分页、`sources.py` 取材、`changes.py` 比较清单、`overview.py` 识别整合记忆与活动线索、`extraction.py` 会话分段与引用校验 |
+| 同目录的流水线模块 | `pipeline.py` 命令入口，`gather.py` 采集与清洗，`refine.py` 三道的提示词、核对与写入，`library.py` 分层库读写，`model.py` 直连接口和客户端命令 |
 | `tools/xmemory_openai.py` | 可选的独立 SDK 适配器，由明确的供应商指令调用 |
 | `tools/build_standalone.py` | 将相同的 CLI 与六端读取器组装到独立目录。`standalone.py` 处理输入和配置，`collection.py` 执行一轮采集，`progress.py` 管理私有进度 |
 | `tools/client_readers/` | 六端读取器公共维护源及两份输出契约 |
@@ -67,6 +68,7 @@ python3 -B -m unittest discover -s tests -v
 |---|---|
 | 复用、单次程序、Agent 和可选供应商 | `tests.test_xmemory_pipeline`、`tests.test_xmemory_provider` |
 | 批量读取、调用限额、中断与按进度恢复 | `tests.test_collection`、`tests.test_dual_sources` |
+| 三道流水线、三种接口协议和客户端命令 | `tests.test_build` |
 | status、入口精简、章节选择、续读与库内链接判断 | `tests.test_xmemory_status` |
 | 会话读取与引用 | `tests.test_client_readers` |
 | 原生记忆与项目候选 | `tests.test_client_memory` |
@@ -74,7 +76,7 @@ python3 -B -m unittest discover -s tests -v
 | 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope`、`tests.test_dual_sources` |
 | 清单、技能结构与打包 | `tests.test_package` |
 
-运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection tests.test_build tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
 
 用 `python3 -B evals/reader-performance/benchmark.py --baseline <基线源码目录> --rounds 5` 对照同一台机器上的两个版本。基线可从 `4c2e01c` 导出到新目录。脚本只用临时目录中的合成数据，交替运行两个版本，核对完整 JSON 后报告中位耗时。单元测试另查启动次数、完整扫描次数和隐私边界，不用绝对毫秒数判定 CI 成败。
 
@@ -125,8 +127,8 @@ python3 -B tools/build_client_readers.py --output dist/readers-check
 | 环境 | 执行内容 |
 |---|---|
 | Ubuntu / Python 3.11 | 包检查、全套 unittest、构建三份发行包、解压验收并保留产物。PR 和主分支推送还检查读取器独立构建 |
-| Ubuntu / Python 3.9 | status、提取流程、会话、原生记忆、运行环境、文件优先读取、来源范围和双来源八组测试 |
-| Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的八组运行时测试 |
+| Ubuntu / Python 3.9 | status、提取流程、采集、流水线、会话、原生记忆、运行环境、文件优先读取、来源范围和双来源测试 |
+| Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的运行时测试 |
 | Ubuntu / Python 3.11 + zstandard | 在 CI runner 安装可选后端，执行 `tests.ci_zstandard_backend` |
 
 `tests.ci_zstandard_backend` 不由常规 `discover` 收集，需要有该后端的环境单独运行。工作流定义只说明检查内容，具体提交的完成结果查 [Actions](https://github.com/BlueSkyXN/XMemory/actions)及[验证记录](validation.md)。

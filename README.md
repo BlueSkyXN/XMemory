@@ -67,6 +67,24 @@ dist/xmem-cli/xmem collect --client codex --client claude --dry-run
 
 一轮采集中的同一客户端会话共用一个临时读取进程。读取多个会话的 JSONL 时，程序在内存里按会话记录行首位置，按需回读原件。退出后释放进程和位置表，无需运行后台服务。
 
+## 用三道流水线批量加工
+
+积累了大量历史会话时，用 `build` 从 Codex、Claude Code、ZCode 和 Antigravity CLI 的对话与原生记忆生成一套分层记忆库。只用标准库，默认写到独立目录，正式库不受影响。
+
+| 道 | 做什么 | 落库位置 |
+|---|---|---|
+| P1 | 程序采集、清洗、去重，每条会话至多一次模型提取 | `sources/` |
+| P2 | 跨会话按主题归纳 | `notes/` |
+| P3 | 对照已有章节更新当前知识、总摘要和索引 | `MEMORY.md`、`memory_summary.md` |
+
+```bash
+xm=plugins/xmemory/skills/xmemory/scripts/xmemory.py
+python3 -B "$xm" build --since 2026-12-01                          # 预览
+python3 -B "$xm" build --since 2026-12-01 --project cedar --run    # 先跑一个项目
+```
+
+模型可以是直接请求的兼容接口，也可以是 `agy`、`claude` 的非交互模式。用法、目录和取舍规则见[三道流水线](plugins/xmemory/skills/xmemory/references/build.md)，设计依据见[设计说明](docs/pipeline-design.md)。
+
 ## CLI 和 Skill 怎么配合
 
 三个 Skill 负责理解意图、提炼和维护。CLI 在本地预检材料，核实作者、范围和引文。只读盘点、复用原生记忆、预览一条会话可分别执行以下命令。
