@@ -106,24 +106,139 @@ def select_sources(library, args, options):
     library.select(allowed)
 
 
-def forecast(library, options, stages, report):
-    """按当前内容估算调用次数。P2、P3 取决于上一道的结果，只给出材料规模。"""
-    todo = refine.pending_extract(library, options.projects) if 'p1' in stages else []
-    grouped = refine.materials(library, options.projects) if 'p2' in stages else {}
-    projects, notes = knowledge.forecast(library, options, report) if 'p3' in stages else (0, 0)
-    return dict(p1_calls=sum(len(g) if long else 1 for g, long in refine.packs(library, todo, options.budget)),
-                p1_sessions=len(todo),
-                p2_projects=len({k.casefold() for k in grouped} | {library.sessions[n]['project'].casefold() for n in todo})
-                if 'p2' in stages else 0, p3_projects=projects, p3_notes=notes)
+def unprocessed(library, materials):
+    """一份材料关联的全部主题都已归纳时，P2 才会登记本次指纹。"""
+    return {item['key']: project.casefold() for project, items in materials.items() for item in items
+            if library.packs.get(item['key']) != item['token']}
+
+
+def waiting_outside_scope(library):
+    """缩小取材范围不能解除旧入口的警告。只比较清单身份，不展开范围外原文。"""
+    visible = {'s:' + key for key in library.sessions} | {'n:' + key for key in library.natives}
+    saved = library.data.get('waiting_sources', {})
+    if not all(isinstance(key, str) for key in saved.values()):
+        raise Failure('invalid_library', '请核对清单中尚待整合的来源')
+    return {name: key for name, key in saved.items() if name not in visible}
+
+
+def remember_waiting(library, waiting):
+    # 只跟踪可能影响已生成章节的来源。尚无章节的项目由各阶段原有断点管理。
+    waiting = {name: key for name, key in waiting.items() if library.projects.get(key, {}).get('composed')}
+    if waiting != library.data.get('waiting_sources', {}):
+        if waiting:
+            library.data['waiting_sources'] = waiting
+        else:
+            library.data.pop('waiting_sources', None)
+        library.save()
+
+
+def progress(result, report, todo, grouped, hidden, projects, fresh, blocked):
+    """status 只反映指定阶段是否成功。coverage 另查选区内的材料有没有走完三道。"""
+    pending = dict(p1_sessions=len(todo), p2_projects=len(grouped), p3_notes=sum(fresh.values()),
+                   p3_projects=len(projects | blocked.keys()))
+    next_stage = None
+    if todo or any(row['errors'] for row in result.get('gathered', {}).values()):
+        next_stage = 'p1'
+    elif grouped:
+        next_stage = 'p2'
+    elif pending['p3_projects'] and not hidden:
+        next_stage = 'p3'
+    incomplete = bool(next_stage or report['errors'] or hidden)
+    result.update(coverage='partial' if incomplete else 'complete', pending=pending, next_stage=next_stage)
+    if hidden:
+        report['diagnostics'].append(dict(stage='p3', code='pending_scope',
+            message='上轮尚有材料不在本次范围内，相关章节未刷新。请核对原范围，或使用独立目录。'))
+    if next_stage and (next_stage not in result['stages'] or result['no_model']):
+        message = {'p1': '仍有材料需要采集或提取。请按原范围运行 P1 或完整流程。',
+                   'p2': '已有材料尚未归纳。请按原范围继续 P2 和 P3。',
+                   'p3': '章节或入口仍待更新。请先核对笔记和来源范围，再继续 P3。'}
+        report['diagnostics'].append(dict(stage=next_stage, code='pending_' + next_stage, message=message[next_stage]))
+
+
+def forecast(library, options, result, todo, grouped, hidden, projects, fresh):
+    """只估算所选阶段能做的工作。尚未生成的笔记和模型重试无法预知。"""
+    stages = result['stages']
+    p1 = todo if 'p1' in stages and not result['no_model'] else []
+    extracting = {library.sessions[n]['project'].casefold() for n in todo}
+    p2 = set(grouped) if 'p2' in stages else set()
+    if p1 and 'p2' in stages:
+        p2.update(extracting)
+    p3 = projects - hidden if 'p3' in stages else set()
+    if 'p1' not in stages:
+        p3 -= extracting
+    if 'p2' not in stages:
+        p3 -= grouped
+    return dict(p1_calls=sum(len(g) if long else 1 for g, long in refine.packs(library, p1, options.budget)),
+                p1_sessions=len(p1), p2_projects=len(p2), p3_projects=len(p3),
+                p3_notes=sum(fresh.get(key, 0) for key in p3))
+
+
+def process(library, options, result, report, calls):
+    stages = result['stages']
+    if calls and 'p1' in stages:
+        refine.extract(library, calls, options, report)
+    todo = refine.pending_extract(library, options.projects)
+    extracting = {'s:' + name: library.sessions[name]['project'].casefold() for name in todo}
+    try:
+        materials = refine.materials(library, options.projects)
+    except Failure as exc:
+        # 缺失上游证据时，旧章不能按“没有新增材料”重新生成。只读预览不动入口。
+        audit = Counter(errors=Counter(), diagnostics=[])
+        _, _, blocked = knowledge.pending(library, options, audit)
+        if calls and blocked:
+            knowledge.mark_pending(library, blocked)
+        if 'p2' in stages:
+            raise
+        refine.record_failure(report, 'p2', exc)
+        result.update(coverage='partial', next_stage='p1', pending=None)
+        return
+
+    # 用同一批材料核对 P2 前后的处理指纹。仅在私有清单中保留未完成来源的身份。
+    outside = waiting_outside_scope(library)
+    visible = {e['project'].casefold() for table in (library.sessions, library.natives) for e in table.values()}
+    hidden = set(outside.values()) & visible
+    incoming = {**extracting, **unprocessed(library, materials)}
+    warning = '上游材料待处理，请先核对最新原件，勿沿用旧许可。'
+    if not result['dry_run'] and incoming:
+        remember_waiting(library, {**library.data.get('waiting_sources', {}), **incoming})
+    if calls and 'p2' in stages and materials:
+        # 归纳中断或写完笔记后被终止时，下一次查阅也应看到入口中的提示。
+        knowledge.mark_pending(library, dict.fromkeys(incoming.values(), warning))
+        refine.distill(library, calls, options, report, materials)
+
+    remaining = unprocessed(library, materials)
+    grouped = set(remaining.values())
+    upstream = dict.fromkeys(hidden | grouped | set(extracting.values()), warning)
+    if calls and 'p3' in stages:
+        knowledge.compose(library, calls, options, report, upstream=upstream)
+
+    # P3 执行时已报告过错误，盘点时不重复计数，未选中的阶段只影响覆盖情况。
+    audit = report if result['dry_run'] and 'p3' in stages else Counter(errors=Counter(), diagnostics=[])
+    projects, fresh, blocked = knowledge.pending(library, options, audit)
+    if calls and 'p3' not in stages:
+        messages = dict.fromkeys(fresh, '章节待更新，请先核对最新笔记，勿沿用旧许可。')
+        knowledge.mark_pending(library, {**messages, **upstream, **blocked})
+    if not result['dry_run']:
+        # 即使再跑 P2 已无变化，旧章也可能还未吸收另外一篇新笔记。
+        # 只有更新完章节及入口、且相应来源在本轮可见时才解除标记。
+        unfinished = projects | blocked.keys() | upstream.keys()
+        waiting = {name: key for name, key in library.data.get('waiting_sources', {}).items()
+                   if key in unfinished or name in outside}
+        remember_waiting(library, waiting)
+    progress(result, report, todo, grouped, hidden, projects, fresh, blocked)
+    if result['dry_run']:
+        result['forecast'] = forecast(library, options, result, todo, grouped, hidden, projects, fresh)
 
 
 def run(args):
+    if args.no_model and args.stage and set(args.stage) != {'p1'}:
+        raise Failure('invalid_stage', '--no-model 只做本地采集，请去掉 --stage 或只选 p1')
     chosen, options = configure(args)
-    stages = args.stage or ['p1', 'p2', 'p3']
+    stages = ['p1'] if args.no_model else [key for key in ('p1', 'p2', 'p3') if not args.stage or key in args.stage]
     root = args.library or Path.home() / '.local/share/xmemory/library'
     args.clients = list(dict.fromkeys(args.client or CLIENTS))
     began = time.monotonic()
-    result = dict(schema='xmemory/build-v1', library=str(root), dry_run=not args.run, stages=stages)
+    result = dict(schema='xmemory/build-v1', library=str(root), dry_run=not args.run, stages=stages, no_model=args.no_model)
     with directory(root, not args.run) as folder:
         library = Library(folder)
         report = Counter(errors=Counter(), diagnostics=[])
@@ -132,22 +247,19 @@ def run(args):
             for client in result['gathered'].values():
                 report['errors'].update(client['errors'])
         select_sources(library, args, options)
-        if not args.no_model and ('p2' in stages or 'p3' in stages):
+        if 'p2' in stages or 'p3' in stages:
             library.finish_note(write=args.run and 'p2' in stages)
-        if not args.run:
-            result['forecast'] = forecast(library, options, [] if args.no_model else stages, report)
-            result['diagnostics'] = report['diagnostics']
-            return dict(result, errors=dict(report['errors']), status='partial' if report['errors'] else 'planned')
-        if not args.no_model:
+        calls = None
+        if chosen is not None:
             connection = model.connect(chosen)
             options.label = result['model'] = connection.label
             calls = refine.Calls(connection, options.max_calls)
-            for name, stage in (('p1', refine.extract), ('p2', refine.distill), ('p3', knowledge.compose)):
-                if name in stages:
-                    stage(library, calls, options, report)
-            result.update(calls=dict(calls.count), usage=dict(calls.usage), retries=dict(calls.retries))
+        process(library, options, result, report, calls)
+        if calls:
+            result.update(calls=dict(calls.count), usage=dict(calls.usage), retries=dict(calls.retries),
+                          by_stage=calls.by_stage)
         errors = report.pop('errors')
         result['diagnostics'] = report.pop('diagnostics')
-        result.update(produced={k: v for k, v in report.items() if v}, errors=dict(errors),
-                      seconds=round(time.monotonic() - began, 1), status='partial' if errors else 'complete')
-    return result
+        if args.run:
+            result.update(produced={k: v for k, v in report.items() if v}, seconds=round(time.monotonic() - began, 1))
+        return dict(result, errors=dict(errors), status='partial' if errors else 'complete' if args.run else 'planned')

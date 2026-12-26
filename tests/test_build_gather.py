@@ -117,6 +117,66 @@ class GatherTests(fixtures.BuildFixture):
         self.build('--no-model')
         self.assertEqual(len(self.rows('a')), 6)
 
+    def test_fork_confirmation_keeps_the_question_and_respects_exclusions(self):
+        shared = ['检查日报。', '尚未发送。', '如何处理？', '确认以后改为自动投递吗？']
+        self.claude('parent', shared)
+        self.build('--no-model')
+        self.claude('fork', shared + ['确认。', '已设置自动发送。'], start=10)
+        report = self.build('--no-model')['gathered']['claude']
+        self.assertEqual((report['unchanged'], report['inherited']), (1, 3))
+        self.assertEqual([r['text'] for r in self.rows('fork')], [shared[-1], '确认。', '已设置自动发送。'])
+        self.assertTrue(all(r['parent_session_id'] == 'parent' for r in self.rows('fork')))
+        self.assertEqual(self.build('--no-model')['gathered']['claude']['unchanged'], 2)
+        self.assertEqual(self.build('--stage', 'p2', '--exclude-session', 'parent')['calls'], {})
+
+    def test_fork_confirmation_does_not_fill_context_from_outside_the_window(self):
+        sid = '00000000-0000-4000-8000-000000000011'
+        branch = sid[:-1] + '2'
+        shared = ['检查日报。', '要启用自动投递吗？']
+        # 父线程原件缺失，分叉中仍带有窗口外的旧问答。
+        self.codex(branch, shared + ['确认。', '已处理。'], day=2, thread_source='fork', parent_thread_id=sid)
+        path = next(self.home.rglob('*' + branch + '.jsonl'))
+        lines = path.read_text(encoding='utf-8').splitlines(keepends=True)
+        path.write_text(''.join([r.replace('12-02', '12-01') for r in lines[:3]] + lines[3:]), encoding='utf-8')
+        self.build('--no-model', '--since', '2026-12-02', client='codex')
+        self.assertEqual([r['text'] for r in self.rows(branch, 'codex')], ['确认。', '已处理。'])
+        self.assertEqual(self.build('--stage', 'p2', '--exclude-session', sid, client='codex')['calls'], {})
+
+    def test_same_named_workspaces_recheck_legacy_forks_without_joining_them(self):
+        shared = ['检查日报。', '尚未发送。', '如何处理？', '要改为自动投递吗？']
+        self.claude('a', shared, project='/demo/one/cedar')
+        self.claude('b', shared + ['先别发。', '收到。'], project='/demo/two/cedar', start=10)
+        first = self.build('--no-model', '--project', 'cedar')['gathered']['claude']
+        self.assertEqual(first['inherited'], 0)
+        self.assertEqual(first['gaps']['project_name_collision'], 1)
+        self.assertEqual(len(self.rows('b')), 6)
+        # 旧版误判后仍保存按原件计算的指纹。模拟该清单，再用未变化的原件恢复。
+        manifest = self.manifest()
+        manifest['sessions']['claude:b'].update(parent='a', branch='fork')
+        cached = self.library / manifest['sessions']['claude:b']['file']
+        cached.write_text(''.join(cached.read_text(encoding='utf-8').splitlines(keepends=True)[4:]), encoding='utf-8')
+        (self.library / 'sources/manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        report = self.build('--no-model', '--project', 'cedar')['gathered']['claude']
+        self.assertEqual((report['unchanged'], report['inherited']), (1, 0))
+        self.assertEqual(report['gaps']['project_name_collision'], 1)
+        self.assertNotIn('/demo/', str(report))
+        self.assertIsNone(self.manifest()['sessions']['claude:b']['parent'])
+        self.assertEqual([r['text'] for r in self.rows('b')], shared + ['先别发。', '收到。'])
+        self.assertEqual(self.build('--no-model')['gathered']['claude']['unchanged'], 2)
+
+    def test_git_subdirectory_and_worktree_share_a_fork_origin(self):
+        root, tree = self.dir / 'cedar', self.dir / 'feature'
+        (root / '.git/worktrees/feature').mkdir(parents=True)
+        (root / 'docs').mkdir()
+        tree.mkdir()
+        (tree / '.git').write_text('gitdir: ' + str(root / '.git/worktrees/feature'), encoding='utf-8')
+        shared = ['检查日报。', '尚未发送。', '如何处理？', '要改为自动投递吗？']
+        self.claude('main', shared, project=str(root / 'docs'))
+        self.claude('fork', shared + ['先别发。', '收到。'], project=str(tree), start=10)
+        report = self.build('--no-model', '--project', 'cedar')['gathered']['claude']
+        self.assertNotIn('project_name_collision', report['gaps'])
+        self.assertEqual([r['text'] for r in self.rows('fork')], [shared[-1], '先别发。', '收到。'])
+
     def test_codex_parent_metadata_and_subagent_are_distinct(self):
         sid = '00000000-0000-4000-8000-000000000011'
         branch, helper = sid[:-1] + '2', sid[:-1] + '3'

@@ -229,6 +229,26 @@ class BuildTests(BuildFixture):
 
     # P1 提取到 P3
 
+    def test_usage_by_stage_counts_retries_and_never_echoes_inputs(self):
+        self.claude('a', ['日报只在工作日生成。' + LONG, '收到。'])
+        def prepare(text):
+            if sum(stage == 'compose' for stage, *_ in Model.calls) == 1:
+                return dict(body='- 缺少依据。')
+            return dict(body='- 工作日生成。 [N1]')
+        Model.override['compose'] = prepare
+        out = self.build()
+        self.assertEqual(out['calls'], dict(p1=1, p2=1, p3=3))
+        self.assertEqual(out['retries'], dict(p3=1))
+        for stage, count in out['calls'].items():
+            data = out['by_stage'][stage]
+            self.assertEqual(data['usage'], dict(input_tokens=count * 10, output_tokens=count * 5))
+            inputs = [t for name, t, _ in Model.calls if name in {
+                'p1': ('extract',), 'p2': ('group', 'distill'), 'p3': ('compose', 'summary')}[stage]]
+            self.assertEqual(data['input_bytes'], sum(len(t.encode()) for t in inputs))
+            self.assertGreaterEqual(data['request_seconds'], data['longest_seconds'])
+            self.assertNotIn('工作日', str(data))
+        self.assertEqual(self.build()['by_stage'], {})
+
     def test_three_stages_link_back_to_dialogue(self):
         self.claude('a', ['日报只在工作日生成。' + LONG, '好的。'])
         self.claude('b', ['周报每周五发出，抄送项目组。' + LONG, '好的。'], project=BIRCH, start=10)

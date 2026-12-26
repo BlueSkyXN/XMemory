@@ -1,9 +1,11 @@
 """用隔离库和本地模型替身核对 P3 的引用、范围、恢复与人工维护。"""
 import json
+import os
 import re
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from tests import test_build as fixture
 from tests.test_xmemory_status import status
@@ -12,6 +14,23 @@ Model = fixture.Model
 
 
 class KnowledgeTests(fixture.BuildFixture):
+
+    def test_conflicting_permission_inside_a_single_claim_is_not_published(self):
+        self.claude('a', ['之前允许投递日报，现在暂停发送。', '明白。'])
+        Model.override['compose'] = dict(body='- 原授权依然有效，但暂停自动发送。 [N1]')
+        result = self.build(code=3)
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        self.assertEqual(result['retries'], {'p3': 1})
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 自动发送暂停，等另行确认。 [N1]')
+        Model.override['summary'] = dict(overview='投递暂停。', focus=[dict(
+            text='暂停自动投递，但原许可仍有效。', projects=['P1'])])
+        result = self.build('--stage', 'p3', code=3)
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'memory_summary.md').exists())
+        Model.override['summary'] = dict(overview='投递已暂停，等待用户明确恢复。')
+        self.assertEqual(self.build('--stage', 'p3')['calls'], dict(p3=1))
+        self.assertIn('投递已暂停', self.read('memory_summary.md'))
 
     def read(self, path='MEMORY.md'):
         return (self.library / path).read_text(encoding='utf-8')
@@ -27,6 +46,178 @@ class KnowledgeTests(fixture.BuildFixture):
     def two_projects(self):
         self.claude('a', ['日报工作日生成。', '好的。'])
         self.claude('b', ['周报每周五生成。', '明白。'], project=fixture.BIRCH, start=60)
+
+    def permission_then_hold(self):
+        self.claude('a', ['允许自动投递日报。', '收到。'])
+        Model.override['compose'] = dict(body='### 投递\n- 允许自动投递日报。 [N1]', hook='可自动投递', keywords=['免审直发'])
+        Model.override['summary'] = dict(overview='日报可自动投递。', focus=[dict(text='照常投递', projects=['P1'])])
+        self.build()
+        self.claude('b', ['暂停投递日报。', '收到。'], start=60)
+        Model.override['compose'] = dict(body='### 投递\n- 暂停投递日报。 [N1]\n### 已失效\n'
+                                        '- 2026-12-02：允许自动投递日报 → 暂停投递日报 [N1]')
+        Model.override['summary'] = dict(overview='日报暂停。')
+
+    def test_manual_peer_headings_stay_outside_the_project(self):
+        self.permission_then_hold()
+        manual = '  ## Birch\n\n另一项目的人工约定。\n\n# 附录\n\n附录说明。\n'
+        self.write('MEMORY.md', self.read() + manual)
+        Model.calls.clear()
+        self.build('--project', 'cedar')
+        self.assertTrue(self.read().endswith(manual))
+        self.assertIn('暂停投递日报', self.read().partition('  ## Birch')[0])
+        self.assertNotRegex(str(Model.calls), 'Birch|人工约定|附录说明')
+
+    def test_indented_model_heading_cannot_create_a_peer_section(self):
+        self.claude('a', ['工作日核对日报。', '收到。'])
+        Model.override['compose'] = dict(body='### 日报\n- 工作日核对日报。 [N1]\n  ## 另一项目 [N1]')
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+
+    def test_incomplete_and_completed_summary_never_reuse_the_old_hook(self):
+        self.permission_then_hold()
+        self.build('--stage', 'p1', '--stage', 'p2')
+        self.build('--stage', 'p3', '--max-calls', 1, code=3)
+        partial = self.read('memory_summary.md')
+        self.assertNotRegex(partial, '可自动投递|免审直发|照常投递')
+        self.assertIn('先核对待处理项', partial)
+        self.build('--stage', 'p3')
+        final = self.read('memory_summary.md')
+        self.assertIn('日报暂停。', final)
+        self.assertNotRegex(final, '可自动投递|免审直发|照常投递|待处理')
+
+    def test_scope_blocks_a_new_note_without_repeating_the_old_claim(self):
+        self.permission_then_hold()
+        old = self.read()
+        Model.calls.clear()
+        result = self.build('--exclude-session', 'a', code=3)
+        self.assertEqual(result['errors'], {'section_scope': 1})
+        self.assertNotIn('compose', self.stages())
+        self.assertNotIn('summary', self.stages())
+        self.assertEqual(old, self.read())
+        summary = self.read('memory_summary.md')
+        self.assertIn('章节待更新', summary)
+        self.assertNotRegex(summary, '可自动投递|照常投递|免审直发')
+        entry = self.library / 'memory_summary.md'
+        stamp = entry.stat().st_mtime_ns
+        self.build('--stage', 'p3', '--exclude-session', 'a', code=3)
+        self.assertEqual(stamp, entry.stat().st_mtime_ns)
+
+    def test_marking_the_same_projects_is_stable_across_order_and_scope(self):
+        self.two_projects()
+        self.build()
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            import knowledge
+            from library import Library
+            hints = {'cedar': '笔记待整理。', 'birch': '材料待提取。'}
+            knowledge.mark_pending(Library(self.library), hints)
+            files = [self.library / name for name in ('memory_summary.md', 'sources/manifest.json', 'MEMORY.md')]
+            before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in files]
+            knowledge.mark_pending(Library(self.library), dict(reversed(list(hints.items()))))
+            knowledge.mark_pending(Library(self.library), {'cedar': hints['cedar']})
+            self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in files])
+            self.assertEqual(self.read('memory_summary.md').count('先核对待处理项'), 2)
+
+    def test_invalid_evidence_marks_a_previously_published_project(self):
+        self.permission_then_hold()
+        self.build('--stage', 'p1', '--stage', 'p2')
+        (self.library / 'sources/sessions/claude/b.jsonl').unlink()
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_library': 1})
+        summary = self.read('memory_summary.md')
+        self.assertIn('笔记或依据待核对', summary)
+        self.assertNotRegex(summary, '可自动投递|照常投递|免审直发')
+
+    def test_first_composition_must_resolve_conflicting_permission_and_hold(self):
+        self.claude('a', ['允许自动投递日报。', '好。', '暂停投递日报。', '收到。'])
+        Model.override['compose'] = dict(body='- 允许自动投递日报。 [N1]\n- 暂停投递日报。 [N1]')
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+
+    def test_first_composition_cannot_publish_only_the_permission_from_history(self):
+        self.claude('p', ['允许自动投递日报。', '收到。', '先别发。', '好的。'])
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 发送已经暂停。 [s1]\n'
+                                         '### 经过\n- 以前允许投递。 [s1]')
+        Model.override['compose'] = dict(body='- 允许自动投递日报。 [N1]')
+        result = self.build(code=3)
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 投递暂停，等新的通知。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+
+    def test_conditions_for_lifting_a_hold_are_not_a_new_grant(self):
+        self.permission_then_hold()
+        Model.override['compose']['body'] = Model.override['compose']['body'].replace(
+            '### 已失效', '- 恢复投递须等用户明确指示。 [N1]\n- 不能据此前的授权推断可自动投递。 [N1]\n### 已失效')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        active = self.read().partition('### 已失效')[0]
+        self.assertIn('恢复投递须等用户明确指示', active)
+        self.assertNotIn('允许自动投递', active)
+
+    def test_restoring_requires_retiring_the_hold_and_history_does_not_block_later_changes(self):
+        self.permission_then_hold()
+        self.build()
+        self.claude('c', ['现在恢复，允许自动投递日报。', '好。'], start=120)
+        Model.override['compose'] = dict(body='- 允许自动投递日报。 [N1]')
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        Model.override['compose'] = dict(body='- 允许自动投递日报。 [N1]\n### 已失效\n'
+                                        '- 2026-12-03：暂停投递日报 → 允许自动投递日报 [N1]')
+        Model.override['summary'] = dict(overview='投递已恢复。')
+        self.build('--stage', 'p3')
+        self.claude('d', ['附件只放汇总表。', '好的。'], start=180)
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 允许自动投递日报。 [S1][S3]\n'
+                                         '- 附件只放汇总表。 [s1]\n### 经过\n- 曾暂停投递日报。 [S2]')
+        Model.override['compose'] = dict(body='- 附件只放汇总表。 [N1]')
+        self.build()
+        active = self.read().partition('### 已失效')[0]
+        self.assertIn('允许自动投递日报。', active)
+        self.assertIn('附件只放汇总表。', active)
+        self.assertNotIn('暂停投递日报', active)
+
+    def interrupt_summary(self, *, pending):
+        self.permission_then_hold()
+        self.build('--stage', 'p1', '--stage', 'p2')
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            import xmemory
+            from library import Library
+            write = Library.write_text
+            def interrupt(library, path, text):
+                write(library, path, text)
+                if path == 'memory_summary.md' and ('摘要待更新' in text) == pending:
+                    raise InterruptedError
+            with self.assertRaises(InterruptedError), mock.patch.object(Library, 'write_text', interrupt):
+                xmemory.main(['build', '--stage', 'p3', '--library', str(self.library), '--client', 'claude',
+                              '--provider', 'openai-compatible', '--model', 'fixture', '--run'])
+        self.assertIn('pending_summary', self.manifest())
+        Model.calls.clear()
+
+    def test_crash_after_pending_entry_does_not_leave_a_permanent_warning(self):
+        self.interrupt_summary(pending=True)
+        self.assertIn('摘要待更新', self.read('memory_summary.md'))
+        self.build('--stage', 'p3')
+        self.assertEqual(self.stages(), ['summary'])
+        self.assertNotIn('待处理', self.read('memory_summary.md'))
+        self.assertNotIn('pending_summary', self.manifest())
+        self.assertEqual(self.build('--stage', 'p3')['calls'], {})
+
+    def test_crash_after_final_entry_preserves_ownership_for_the_next_correction(self):
+        self.interrupt_summary(pending=False)
+        self.assertEqual(self.build('--stage', 'p3', run=False)['forecast']['p3_projects'], 0)
+        self.assertIn('pending_summary', self.manifest())
+        self.assertEqual(self.build('--stage', 'p3')['calls'], {})
+        self.assertNotIn('pending_summary', self.manifest())
+        self.claude('c', ['明确恢复投递。', '收到。'], start=120)
+        Model.override['compose'] = dict(body='- 恢复投递。 [N1]\n### 已失效\n- 2026-12-03：暂停投递日报 → 恢复投递 [N1]')
+        Model.override['summary'] = dict(overview='日报恢复投递。')
+        self.build()
+        self.assertIn('日报恢复投递。', self.read('memory_summary.md'))
+        self.assertNotIn('日报暂停。', self.read('memory_summary.md'))
+
+    def test_interrupted_summary_cannot_claim_an_edited_line(self):
+        self.interrupt_summary(pending=False)
+        summary = 'memory_summary.md'
+        self.write(summary, self.read(summary).replace('日报暂停。', '人工确认：仍需核对附件。'))
+        self.build('--stage', 'p3')
+        self.assertIn('人工确认：仍需核对附件。', self.read(summary))
+        self.assertIn('日报暂停。', self.read(summary))
 
     def test_bad_citations_leave_the_project_pending(self):
         self.two_projects()

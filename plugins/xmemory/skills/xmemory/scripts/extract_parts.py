@@ -77,8 +77,12 @@ def resume(library, entry, rows):
 
 
 def size(row):
-    # 留出消息编号、作者、转贴及旧记忆标记的字节。
-    return len(row['text'].encode('utf-8')) + 80
+    # 消息编号、作者、时间、转贴及旧记忆标记。切开长消息时每段都要重新标注。
+    return len(row['text'].encode('utf-8')) + overhead(row)
+
+
+def overhead(row):
+    return 80 + len(str(row.get('timestamp') or '').encode('utf-8'))
 
 
 def pieces(rows, capacity):
@@ -91,8 +95,11 @@ def pieces(rows, capacity):
             group, used = [], 0
         if length > capacity:
             raw, start, offset = row['text'].encode('utf-8'), 0, row.get('_start', 0)
-            while len(raw) - start > capacity - 80:
-                fragment = raw[start:start + capacity - 80].decode('utf-8', errors='ignore')
+            space = capacity - overhead(row)
+            if space <= 0:
+                raise Failure('invalid_budget', '预算不足以容纳一条消息')
+            while len(raw) - start > space:
+                fragment = raw[start:start + space].decode('utf-8', errors='ignore')
                 if not fragment:
                     raise Failure('invalid_budget', '预算不足以容纳一条消息')
                 offset += len(fragment)

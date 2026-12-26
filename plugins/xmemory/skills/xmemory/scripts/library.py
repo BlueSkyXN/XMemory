@@ -125,7 +125,7 @@ class Library:
                 raise Failure('invalid_library', '笔记的来源未登记，请检查清单')
             if entry['project'].casefold() != project.casefold():
                 raise Failure('source_reassigned', '旧笔记的依据已归入其他项目，请核对原章节、入口和新更正')
-            allowed = {entry['file'], entry.get('card')}
+            allowed = {entry['file']}
             sid = entry.get('session_id')
             if sid and entry['file'].startswith('sources/native/'):
                 thread = entry['client'] + ':' + sid
@@ -138,10 +138,24 @@ class Library:
                 elif '](../../sources/sessions/' in row[2]:
                     return False
             links = re.findall(r'\]\(\.\./\.\./([^)]+)\)', row[2])
+            if entry['file'].startswith('sources/sessions/'):
+                card = entry['file'].replace('sources/sessions/', 'sources/cards/', 1)
+                if card in links and (entry.get('card') == card or self._historical_card(entry, card)):
+                    allowed.add(card)
             if (not links or len(links) != row[2].count('](')
                     or any(link not in allowed or not self.file(link).is_file() for link in links)):
                 raise Failure('invalid_library', '笔记引用了缺失的文件或其他来源的路径')
         return True
+
+    def _historical_card(self, entry, path):
+        """整段重提后可能只剩 skip。旧笔记可链接原卡片，但不能再拿它归纳当前会话。"""
+        cards = self.rows(path)
+        if len(cards) != 1:
+            return False
+        card = cards[0]
+        return (all(card.get(k) == entry.get(k) for k in ('client', 'session_id'))
+                and isinstance(card.get('project'), str) and card['project'].casefold() == entry['project'].casefold()
+                and bool(card.get('events')) and card.get('checksum') == digest({k: v for k, v in card.items() if k != 'checksum'}))
 
     @staticmethod
     def keep(table, name, entry):

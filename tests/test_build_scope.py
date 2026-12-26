@@ -5,6 +5,145 @@ from tests.test_build import BIRCH, BuildFixture, LONG, Model
 
 
 class BuildScopeTests(BuildFixture):
+    def test_stage_completion_reports_remaining_work_even_when_skipped(self):
+        self.claude('s', ['附件只放汇总表。', '好。'])
+        self.claude('l', ['月末须核对财务意见。' + LONG, '明白。'], start=60)
+        self.claude('b', ['周报按周五生成。' + LONG, '收到。'], project=BIRCH)
+        collected = self.build('--no-model')
+        self.assertEqual(collected['stages'], ['p1'])
+        self.assertEqual((collected['status'], collected['coverage'], collected['next_stage']),
+                         ('complete', 'partial', 'p1'))
+        self.assertEqual(collected['pending']['p1_sessions'], 2)
+        self.assertEqual(collected['pending']['p2_projects'], 1)
+        self.assertFalse(list(self.library.glob('*.md')))
+        later = ('--stage', 'p2', '--stage', 'p3')
+        out = self.build(*later)
+        self.assertEqual(out['produced']['notes'], 1)
+        self.assertEqual(out['pending']['p1_sessions'], 2)
+        self.assertEqual(out['pending']['p2_projects'], 0)
+        self.assertTrue(any(d['code'] == 'pending_p1' for d in out['diagnostics']))
+        self.assertNotIn('compose', self.stages())
+        preview = self.build(*later, run=False)
+        self.assertEqual(preview['forecast']['p1_calls'], 0)
+        self.assertEqual(preview['next_stage'], 'p1')
+        self.assertEqual(preview['pending'], out['pending'])
+        selected = self.build('--project', 'cedar', '--stage', 'p3', run=False)
+        self.assertEqual(selected['pending']['p1_sessions'], 1)
+        scoped = self.build('--exclude-session', 'l', '--project', 'cedar', '--stage', 'p3', run=False)
+        self.assertEqual(scoped['pending']['p1_sessions'], 0)
+        done = self.build()
+        self.assertEqual((done['coverage'], done['next_stage']), ('complete', None))
+        self.assertFalse(any(done['pending'].values()))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_no_model_rejects_stage_without_collection(self):
+        for stage in ('p2', 'p3'):
+            result = self.build('--no-model', '--stage', stage, code=2)
+            self.assertEqual(result['error'], 'invalid_stage')
+        self.assertFalse(self.library.exists())
+        self.assertFalse(Model.calls)
+
+    def initial_permission(self):
+        self.claude('a', ['允许自动投递日报。', '收到。'])
+        Model.override['compose'] = dict(body='### 投递\n- 允许自动投递日报。收件范围仅限组内。 [N1]')
+        Model.override['summary'] = dict(overview='日报可自动投递。')
+        self.build()
+        summary = self.library / 'memory_summary.md'
+        self.assertIn('日报可自动投递', summary.read_text(encoding='utf-8'))
+        self.claude('b', ['暂停投递，等我确认。', '明白。'], start=60)
+        Model.override['compose'] = dict(body='- 日报暂停投递。 [N1]\n### 已失效\n'
+                                         '- 2026-12-02：允许自动投递日报 → 日报暂停投递 [N1]')
+        Model.override['summary'] = dict(overview='等候恢复投递。')
+        Model.calls.clear()
+        return summary
+
+    def test_notes_alone_retire_stale_navigation_until_composed(self):
+        summary = self.initial_permission()
+        old = (self.library / 'MEMORY.md').read_bytes()
+        out = self.build('--stage', 'p1', '--stage', 'p2')
+        self.assertEqual((out['status'], out['coverage'], out['next_stage']), ('complete', 'partial', 'p3'))
+        self.assertEqual(out['pending']['p3_notes'], 1)
+        self.assertEqual((self.library / 'MEMORY.md').read_bytes(), old)
+        stale = summary.read_text(encoding='utf-8')
+        self.assertIn('章节待更新', stale)
+        self.assertNotIn('日报可自动投递', stale)
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+        self.assertNotIn('章节待更新', summary.read_text(encoding='utf-8'))
+        active = (self.library / 'MEMORY.md').read_text(encoding='utf-8').partition('### 已失效')[0]
+        self.assertNotIn('允许自动投递', active)
+        self.assertIn('暂停投递', active)
+
+    def test_unfinished_distillation_cannot_be_hidden_by_p3_or_narrower_scope(self):
+        summary = self.initial_permission()
+        out = self.build('--max-calls', '1', code=3)
+        self.assertEqual(out['errors'], {'call_limit': 1})
+        self.assertEqual(out['next_stage'], 'p2')
+        self.assertEqual(out['pending']['p2_projects'], 1)
+        self.assertIn('待处理', summary.read_text(encoding='utf-8'))
+        self.assertNotIn('日报可自动投递', summary.read_text(encoding='utf-8'))
+        Model.calls.clear()
+        for args in [(), ('--exclude-session', 'b')]:
+            before = summary.stat().st_mtime_ns
+            preview = self.build('--stage', 'p3', *args, run=False)
+            self.assertEqual(summary.stat().st_mtime_ns, before)
+            out = self.build('--stage', 'p3', *args)
+            self.assertEqual(preview['coverage'], 'partial')
+            self.assertEqual(out['coverage'], 'partial')
+            self.assertIn('待处理', summary.read_text(encoding='utf-8'))
+            self.assertNotIn('日报可自动投递', summary.read_text(encoding='utf-8'))
+            self.assertFalse(Model.calls)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertNotIn('待处理', summary.read_text(encoding='utf-8'))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_model_cannot_dismiss_a_users_hold_as_an_empty_session_or_topic(self):
+        summary = self.initial_permission()
+        Model.override['distill'] = dict(skip='没有新增。')
+        out = self.build(code=3)
+        self.assertEqual(out['next_stage'], 'p2')
+        self.assertEqual(out['errors'], dict(invalid_answer=1))
+        self.assertNotIn('日报可自动投递', summary.read_text(encoding='utf-8'))
+        self.assertNotIn('s:claude:b', self.manifest()['packs'])
+        del Model.override['distill']
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.claude('c', ['取消授权，不再允许发送。', LONG], start=120)
+        Model.override['extract'] = dict(sessions=[dict(id='s1', skip='没有新增。')])
+        out = self.build(code=3)
+        self.assertEqual(out['next_stage'], 'p1')
+        self.assertEqual(out['errors'], dict(invalid_answer=1))
+        self.assertNotIn('extracted', self.manifest()['sessions']['claude:c'])
+
+    def test_offline_collection_leaves_markdown_untouched_but_reports_new_material(self):
+        summary = self.initial_permission()
+        before = summary.read_bytes(), summary.stat().st_mtime_ns
+        offline = self.build('--no-model')
+        self.assertEqual((offline['coverage'], offline['next_stage']), ('partial', 'p2'))
+        self.assertEqual((summary.read_bytes(), summary.stat().st_mtime_ns), before)
+        out = self.build('--stage', 'p3')
+        self.assertEqual((out['coverage'], out['next_stage']), ('partial', 'p2'))
+        self.assertNotIn('日报可自动投递', summary.read_text(encoding='utf-8'))
+        self.assertFalse(Model.calls)
+
+    def test_repeating_a_finished_stage_does_not_clear_a_new_notes_pending_source(self):
+        summary = self.initial_permission()
+        # 暂停要求另成一篇笔记，旧章节暂时只引用第一条会话。
+        Model.override['group'] = dict(topics=[dict(title='暂停', members=['s1'], note=None)])
+        self.build('--stage', 'p1', '--stage', 'p2')
+        self.assertEqual(len(self.manifest()['projects']['cedar']['notes']), 2)
+        self.build('--stage', 'p2')
+        self.build('--no-model')
+        Model.calls.clear()
+        limited = self.build('--stage', 'p3', '--exclude-session', 'b')
+        self.assertEqual(limited['coverage'], 'partial')
+        self.assertIn('pending_scope', [item['code'] for item in limited['diagnostics']])
+        self.assertFalse(Model.calls)
+        self.assertIn('待处理', summary.read_text(encoding='utf-8'))
+        Model.override['compose'] = dict(body='- 日报暂停投递。 [N2]\n### 已失效\n'
+                                         '- 2026-12-02：允许自动投递日报 → 日报暂停投递 [N1]、[N2]')
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+        self.assertNotIn('待处理', summary.read_text(encoding='utf-8'))
+        self.assertNotIn('waiting_sources', self.manifest())
+
     def test_exclusion_reaches_pending_cards_notes_and_preview(self):
         self.claude('short', ['不应加工的短记录。', '收到。'])
         self.claude('long', ['单会话提取也不能见到我。' + LONG, '明白。'])

@@ -36,13 +36,13 @@ class ExtractTests(fixture.BuildFixture):
         prompt = fixture.Model.calls[-1][1]
         self.assertNotIn('[m1 ', prompt)
         self.assertIn('周末改为计划乙。', prompt)
-        self.assertIn('[m5 用户] 不对，改周一。', prompt)
+        self.assertIn('[m5 用户，2026-12-01T09:04:00Z] 不对，改周一。', prompt)
         self.assertEqual([e['refs'] for e in self.card()['events']], [['m1'], ['m3'], ['m5']])
         self.claude('a', original[:2] + ['改为计划丙。', '周一开始。', '用最新版。', '收到。'])
         self.p1()
         prompt = fixture.Model.calls[-1][1]
         self.assertNotIn('[m1 ', prompt)
-        self.assertIn('[m3 用户] 改为计划丙。', prompt)
+        self.assertIn('[m3 用户，2026-12-01T09:02:00Z] 改为计划丙。', prompt)
         self.assertNotIn('计划乙', prompt)
         events = self.card()['events']
         self.assertEqual([e['refs'] for e in events], [['m1'], ['m3'], ['m5']])
@@ -82,6 +82,46 @@ class ExtractTests(fixture.BuildFixture):
             fragments.append(re.search(r'^\[m1 用户[^\]]*\] (.*)$', prompt, re.M).group(1))
         self.assertEqual(''.join(fragments), text)
         self.assertTrue(all(e['refs'] == ['m1'] for e in self.card()['events']))
+
+    def test_event_times_come_from_each_cited_message_across_days(self):
+        self.claude('a', ['确认发送。' + fixture.LONG, '好。', '暂停发送。', '收到。', '改为只生成。', '好。'])
+        path = next(self.home.rglob('a.jsonl'))
+        rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        for row in rows[4:]:
+            row['timestamp'] = row['timestamp'].replace('12-01', '12-02')
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        fixture.Model.override['extract'] = dict(sessions=[dict(id='s1', title='日报', events=[
+            dict(type='decision', text='用户确认发送。', refs=['m1']),
+            dict(type='correction', text='用户暂停发送，次日改为只生成。', refs=['m3', 'm5'], timestamp='1999-12-31')])])
+        self.build('--stage', 'p1', '--stage', 'p2')
+        prompts = {stage: text for stage, text, _ in fixture.Model.calls}
+        for ref, stamp in [('m1', '2026-12-01T09:00:00Z'), ('m3', '2026-12-01T09:02:00Z'), ('m5', '2026-12-02T09:04:00Z')]:
+            self.assertIn('[%s 用户，%s]' % (ref, stamp), prompts['extract'])
+            self.assertIn('%s %s' % (ref, stamp), prompts['distill'])
+        self.assertNotIn('1999-12-31', prompts['distill'])
+        self.assertEqual(self.build('--stage', 'p1', '--stage', 'p2')['calls'], {})
+
+    def test_skipped_revision_keeps_only_a_verified_historical_card_link(self):
+        self.claude('a', ['初版日报要求。' + fixture.LONG, '好的。'])
+        self.build()
+        card = self.library / self.manifest()['sessions']['claude:a']['card']
+        before = card.read_bytes()
+        self.claude('a', ['一次性素材。' + fixture.LONG, '收到。'])
+        fixture.Model.override['extract'] = dict(sessions=[dict(id='s1', skip='一次性素材')])
+        self.assertEqual(self.build()['calls'], dict(p1=1))
+        self.assertNotIn('card', self.manifest()['sessions']['claude:a'])
+        self.assertEqual(card.read_bytes(), before)
+        self.claude('b', ['补充月末要求。', '好的。'], start=20)
+        fixture.Model.calls.clear()
+        self.assertEqual(self.build()['produced']['notes'], 1)
+        self.assertFalse(any('初版日报要求' in text or '一次性素材' in text for _, text, _ in fixture.Model.calls))
+        self.assertEqual(self.build()['calls'], {})
+        # 另一条会话的卡片即使校验和正确，也不能顶替旧链接。
+        fixture.Model.override.clear()
+        self.claude('c', ['其他主题。' + fixture.LONG, '收到。'], start=30)
+        self.p1()
+        card.write_bytes((self.library / self.manifest()['sessions']['claude:c']['card']).read_bytes())
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], dict(invalid_library=1))
 
     def test_untrusted_output_must_have_local_evidence_or_explicit_skip(self):
         self.claude('a', ['日报择期生成。' + fixture.LONG, '好的。'])

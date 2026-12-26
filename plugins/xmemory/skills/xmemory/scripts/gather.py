@@ -131,7 +131,7 @@ def turns(events):
     return kept, dropped
 
 
-def verdict(rows):
+def verdict(rows, *, fork=False):
     """不值得加工的会话只在清单里留原因。"""
     users = [r for r in rows if r['role'] == 'user']
     if not users:
@@ -139,7 +139,7 @@ def verdict(rows):
     if any(MARK in r['text'][:200] for r in users[:2]):
         return 'pipeline'
     # 中文一句短话往往就是决定，只跳过寒暄和单独的应答。
-    if len(users) == 1 and FOLLOW_UP.fullmatch(users[0]['text']):
+    if not fork and len(users) == 1 and FOLLOW_UP.fullmatch(users[0]['text']):
         return 'trivial'
     return None
 
@@ -199,9 +199,13 @@ def _window(events, args, gaps):
     return selected, dropped
 
 
+def _directories(rows):
+    return [p for row in rows for p in (row.get('projects') or [row.get('project')]) if p]
+
+
 def _project(rows, extra=None):
     """只有各来源指向同一项目，才可按项目取材。同线程缺少路径的副本沿用已核实路径。"""
-    paths = [p for row in rows for p in (row.get('projects') or [row.get('project')]) if p]
+    paths = _directories(rows)
     if extra:
         paths.append(extra)
     names = {project_name(p).casefold() for p in set(paths)}
@@ -217,6 +221,37 @@ def _child(client, row):
             (client == 'antigravity' and row.get('parent_session_id')) or
             (client == 'codex' and (row.get('thread_source') in ('subagent', 'guardian_review') or
                                     (row.get('agent_path') or '').startswith('/root/'))))
+
+
+def _workspace(path):
+    """项目名供筛选，分叉判重另核对实际目录。Git 子目录和链接工作树共用主仓库根。"""
+    if not path or not Path(path).root:
+        return None
+    try:
+        path, home = Path(path).resolve(), Path.home()
+        for folder in (path, *path.parents):
+            if folder == home or not folder.name:
+                break
+            marker = folder / '.git'
+            if marker.is_dir():
+                return folder
+            if marker.is_file():
+                line = marker.read_text(encoding='utf-8').strip()
+                if line.startswith('gitdir:'):
+                    target = (folder / line[7:].strip()).resolve()
+                    if target.parent.name == 'worktrees' and target.parent.parent.name == '.git':
+                        return target.parent.parent.parent
+                return folder
+        return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _fork_stamp(stamp, parent, sid, roots):
+    # 只重读旧版可能裁掉上下文或误认父线程的分叉，其他会话仍复用原指纹。
+    if not parent:
+        return stamp
+    return digest([stamp, 'fork-v2', str(roots.get(sid)), str(roots.get(parent))])
 
 
 def _prefixes(rows):
@@ -248,6 +283,12 @@ def _inherit(kept, seen, sid, started, parent):
             matches = [key for key, stamp in candidates.items() if key != sid and stamp and stamp < started]
             if len(matches) == 1:
                 count, owner = end, matches[0]
+    if count and count < len(kept) and kept[count]['role'] == 'user':
+        # 前缀以完整回答结束。只从本分叉已筛选的问答中保留短答所依赖的上一句。
+        reply = kept[count]['text']
+        if FOLLOW_UP.fullmatch(reply) or (len(reply) <= 12 and (
+                kept[count - 1]['text'].endswith(('?', '？')) or reply.startswith(('先别', '不对', '不要', '暂停', '取消')))):
+            count -= 1
     return count, owner
 
 
@@ -486,7 +527,8 @@ def _session_inventory(task, args, library, report):
                 continue
         parents = {r.get('parent_session_id') for r in rows} - {None, sid}
         links.update((parent, sid) for parent in parents)
-        meta[sid] = dict(rows[0], project=path, parent=next(iter(parents)) if len(parents) == 1 else None,
+        meta[sid] = dict(rows[0], project=path, directories=set(_directories(rows)),
+                         parent=next(iter(parents)) if len(parents) == 1 else None,
                          segments=len({r['source'] for r in rows if r.get('segment_sources')} | missing))
     pages[0]['items'] = [row for sid in meta for row in groups[sid]]
     for page in pages[1:]:
@@ -510,13 +552,19 @@ def sessions(client, args, library, report, preview):
     task.since, task.until = args.since, args.until
     current, meta, children, links = _session_inventory(task, args, library, report)
     bounds = _bounds(args)
+    workspaces = {path: _workspace(path) for path in {p for row in meta.values() for p in row['directories']}}
+    roots = {}
+    for sid, row in meta.items():
+        # 同一会话的文件和数据库可能记录了不同目录，无法唯一归属时不据正文推断分叉。
+        candidates = {workspaces[p] for p in row['directories']}
+        roots[sid] = candidates.pop() if len(candidates) == 1 else None
     todo = {}
     for key, copies in current.items():
         sid = key.partition(':')[2]
         name = client + ':' + sid
         old = library.sessions.get(name)
         stamp = digest([GATHER_VERSION, copies, meta[sid]['parent'], project_name(meta[sid]['project'])])
-        if (old and old.get('stamp') == stamp and not old.get('gaps')
+        if (old and old.get('stamp') == _fork_stamp(stamp, old.get('parent'), sid, roots) and not old.get('gaps')
                 and (old.get('skip') or library.file(old['file']).is_file())):
             if not in_window(old, args, library):
                 previous = old.get('window')
@@ -586,32 +634,47 @@ def sessions(client, args, library, report, preview):
     # 原件可能补充清单缺失的父线程信息。写入任何分叉前再次核对整条祖先链。
     exclude_descendants(task, library, links)
     # 首次命中同一项目时才查旧正文。更新较早会话不能把后面的会话当成祖先。
-    projects = {project_name(meta[sid]['project']) for _, sid, *_ in ready} - {GENERAL}
+    needed = {roots[sid] for _, sid, *_ in ready} - {None}
     seen = defaultdict(lambda: defaultdict(dict))
     for old in library.sessions.values():
         if (old['client'] != client or old['session_id'] not in meta or old['session_id'] in todo
-                or not old.get('file') or old.get('window') or old.get('parent') or old['project'] not in projects
+                or not old.get('file') or old.get('window') or old.get('parent') or old['project'] == GENERAL
+                or roots[old['session_id']] not in needed
                 or not in_window(old, args, library) or ('s', client + ':' + old['session_id']) in library.unavailable):
             continue
         for _, _, value in _prefixes(library.rows(old['file'])):
-            seen[old['project']][value][old['session_id']] = source_time(old['started'])
+            seen[old['project'], roots[old['session_id']]][value][old['session_id']] = source_time(old['started'])
     for start, sid, kept, dropped, entry, pipeline in sorted(
             ready, key=lambda item: (item[0] or now, bool(item[4]['parent']), item[1])):
         if ('s', client + ':' + sid) in library.unavailable:
             report['excluded'] += 1
             continue
         project = project_name(meta[sid]['project'])
-        if project in projects and not entry['window'] and not pipeline and not verdict(kept):
-            count, parent = _inherit(kept, seen[project], sid, start, entry['parent'])
+        if project != GENERAL and roots[sid] and not entry['window'] and not pipeline and not verdict(kept):
+            history = seen[project, roots[sid]]
+            count, parent = _inherit(kept, history, sid, start, entry['parent'])
             if count:
                 dropped['inherited'] = sum(r['role'] != 'tool' for r in kept[:count])
                 kept = kept[count:]
                 entry['parent'] = parent
             if not entry['parent']:
                 for _, _, value in _prefixes(kept):
-                    seen[project][value][sid] = start
+                    history[value][sid] = start
+        entry['stamp'] = _fork_stamp(entry['stamp'], entry['parent'], sid, roots)
         entry.update(branch='fork' if entry['parent'] else 'main', dropped={k: v for k, v in dropped.items() if v})
         _store(client, library, report, preview, meta[sid], entry, kept, pipeline)
+
+    # 同名项目仍按用户指定的名称筛选。只报告本轮可用会话中有歧义的项目数。
+    by_name = defaultdict(set)
+    for sid, root in roots.items():
+        name = client + ':' + sid
+        saved = library.sessions.get(name)
+        if (root and saved and not saved.get('skip') and saved['project'] != GENERAL
+                and ('s', name) not in library.unavailable):
+            by_name[saved['project'].casefold()].add(root)
+    collisions = sum(len(paths) > 1 for paths in by_name.values())
+    if collisions:
+        report['gaps']['project_name_collision'] += collisions
 
 
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
@@ -620,7 +683,7 @@ def _store(client, library, report, preview, meta, entry, kept, pipeline):
     fallback = meta.get('created_at') or meta.get('updated_at')
     entry.update(client=client, session_id=sid, project=project_name(meta.get('project')), directory=meta.get('project'),
                  time_bounds=True, started=min(stamps, key=source_time, default=fallback), ended=max(stamps, key=source_time, default=fallback),
-                 title=meta.get('title'), skip='pipeline' if pipeline else verdict(kept),
+                 title=meta.get('title'), skip='pipeline' if pipeline else verdict(kept, fork=bool(entry['parent'])),
                  messages=sum(r['role'] != 'tool' for r in kept), chars=sum(len(r['text']) for r in kept))
     for name in ('process', 'inherited'):
         report[name] += entry['dropped'].get(name, 0)

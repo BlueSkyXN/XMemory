@@ -11,6 +11,17 @@ from tests.test_build import BuildFixture, CEDAR, LONG, Model, SCRIPTS
 
 
 class DistillTests(BuildFixture):
+    def test_a_hold_must_not_be_described_as_continuing_permission(self):
+        self.claude('a', ['允许自动投递日报。', '收到。', '先别发。', '好的。'])
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 投递许可仍然有效，但发送暂停。 [s1]')
+        invalid = self.build(code=3)
+        self.assertEqual(invalid['errors'], {'invalid_answer': 1})
+        self.assertEqual(invalid['retries'], {'p2': 1})
+        self.assertFalse(list(self.library.rglob('*.md')))
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 发送暂停，不能推断许可仍然有效。 [s1]\n'
+                                         '### 经过\n- 此前曾获准投递。 [s1]')
+        self.assertEqual(self.build('--stage', 'p2')['produced']['notes'], 1)
+
     def codex_with_summary(self, summary='拟定周五发布，仅群组甲。'):
         sid = '00000000-0000-4000-8000-000000000052'
         folder = self.home / '.codex/sessions/2026/12/01'
@@ -62,7 +73,8 @@ class DistillTests(BuildFixture):
         prompt = next(text for stage, text, _ in Model.calls if stage == 'distill')
         self.assertIn('先别发', prompt)
         self.assertIn('样张现已暂停发送', prompt)
-        self.assertIn('2026-12-02', prompt)
+        self.assertIn('（m3 2026-12-02T09:00:00Z）', prompt)
+        self.assertIn('（m4 2026-12-02T09:01:00Z）', prompt)
         blocks = Model.blocks(prompt)
         self.assertEqual([label[:1] for label, _, _ in blocks], ['n', 's'])
         self.assertNotIn('先别发', blocks[0][2])
@@ -147,6 +159,64 @@ class DistillTests(BuildFixture):
         self.build('--max-calls', 1)
         self.assertEqual(self.stages(), ['group', 'distill', 'compose', 'summary'])
         self.assertEqual(self.build()['calls'], {})
+
+    def test_manual_note_stays_for_composition_but_is_not_rewritten(self):
+        self.claude('a', ['日报每周五生成。', '收到。'])
+        self.build()
+        note, = (self.library / 'notes').rglob('*.md')
+        manual = note.read_text(encoding='utf-8').replace('结论。', '人工批注：月末仍等确认。')
+        note.write_text(manual, encoding='utf-8')
+        self.claude('b', ['日报改为周四。', '好。', '更正，改在周三。', '好的。'], start=10)
+        Model.calls.clear()
+        self.build()
+        self.assertEqual(note.read_text(encoding='utf-8'), manual)
+        self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 2)
+        self.assertFalse(any('人工批注' in text for stage, text, _ in Model.calls if stage in ('group', 'distill')))
+        self.assertTrue(any('人工批注' in text for stage, text, _ in Model.calls if stage == 'compose'))
+        prompt = next(text for stage, text, _ in Model.calls if stage == 'distill')
+        self.assertIn('（m1 2026-12-01T09:10:00Z）', prompt)
+        self.assertIn('（m3 2026-12-01T09:12:00Z）', prompt)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_edit_during_model_call_forces_regrouping(self):
+        self.claude('a', ['日报按天生成。', '好的。'])
+        self.build()
+        note, = (self.library / 'notes').rglob('*.md')
+        manual = note.read_text(encoding='utf-8').replace('结论。', '人工修订。')
+        self.claude('b', ['日报周末暂停。', '好。'], start=10)
+        def edit(user):
+            note.write_text(manual, encoding='utf-8')
+            return dict(title='日报', body='- 旧规则 [S1]\n- 周末暂停 [s1]')
+        Model.override['distill'] = edit
+        self.assertEqual(self.build('--stage', 'p1', '--stage', 'p2', code=3)['errors'], dict(note_changed=1))
+        self.assertNotIn('s:claude:b', self.manifest()['packs'])
+        self.assertNotIn('pending_note', self.manifest())
+        Model.override.clear()
+        self.build()
+        self.assertEqual(note.read_text(encoding='utf-8'), manual)
+        self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 2)
+
+    def test_date_only_fingerprints_reuse_completed_short_and_long_material(self):
+        self.claude('short', ['日报每周五生成。', '收到。'])
+        self.claude('long', ['月末等财务确认。' + LONG, '明白。'], start=10)
+        self.build()
+        manifest = self.manifest()
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+            from refine import transcript
+        short, long = (manifest['sessions']['claude:' + sid] for sid in ('short', 'long'))
+        card = json.loads((self.library / long['card']).read_text(encoding='utf-8'))
+        short_body = '[用户] 日报每周五生成。（2026-12-01 m1）\n[助手报告] 收到。（2026-12-01 m2）'
+        long_body = '摘要：摘要\n- 用户决定：%s（m1）' % card['events'][0]['text']
+        manifest['packs']['s:claude:short'] = digest([transcript('s', short, []), short_body, None])
+        manifest['packs']['s:claude:long'] = digest([transcript('s', dict(long, title=card['title']), []), long_body, None])
+        path = self.library / 'sources/manifest.json'
+        path.write_text(json.dumps(manifest), encoding='utf-8')
+        self.assertEqual(self.build()['calls'], {})
+        self.claude('short', ['日报每周五生成。', '收到。', '更正，先暂停。', '明白。'])
+        Model.calls.clear()
+        self.assertIn('p2', self.build()['calls'])
+        self.assertTrue(any('m3 2026-12-01T09:02:00Z' in text for stage, text, _ in Model.calls if stage == 'distill'))
 
     def test_invalid_response_is_not_a_skip(self):
         self.claude('a', ['日报月末先等我确认。', '好的。'])
