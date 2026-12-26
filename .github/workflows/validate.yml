@@ -62,7 +62,20 @@ jobs:
 
   runtime-python39:
     # 技能运行时要能在 macOS 自带的 python3（3.9）上跑；Ubuntu 26.04 无预编译 3.9，固定 24.04。
-    name: Skill runtimes on Python 3.9
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Skill runtimes on Python 3.9
+            modules: >-
+              tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection
+              tests.test_client_readers tests.test_client_memory tests.test_client_runtime
+              tests.test_file_first tests.test_reader_scope tests.test_dual_sources
+          - check: Three-stage pipeline on Python 3.9
+            modules: >-
+              tests.test_build tests.test_build_scope tests.test_build_gather
+              tests.test_build_extract tests.test_build_distill tests.test_build_knowledge
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -76,8 +89,8 @@ jobs:
         uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: "3.9"
-      - name: Run runtime and reader tests
-        run: python -B -m unittest tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection tests.test_build tests.test_build_scope tests.test_build_gather tests.test_build_extract tests.test_build_distill tests.test_build_knowledge tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources -v
+      - name: Run runtime tests
+        run: python -B -m unittest ${{ matrix.modules }} -v
 
   runtime-windows:
     name: Memory checks and readers on Windows
