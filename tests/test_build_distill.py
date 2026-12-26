@@ -1,16 +1,49 @@
 """P2 复用旧摘要、保留更正、追溯依据和中断续跑。"""
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 import re
 import sqlite3
 import sys
+from threading import Lock
 from unittest import mock
 
-from tests.test_build import BuildFixture, CEDAR, LONG, Model, SCRIPTS
+from tests import test_build as fixture
+from tests.test_build import CEDAR, LONG, Model, SCRIPTS
 
 
-class DistillTests(BuildFixture):
+class NoteBuildFixture(fixture.BuildFixture):
+    """P2、P3 多轮测试复用解释器，每轮仍从隔离库重读进度。独立进程入口由 test_build 覆盖。"""
+
+    def build(self, *args, code=0, client='claude', run=True):
+        if fixture.CLI != SCRIPTS / 'xmemory.py':
+            # 对照其他版本时必须加载对应版本的模块。
+            return super().build(*args, code=code, client=client, run=run)
+
+        reader_lock = Lock()
+
+        def read(script, argv, pages):
+            # 采集可并发读取多个来源。标准输出是进程共享的，逐次捕获真实读取器的 JSON。
+            with reader_lock, redirect_stdout(StringIO()) as output, mock.patch.object(sys, 'path', [str(script.parent), *sys.path]):
+                from client_readers import cli
+                status = cli.main(script.parents[1].name.removeprefix('read-'), argv)
+            raw = output.getvalue()
+            lines = raw.encode().splitlines() if pages else [raw]
+            return status, [json.loads(line) for line in (lines[-1:] if status else lines)]
+
+        argv = ['build', '--library', str(self.library), '--client', client, '--provider', 'openai-compatible',
+                '--model', 'fixture', *(['--run'] if run else []), *map(str, args)]
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]), \
+                redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+            import xmemory
+            with mock.patch.object(xmemory.sources, '_one_shot', read):
+                result = xmemory.main(argv)
+        self.assertEqual(result, code, (output.getvalue() + errors.getvalue())[:1500])
+        return json.loads(output.getvalue())
+
+
+class DistillTests(NoteBuildFixture):
     def initial_delivery(self):
         self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。'])
         Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 允许自动发送日报。 [s1]\n'

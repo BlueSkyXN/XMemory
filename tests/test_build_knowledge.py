@@ -8,12 +8,13 @@ import unittest
 from unittest import mock
 
 from tests import test_build as fixture
+from tests.test_build_distill import NoteBuildFixture
 from tests.test_xmemory_status import status
 
 Model = fixture.Model
 
 
-class KnowledgeTests(fixture.BuildFixture):
+class KnowledgeTests(NoteBuildFixture):
 
     def test_conflicting_permission_inside_a_single_claim_is_not_published(self):
         self.claude('a', ['之前允许投递日报，现在暂停发送。', '明白。'])
