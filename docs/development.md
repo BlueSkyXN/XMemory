@@ -8,7 +8,7 @@
 |---|---|
 | `plugins/xmemory/skills/` | 三个正式技能、模板、参考与只读 status |
 | `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点和 Markdown 分析、`sections.py` 只读章节及分页、`sources.py` 取材、`changes.py` 比较清单、`overview.py` 识别整合记忆与活动线索、`extraction.py` 会话分段与引用校验 |
-| 同目录的流水线模块 | `pipeline.py` 命令入口，`gather.py` 采集与清洗，`refine.py` 三道的提示词、核对与写入，`library.py` 分层库读写，`model.py` 直连接口和客户端命令 |
+| 同目录的流水线模块 | `pipeline.py` 命令与范围，`gather.py` 采集与清洗，`extract_parts.py` 分段与断点，`refine.py` 单会话提取和跨会话归纳，`knowledge.py` 章节、归档与入口，`library.py` 库读写和出处，`model.py` 直连接口和客户端命令 |
 | `tools/xmemory_openai.py` | 可选的独立 SDK 适配器，由明确的供应商指令调用 |
 | `tools/build_standalone.py` | 将相同的 CLI 与六端读取器组装到独立目录。`standalone.py` 处理输入和配置，`collection.py` 执行一轮采集，`progress.py` 管理私有进度 |
 | `tools/client_readers/` | 六端读取器公共维护源及两份输出契约 |
@@ -69,6 +69,8 @@ python3 -B -m unittest discover -s tests -v
 | 复用、单次程序、Agent 和可选供应商 | `tests.test_xmemory_pipeline`、`tests.test_xmemory_provider` |
 | 批量读取、调用限额、中断与按进度恢复 | `tests.test_collection`、`tests.test_dual_sources` |
 | 三道流水线、三种接口协议和客户端命令 | `tests.test_build` |
+| 范围、清洗、分段恢复、主题归纳与知识维护 | `tests.test_build_scope`、`tests.test_build_gather`、`tests.test_build_extract`、`tests.test_build_distill`、`tests.test_build_knowledge` |
+| 四端公开夹具和三轮离线采集 | `tests.test_three_stage_fixture` |
 | status、入口精简、章节选择、续读与库内链接判断 | `tests.test_xmemory_status` |
 | 会话读取与引用 | `tests.test_client_readers` |
 | 原生记忆与项目候选 | `tests.test_client_memory` |
@@ -76,7 +78,9 @@ python3 -B -m unittest discover -s tests -v
 | 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope`、`tests.test_dual_sources` |
 | 清单、技能结构与打包 | `tests.test_package` |
 
-运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection tests.test_build tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+运行时兼容检查使用现有 Python 3.9 解释器执行 [Validate 工作流](../.github/workflows/validate.yml)中 `runtime-python39` 的模块列表。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+
+三道流水线的程序测试使用本机模型替身。改动选材、提示词或引用规则时，另用[四端虚构样本](../evals/three-stage/README.md)核对首次加工、追加更正、无变化复用和新会话召回。调用真实模型前先明确授权、可发送材料和预算，失败轮与私有证据留在本地。
 
 用 `python3 -B evals/reader-performance/benchmark.py --baseline <基线源码目录> --rounds 5` 对照同一台机器上的两个版本。基线可从 `4c2e01c` 导出到新目录。脚本只用临时目录中的合成数据，交替运行两个版本，核对完整 JSON 后报告中位耗时。单元测试另查启动次数、完整扫描次数和隐私边界，不用绝对毫秒数判定 CI 成败。
 
@@ -97,7 +101,7 @@ python3 -B tools/verify_release.py dist/release-check
 
 构建还生成各包外部 `.zip.sha256` 与内部 `SHA256SUMS`。归档文件名来自插件清单版本；写入 ZIP 使用固定时间与权限，便于比较相同载荷的构建结果。构建拒绝覆盖已有归档。
 
-独立脚本在源码仓库中单独构建，保留现有发行附件清单。测试将输出目录移动到独立位置，用合成输入运行，检查调用上限、增量、日期、失败续跑和正式库隔离。使用方式见[脚本采集说明](../plugins/xmemory/skills/xmemory/references/collection.md)。
+独立脚本在源码仓库中单独构建，保留现有发行附件清单。测试将输出目录移到独立位置，用合成输入核对 `p1` 预览、`build --no-model` 实际采集和正式库隔离。目录中同时附带[脚本采集说明](../plugins/xmemory/skills/xmemory/references/collection.md)和[批量加工说明](../plugins/xmemory/skills/xmemory/references/build.md)。
 
 ```bash
 python3 -B tools/build_standalone.py --output dist/xmem-cli

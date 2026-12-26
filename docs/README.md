@@ -10,6 +10,7 @@
 - [比较两次来源清单](../plugins/xmemory/skills/xmemory/references/changes.md)
 - [用三道流水线生成分层记忆库](../plugins/xmemory/skills/xmemory/references/build.md)
 - [三道流水线的设计说明](pipeline-design.md)
+- [四端样本、短更正与新会话召回评测](../evals/three-stage/README.md)
 - [独立提取和增量采集](../plugins/xmemory/skills/xmemory/references/collection.md)
 - [换机和合并](../plugins/xmemory/docs/usage.md#换机和合并)
 - [两份 XMemory 的合并评测](../evals/portable/README.md)

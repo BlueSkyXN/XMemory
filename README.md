@@ -73,17 +73,18 @@ dist/xmem-cli/xmem collect --client codex --client claude --dry-run
 
 | 道 | 做什么 | 落库位置 |
 |---|---|---|
-| P1 | 程序采集、清洗、去重，每条会话至多一次模型提取 | `sources/` |
-| P2 | 跨会话按主题归纳 | `notes/` |
-| P3 | 对照已有章节更新当前知识、总摘要和索引 | `MEMORY.md`、`memory_summary.md` |
+| P1 | 采集、清洗、去重。短会话直接交给 P2，长会话可分段提取和续跑 | `sources/` |
+| P2 | 分开引用原生摘要和对话原件，按项目和主题归纳决定、更正与依据 | `notes/` |
+| P3 | 对照已有章节更新当前知识，保留人工内容，刷新总摘要和索引 | `MEMORY.md`、`memory_summary.md` |
 
 ```bash
 xm=plugins/xmemory/skills/xmemory/scripts/xmemory.py
-python3 -B "$xm" build --since 2026-12-01                          # 预览
-python3 -B "$xm" build --since 2026-12-01 --project cedar --run    # 先跑一个项目
+python3 -B "$xm" build --project cedar --since 2026-12-01                   # 只读预览
+python3 -B "$xm" build --project cedar --since 2026-12-01 --no-model --run  # 只采集
+python3 -B "$xm" build --project cedar --since 2026-12-01 --run             # 用选定模型加工
 ```
 
-模型可以是直接请求的兼容接口，也可以是 `agy`、`claude` 的非交互模式。用法、目录和取舍规则见[三道流水线](plugins/xmemory/skills/xmemory/references/build.md)，设计依据见[设计说明](docs/pipeline-design.md)。
+默认预览不写库。只需要对话时加 `--sessions-only`，排除原生记忆和已有摘要缓存。用模型运行前先确认材料范围和渠道，选中的内容可能发往外部并产生费用。模型可以是兼容接口或 `agy`、`claude` 的非交互模式。遇到调用上限可按原参数续跑。详见[运行与恢复](plugins/xmemory/skills/xmemory/references/build.md)、[分层设计](docs/pipeline-design.md)和[跨轮评测](evals/three-stage/README.md)。
 
 ## CLI 和 Skill 怎么配合
 
@@ -97,7 +98,7 @@ python3 -B "$xm" reuse --client codex --source both
 python3 -B "$xm" extract --client antigravity --session ID --dry-run
 ```
 
-已有原生记忆直接复用。需要从 Session 提取时，P1 可交给当前 Agent 或明确选用的单次模型程序。P2 由一个 Agent 整合三层 Markdown。默认不调用外部模型。可选 SDK 适配器支持 Codex 当前自定义渠道或独立配置的兼容渠道，能选择 Responses 或 Chat Completions。详见[提取流程与命令](plugins/xmemory/skills/xmemory/references/pipeline.md)。
+日常维护正式库时，已有原生记忆直接复用。需要从 Session 提取时，可交给当前 Agent 或明确选用的单次模型程序，由一个 Agent 整合三层 Markdown。默认不调用外部模型。可选 SDK 适配器支持 Codex 当前自定义渠道或独立配置的兼容渠道，能选择 Responses 或 Chat Completions。详见[提取流程与命令](plugins/xmemory/skills/xmemory/references/pipeline.md)。
 
 需要补充上次以来的材料时，用 [changes](plugins/xmemory/skills/xmemory/references/changes.md) 对照两轮私有清单。它会区分正文更新、新增版本、副本移动和来源缺口。原生摘要减少时保留共享库已有的决定与例外。会话清单只提示哪里可能有新问答。
 
