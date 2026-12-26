@@ -21,7 +21,9 @@ def build(output: Path):
     (output/'xmem').chmod(0o755)
     shutil.copyfile(ROOT/'tools/xmemory_openai.py', output/'xmemory_openai.py')
     shutil.copyfile(ROOT/'LICENSE', output/'LICENSE')
-    shutil.copyfile(ROOT/'plugins/xmemory/skills/xmemory/references/collection.md', output/'README.md')
+    references = runtime.parent / 'references'
+    shutil.copyfile(references/'collection.md', output/'README.md')
+    shutil.copyfile(references/'build.md', output/'build.md')
     for skill in SKILLS.values():
         src = plugin/'skills'/skill/'scripts'
         dst = output/'readers'/skill/'scripts'

@@ -139,6 +139,21 @@ def smoke(directory, xmemory, readers):
                 result = json.loads(run(package / "skills" / skill / "scripts/read.py", "memory", "files", "--format", "jsonl"))
                 require(result["client"] == client and result["items"] == [], f"请检查打包后的 {skill} 入口")
 
+        # 从完整市场包实际读取一份合成会话，独立库预览、写入和后两道的读取共用同一入口。
+        source = home / '.claude/projects/-demo-Maple/week.jsonl'
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps(dict(type='user', uuid='one', sessionId='week', cwd='/demo/Maple',
+                                          timestamp='2020-01-01T12:00:00Z',
+                                          message=dict(role='user', content='周报只供内部查看。'))) + '\n', encoding='utf-8')
+        library = base / 'library'
+        pipeline = [full / 'plugins/xmemory/skills/xmemory/scripts/xmemory.py', 'build', '--library', library,
+                    '--client', 'claude', '--project', 'Maple']
+        require(json.loads(run(*pipeline))['status'] == 'planned' and not library.exists(), '解包后预览创建了加工库')
+        result = json.loads(run(*pipeline, '--run', '--no-model'))
+        require(result['gathered']['claude']['sessions'] == 1 and 'calls' not in result, '解包后离线采集失败')
+        result = json.loads(run(*pipeline, '--stage', 'p2', '--stage', 'p3'))
+        require(result['forecast']['p2_projects'] == 1 and before == snapshot(), '解包后未找到待处理项目或影响了正式库')
+
         # 完整市场包按相对位置发现读取器，两个独立包按明确路径协作。
         native = home / '.codex/memories/MEMORY.md'
         native.parent.mkdir(parents=True, exist_ok=True)

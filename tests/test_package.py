@@ -51,6 +51,19 @@ class PackageTests(unittest.TestCase):
                                cwd=base, input=raw, env=env, capture_output=True, timeout=30)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(json.loads(p.stdout)['planned_calls'], 1)
+            self.assertEqual((folder/'build.md').read_bytes(), (SKILL/'references/build.md').read_bytes())
+            source = base/'.claude/projects/-demo-Maple/portable.jsonl'
+            source.parent.mkdir(parents=True)
+            source.write_text(json.dumps(dict(type='user', uuid='one', sessionId='portable', cwd='/demo/Maple',
+                                              timestamp='2020-01-01T12:00:00Z',
+                                              message=dict(role='user', content='周报只供内部查看。'))) + '\n', encoding='utf-8')
+            library = base/'isolated library'
+            p = subprocess.run([sys.executable, '-I', '-B', str(folder/'xmem'), 'build', '--library', str(library),
+                                '--project', 'Maple', '--client', 'claude', '--no-model', '--run'],
+                               cwd=base, env=env, capture_output=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(json.loads(p.stdout)['gathered']['claude']['sessions'], 1)
+            self.assertTrue((library/'sources/sessions/claude/portable.jsonl').is_file())
             self.assertFalse((base/'.agents').exists())
 
     def test_package_contract(self):
@@ -61,7 +74,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(code, {f"skills/xmemory/scripts/{name}.py" for name in
                                 ("xmemory", "status", "sections", "sources", "extraction", "changes", "overview",
                                  "standalone", "collection", "progress", "pipeline", "gather",
-                                 "refine", "library", "model")})
+                                 "refine", "extract_parts", "knowledge", "library", "model")})
         for name in ("hooks", "commands", "node_modules"):
             self.assertFalse((PLUGIN / name).exists())
 
@@ -163,7 +176,7 @@ class PackageTests(unittest.TestCase):
             self.assertEqual({p.name for p in skills.iterdir()}, SKILL_DIRS)
             for name in ("xmemory.py", "status.py", "sections.py", "sources.py", "extraction.py", "changes.py",
                          "overview.py", "standalone.py", "collection.py", "progress.py", "pipeline.py", "gather.py",
-                         "refine.py", "library.py", "model.py"):
+                         "refine.py", "extract_parts.py", "knowledge.py", "library.py", "model.py"):
                 self.assertTrue((skills / "xmemory" / "scripts" / name).is_file(), name)
             self.assertEqual({p.relative_to(skills).parts[0] for p in skills.rglob("*.py")}, {"xmemory"})
             skill = skills

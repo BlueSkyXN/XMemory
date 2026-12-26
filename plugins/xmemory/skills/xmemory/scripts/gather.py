@@ -1,17 +1,18 @@
 """P1 采集。纯程序：各端对话和原生记忆统一成 JSONL，去掉过程、注入和重复，不调用模型。"""
 from argparse import Namespace
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import re
 
 import changes
 from collection import CITATION, instant, same_message
-from extraction import FOLLOW_UP
-from library import digest, project_name
+from extraction import FOLLOW_UP, QUOTED, mixed_history
+from library import GENERAL, digest, project_name
 from model import MARK
-from sources import Failure, dialogue, documents, read, warning_codes
+from sources import Failure, check_session, dialogue, documents, file_text, inventory, read, warning_codes
 
 # 宿主写进用户消息的内容，不是用户说的话。
 INJECTED = re.compile(
@@ -19,12 +20,16 @@ INJECTED = re.compile(
     r'local-command-(?:stdout|stderr|caveat)|command-(?:message|name|args)|INSTRUCTIONS|user_shell_command|'
     r'subagent_notification|turn_aborted)\b[^>]*>.*?</\1>', re.S)
 WRAPPER = re.compile(r'</?(?:pasted_content|userRequest)\b[^>]*>')
+PASTE_BLOCK = re.compile(r'(<pasted_content\b[^>]*>.*?</pasted_content\b[^>]*>)', re.S)
+REPORTED = re.compile(r'[（(](?:然后)?对方说[）)]|(?:以下是聊天记录|对方说)[：:]')
 INTERRUPTED = re.compile(r'\[Request interrupted by user[^\]]*\]')
 REPLY = re.compile(r'<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>', re.S)
 ATTACHED = re.compile(r'\A\s*# Files (?:mentioned|pasted) by the user:?\s*\n(.*?)^## My request[^\n]*\n', re.S | re.M)
 FENCE = re.compile(r'^(```|~~~)[^\n]*\n(.*?)^\1[ \t]*$', re.S | re.M)
 USER_LIMIT, ANSWER_LIMIT, RECEIPT_LIMIT, CODE_LINES = 6000, 5000, 300, 12
 IDLE_MINUTES = 30
+NATIVE_CHARS = 24000
+GATHER_VERSION = 2
 
 
 def _reply(match):
@@ -55,23 +60,38 @@ def _code(match):
 
 
 def clean(role, text):
-    """返回整理后的正文和标记。长转贴与长代码只留首尾，原文可按 source_ref 回查。"""
+    """只裁剪转贴和助手长输出，用户本人说的内容留到分段提取。"""
     flags = []
     if role == 'user':
-        if WRAPPER.search(text):
+        explicit_paste = '<pasted_content' in text or mixed_history(text)
+        if explicit_paste or QUOTED.search(text):
             flags.append('pasted')
-        text = REPLY.sub(_reply, INTERRUPTED.sub('', INJECTED.sub('', text)))
-        text = WRAPPER.sub('', ATTACHED.sub(_files, text))
+        text = WRAPPER.sub('', text)
     else:
         if CITATION.search(text):
             # 回答引用了旧记忆。内容可能是记忆的回声，不能当作新的独立依据。
             flags.append('from_memory')
         text = FENCE.sub(_code, CITATION.sub('', text))
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
+    if role == 'user' and not explicit_paste:
+        return text, flags
     short = _clip(text, USER_LIMIT if role == 'user' else ANSWER_LIMIT)
     if short != text:
         flags.append('clipped')
     return short, flags
+
+
+def user_parts(text):
+    """同一条插话可同时含更正和转述。分开编号，保留同一原件位置。"""
+    text = REPLY.sub(_reply, INTERRUPTED.sub('', INJECTED.sub('', text)))
+    for part in PASTE_BLOCK.split(ATTACHED.sub(_files, text)):
+        if not part.strip():
+            continue
+        mark = None if part.startswith('<pasted_content') else REPORTED.search(part)
+        if mark and mark.start():
+            yield clean('user', part[:mark.start()])
+            part = '<pasted_content>' + part[mark.start():] + '</pasted_content>'
+        yield clean('user', part)
 
 
 def turns(events):
@@ -92,21 +112,21 @@ def turns(events):
         if role == 'tool':
             receipts.append(dict(event, text=event['text'][:RECEIPT_LIMIT], flags=[]))
             continue
-        text, flags = clean(role, event['text'])
-        if not text:
+        parts = user_parts(event['text']) if role == 'user' else [clean(role, event['text'])]
+        visible = [dict(event, text=text, flags=flags) for text, flags in parts if text]
+        if not visible:
             dropped['injected'] += 1
             continue
-        event = dict(event, text=text, flags=flags)
         if role == 'user':
             if answer is not None and answer.get('with_tool_call') and len(answer['text']) < 400:
                 # 用户在执行途中插话，前一句只是进度。
                 answer = None
                 dropped['process'] += 1
             close()
-            kept.append(event)
+            kept.extend(visible)
         else:
             dropped['process'] += answer is not None
-            answer = event
+            answer = visible[0]
     close()
     return kept, dropped
 
@@ -118,32 +138,117 @@ def verdict(rows):
         return 'no_user'
     if any(MARK in r['text'][:200] for r in users[:2]):
         return 'pipeline'
-    if not any(r['role'] == 'assistant' for r in rows):
-        return 'no_answer'
     # 中文一句短话往往就是决定，只跳过寒暄和单独的应答。
-    if len(users) == 1 and (len(users[0]['text']) < 5 or FOLLOW_UP.fullmatch(users[0]['text'])):
+    if len(users) == 1 and FOLLOW_UP.fullmatch(users[0]['text']):
         return 'trivial'
     return None
 
 
-def chain(rows):
-    """逐条累积的指纹，用于识别分叉会话开头沿用的历史。"""
-    value, result = '', []
-    for row in rows:
-        if row['role'] != 'tool':
-            value = digest([value, row['role'], ' '.join(row['text'].split())])
-            result.append(value)
-    return result
+def source_time(stamp):
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    # 部分客户端用纳秒或 +0800。兼容 Python 3.9 的 fromisoformat。
+    stamp = re.sub(r'([.,])(\d+)(?=Z|[+-]\d{2}:?\d{2}|$)', lambda m: '.' + (m[2] + '000000')[:6], stamp)
+    stamp = re.sub(r'([+-]\d{2})(\d{2})$', r'\1:\2', stamp)
+    try:
+        return instant(stamp, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
-def inherited(rows, seen):
-    """返回沿用的问答条数及来源会话。至少含一问一答才算分叉，相同开场白不算。"""
-    count, parent = 0, None
-    for n, value in enumerate(chain(rows), 1):
-        if value not in seen:
+def _bounds(args):
+    return {key: source_time(value).isoformat() if value else None
+            for key, value in (('since', args.since), ('until', args.until))}
+
+
+def in_window(entry, args, library=None):
+    """保存的整个来源必须落在本次范围内，避免把缓存中的其他时段送入模型。"""
+    if not args.since and not args.until:
+        return True
+    if entry.get('time_unknown') or ('window' not in entry and 'ended' not in entry):
+        return False
+    start, end = source_time(args.since), source_time(args.until)
+    first = source_time(entry.get('started') or entry.get('updated'))
+    last = source_time(entry.get('ended') or entry.get('updated'))
+    # 旧清单按展示顺序取首尾，排在回答前的回执可能更晚。
+    if 'ended' in entry and not entry.get('time_bounds') and entry.get('file'):
+        if library is None:
+            return False
+        rows = entry['rows'] if 'rows' in entry else library.rows(entry['file'])
+        stamps = [source_time(row.get('timestamp')) for row in rows]
+        if not stamps or not all(stamps):
+            return False
+        first, last = min(stamps), max(stamps)
+    return bool(first and last and (not start or first >= start) and (not end or last < end))
+
+
+def _window(events, args, gaps):
+    if not args.since and not args.until:
+        return events, Counter()
+    start, end = source_time(args.since), source_time(args.until)
+    selected, dropped = [], Counter()
+    for event in events:
+        stamp = source_time(event.get('timestamp'))
+        if not stamp:
+            gaps.add('time_unknown')
+            dropped['time_unknown'] += 1
+        elif (start and stamp < start) or (end and stamp >= end):
+            dropped['outside_window'] += 1
+        else:
+            selected.append(event)
+    return selected, dropped
+
+
+def _project(rows, extra=None):
+    """只有各来源指向同一项目，才可按项目取材。同线程缺少路径的副本沿用已核实路径。"""
+    paths = [p for row in rows for p in (row.get('projects') or [row.get('project')]) if p]
+    if extra:
+        paths.append(extra)
+    names = {project_name(p).casefold() for p in set(paths)}
+    return paths[0] if len(names) == 1 else None
+
+
+def _selected(path, args):
+    return not args.project or bool(path and project_name(path).casefold() in {p.casefold() for p in args.project})
+
+
+def _child(client, row):
+    return (row.get('variant') == 'subagent' or
+            (client == 'antigravity' and row.get('parent_session_id')) or
+            (client == 'codex' and (row.get('thread_source') in ('subagent', 'guardian_review') or
+                                    (row.get('agent_path') or '').startswith('/root/'))))
+
+
+def _prefixes(rows):
+    """只在完整问答的边界判重，避免把相同问题后不同的回答截成孤立回答。"""
+    value, turns_seen, has_question = '', 0, False
+    for index, row in enumerate(rows):
+        if row['role'] == 'tool':
+            continue
+        if 'clipped' in row.get('flags', ()):
             break
-        count, parent = n, seen[value]
-    return (count, parent) if count >= 2 else (0, None)
+        value = digest([value, row['role'], row['text'], row.get('flags') or []])
+        if row['role'] == 'user':
+            has_question = True
+        elif has_question:
+            turns_seen += 1
+            has_question = False
+            yield index + 1, turns_seen, value
+
+
+def _inherit(kept, seen, sid, started, parent):
+    count, owner = 0, parent
+    for end, pairs, value in _prefixes(kept):
+        candidates = seen.get(value, {})
+        # 原生父子关系优先。正文推断还须严格早于本会话且至少两轮吻合。
+        if parent:
+            if parent in candidates:
+                count = end
+        elif pairs >= 2 and started and end < len(kept):
+            matches = [key for key, stamp in candidates.items() if key != sid and stamp and stamp < started]
+            if len(matches) == 1:
+                count, owner = end, matches[0]
+    return count, owner
 
 
 def job(client, args, kind):
@@ -157,7 +262,7 @@ def job(client, args, kind):
 def _views(task, session_root, view):
     """取一份原件的全部窗口。"""
     one = Namespace(**dict(vars(task), session_root=session_root, context=view, window=None))
-    events, gaps = [], set()
+    events, gaps, revision = [], set(), None
     while True:
         try:
             report = dialogue(one)
@@ -166,9 +271,36 @@ def _views(task, session_root, view):
                 raise
             one.window = 1
             continue
-        events += [e for e in report['items'] if e['kind'] != 'user_command']
+        session = report['session']
+        if session['session_id'] != task.session and session['session_ref'] != task.session:
+            raise Failure('source_mismatch', '读取到的会话与清单不一致')
+        if _child(task.client, session):
+            raise Failure('subagent', '该来源是子代理会话')
+        if task.expected_project:
+            actual = _project([session], task.expected_project)
+            if not actual:
+                raise Failure('project_mismatch', '原件工作区与会话清单不一致')
+        window = report['coverage'].get('window') or {}
+        if window:
+            key = (window['digest'], window['count'], window['total_events'])
+            if revision and key != revision:
+                raise Failure('source_changed', '读取各段时原件发生变化')
+            revision = key
+            if window.get('next_window') != (one.window + 1 if one.window < window['count'] else None):
+                raise Failure('invalid_window', '会话读取窗口不连续')
+        for event in report['items']:
+            if event['kind'] == 'user_command':
+                continue
+            # 大于单窗的同一条消息先按原偏移接回，避免把多个回答片段误判为过程。
+            if event.get('window_fragment') and event.get('text_offset'):
+                if (not events or events[-1]['record_ref'] != event['record_ref'] or
+                        len(events[-1]['text']) != event['text_offset']):
+                    raise Failure('invalid_window', '消息片段的身份或偏移不连续')
+                events[-1]['text'] += event['text']
+            else:
+                events.append(event)
         gaps.update(set(warning_codes(report)) - {'compressed_twin', 'projection_only'})
-        one.window = (report['coverage'].get('window') or {}).get('next_window')
+        one.window = window.get('next_window')
         if not one.window:
             return events, gaps
 
@@ -176,7 +308,7 @@ def _views(task, session_root, view):
 def fetch(client, args, sid, copies):
     """文件和数据库只选一份为主。主来源缺失或有缺口时，再用另一份的问答补齐。"""
     task = job(client, args, 'sessions')
-    task.session = sid
+    task.expected_project = _project(copies) if args.project else None
     usable = [c for c in copies if not c.get('empty_index') and c['role'] not in ('index_only', 'indexed_dialogue')]
     if not usable:
         raise Failure('index_only', '只有索引，没有可读的对话')
@@ -184,9 +316,11 @@ def fetch(client, args, sid, copies):
     for backend in ('file', 'sqlite'):
         if merged and not gaps:
             break
-        counts, missing = Counter(), set()
-        for copy in (c for c in usable if c['backend'] == backend):
+        counts, missing, prior = Counter(), set(), Counter()
+        originals = [c for c in usable if c['backend'] == backend]
+        for copy in originals:
             task.source = backend
+            task.session = copy['ref'] if backend == 'sqlite' else sid
             try:
                 try:
                     events, found = _views(task, copy.get('path'), 'evidence' if not merged else 'dialogue')
@@ -197,89 +331,296 @@ def fetch(client, args, sid, copies):
                     events, found = _views(task, copy.get('path'), 'dialogue')
                     found = found | {'receipts_isolated'}
             except Failure as exc:
+                if exc.code in ('subagent', 'project_mismatch', 'memory_ineligible', 'excluded_session',
+                                'privacy_precheck_failed', 'source_changed', 'source_mismatch', 'invalid_window'):
+                    raise
                 failure = exc
                 missing.add(exc.code)
                 continue
             missing |= found
+            occurrences = Counter()
             for event in events:
                 key = same_message(client, event)
+                if len(originals) > 1:
+                    # 同后端的迁移副本保留原始时间和记录 ID，不能仅按文字合并不同段的重复问答。
+                    record = (key, event.get('timestamp'), event.get('record_id'), event.get('message_id'))
+                    occurrences[record] += 1
+                    if occurrences[record] <= prior[record]:
+                        continue
                 counts[key] += 1
                 if counts[key] > seen[key]:
                     merged.append(event)
+            prior |= occurrences
         seen |= counts
         gaps |= missing
     if not merged:
         raise failure or Failure('no_dialogue', '没有可见的问答')
-    merged.sort(key=lambda e: e.get('timestamp') or '')
+    for event in merged:
+        if not source_time(event.get('timestamp')):
+            event['timestamp'] = None
+            gaps.add('time_unknown')
+    if all(e.get('timestamp') for e in merged):
+        merged.sort(key=lambda e: source_time(e['timestamp']))
     return merged, gaps
+
+
+# 客户端可能只启用一种存储，快速清单也只读文件头。这些告警不等于原件读取失败。
+OPTIONAL = {'compressed_twin', 'file_metadata_partial', 'history_unavailable', 'source_unavailable',
+            'memory_directory_missing', 'memory_database_missing', 'no_native_memory_store',
+            'native_sqlite_sessions_unavailable', 'summary_different', 'summary_ambiguous', 'summary_unverified',
+            'progress_unavailable', 'jobs_unavailable', 'partial_schema', 'empty_rollout_summary',
+            'index_unavailable', 'creation_time_unknown', 'activity_time_unknown', 'revision_unknown',
+            'state_unavailable', 'memory_mode_unknown', 'thread_metadata_missing'}
+
+
+def _snapshot(task, pages, report):
+    current, skipped, warnings = changes.snapshot(task, pages, {})
+    report['excluded'] += len(skipped)
+    report['gaps'].update(set(warnings) - {'file_metadata_partial', 'compressed_twin'})
+    report['errors'].update(set(warnings) - OPTIONAL)
+    if not warnings and not pages[-1]['coverage']['scan_complete']:
+        report['errors']['incomplete_inventory'] += 1
+    return current, skipped
+
+
+def _block(library, kind, key):
+    library.unavailable.add((kind, key))
+
+
+def _eligibility(task, library, pages):
+    # 只持久化客户端明确给出的资格。未知、临时排除和时间范围不改变上次的结论。
+    modes = defaultdict(set)
+    for page in pages:
+        for row in page['items']:
+            sid = row.get('thread_id') or row.get('session_id')
+            if sid and row.get('memory_mode') in ('enabled', 'disabled', 'polluted'):
+                modes[task.client + ':' + sid].add(row['memory_mode'])
+    table = library.data.setdefault('ineligible', {})
+    for name, values in modes.items():
+        if values == {'enabled'}:
+            table.pop(name, None)
+        else:
+            table[name] = 'polluted' if 'polluted' in values else 'disabled'
+            _block(library, 's', name)
+
+
+def exclude_descendants(task, library, links):
+    """祖先可能已被时间筛走，仍须核对分叉中携带的父线程 ID。"""
+    prefix = task.client + ':'
+    children = defaultdict(set)
+    for parent, sid in links:
+        if parent and parent != sid:
+            children[parent].add(sid)
+    pending = []
+    for parent in children:
+        try:
+            check_session(task, parent)
+        except Failure:
+            pending.append(parent)
+            continue
+        if (('s', prefix + parent) in library.unavailable or prefix + parent in library.data['ineligible']
+                or library.sessions.get(prefix + parent, {}).get('skip') == 'pipeline'):
+            pending.append(parent)
+    while pending:
+        for sid in children.pop(pending.pop(), ()):
+            _block(library, 's', prefix + sid)
+            pending.append(sid)
+
+
+def _session_inventory(task, args, library, report):
+    pages = changes.collect(task)
+    _eligibility(task, library, pages)
+    links = {(e['parent'], e['session_id']) for e in library.sessions.values()
+             if e['client'] == task.client and e.get('parent')}
+    children, agents, groups = Counter(), set(), defaultdict(list)
+    for page in pages:
+        for row in page['items']:
+            sid = row['session_id']
+            if _child(task.client, row):
+                parent = row.get('parent_session_id')
+                if sid != parent:
+                    agents.add(sid)
+                children[parent or sid] += 1
+            else:
+                groups[sid].append(row)
+                if row.get('parent_session_id'):
+                    links.add((row['parent_session_id'], sid))
+    report['subagents'] += sum(children.values())
+    for sid in agents:
+        groups.pop(sid, None)
+        _block(library, 's', task.client + ':' + sid)
+    meta = {}
+    for sid, rows in groups.items():
+        try:
+            check_session(task, sid)
+        except Failure:
+            report['excluded'] += 1
+            _block(library, 's', task.client + ':' + sid)
+            continue
+        path = _project(rows)
+        if not _selected(path, args):
+            if not path:
+                report['gaps']['project_unresolved'] += 1
+            report['excluded'] += 1
+            _block(library, 's', task.client + ':' + sid)
+            continue
+        # Codex 的活动清单可能只列当前段。按 Reader 指明的原件补齐其他段的身份和修订。
+        missing = {p for r in rows for p in r.get('segment_sources', [])} - {r.get('source') for r in rows}
+        if missing:
+            local = Namespace(**dict(vars(task), source='file', since=None, until=None))
+            parts = inventory(local, 'sessions', 'list', '--session=' + sid, '--include-subagents',
+                              *('--root=' + p for p in sorted(missing)))
+            extra = [r for page in parts for r in page['items']]
+            if ({r.get('source') for r in extra} != missing or
+                    any(r.get('session_id') != sid or _child(task.client, r) for r in extra)):
+                report['errors']['segment_mismatch'] += 1
+                _block(library, 's', task.client + ':' + sid)
+                continue
+            rows.extend(extra)
+            path = _project(rows)
+            if not _selected(path, args):
+                if not path:
+                    report['gaps']['project_unresolved'] += 1
+                report['excluded'] += 1
+                _block(library, 's', task.client + ':' + sid)
+                continue
+        parents = {r.get('parent_session_id') for r in rows} - {None, sid}
+        links.update((parent, sid) for parent in parents)
+        meta[sid] = dict(rows[0], project=path, parent=next(iter(parents)) if len(parents) == 1 else None,
+                         segments=len({r['source'] for r in rows if r.get('segment_sources')} | missing))
+    pages[0]['items'] = [row for sid in meta for row in groups[sid]]
+    for page in pages[1:]:
+        page['items'] = []
+    current, skipped = _snapshot(task, pages, report)
+    for key in skipped:
+        _block(library, 's', task.client + ':' + key.partition(':')[2])
+    exclude_descendants(task, library, links)
+    for key in list(current):
+        name = task.client + ':' + key.partition(':')[2]
+        if ('s', name) in library.unavailable or name in library.data['ineligible']:
+            _block(library, 's', name)
+            report['excluded'] += 1
+            del current[key]
+    return current, meta, children, links
 
 
 def sessions(client, args, library, report, preview):
     task = job(client, args, 'sessions')
     changes.scope(task)
     task.since, task.until = args.since, args.until
-    pages = changes.collect(task)
-    # 有的客户端让子代理沿用主会话的 ID。先按类型拆开，再按 ID 归并，子代理只计数。
-    children = Counter()
-    for page in pages:
-        for row in page['items']:
-            if row.get('parent_session_id') or row.get('variant') == 'subagent':
-                children[row.get('parent_session_id') or row['session_id']] += 1
-        page['items'] = [r for r in page['items'] if not r.get('parent_session_id') and r.get('variant') != 'subagent']
-    report['subagents'] += sum(children.values())
-    meta = {row['session_id']: row for page in pages for row in page['items']}
-    current, skipped, _ = changes.snapshot(task, pages, {})
-    report['excluded'] += len(skipped)
+    current, meta, children, links = _session_inventory(task, args, library, report)
+    bounds = _bounds(args)
     todo = {}
     for key, copies in current.items():
         sid = key.partition(':')[2]
-        old = library.sessions.get(client + ':' + sid)
-        if old and old['stamp'] == digest(copies):
-            report['unchanged'] += 1
-        else:
-            todo[sid] = copies
-    # 各会话互不依赖，读取可以并行。分叉要按开始时间对照，放在读取之后依次处理。
+        name = client + ':' + sid
+        old = library.sessions.get(name)
+        stamp = digest([GATHER_VERSION, copies, meta[sid]['parent'], project_name(meta[sid]['project'])])
+        if (old and old.get('stamp') == stamp and not old.get('gaps')
+                and (old.get('skip') or library.file(old['file']).is_file())):
+            if not in_window(old, args, library):
+                previous = old.get('window')
+                # 原件虽未变，移动窗口也可能选中新消息。点读确认有新增后再报告冲突。
+                extends = previous and (
+                    (previous['since'] and (not bounds['since'] or source_time(bounds['since']) < source_time(previous['since']))) or
+                    (previous['until'] and (not bounds['until'] or source_time(bounds['until']) > source_time(previous['until']))))
+                if not extends:
+                    report['skipped']['window_conflict'] += 1
+                    _block(library, 's', name)
+                    continue
+            elif not old.get('window') or old['window'] == bounds:
+                report['unchanged'] += 1
+                old['subagents'] = children[sid]
+                continue
+        todo[sid] = (copies, stamp)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        loaded = {sid: pool.submit(fetch, client, args, sid, copies) for sid, copies in todo.items()}
-    seen = {}
-    for entry in library.sessions.values():
-        if entry['client'] == client and entry['session_id'] not in todo and entry.get('file') and 'rows' not in entry:
-            for value in chain(library.rows(entry['file'])):
-                seen.setdefault(value, entry['session_id'])
+        loaded = {sid: pool.submit(fetch, client, args, sid, item[0]) for sid, item in todo.items()}
     ready, now = [], datetime.now(timezone.utc)
-    for sid, copies in todo.items():
+    for sid, future in loaded.items():
+        name = client + ':' + sid
         try:
-            events, gaps = loaded[sid].result()
+            events, gaps = future.result()
         except Failure as exc:
-            # 单条会话不可读时记录原因，其余照常采集。
-            report['errors'][exc.code] += 1
+            _block(library, 's', name)
+            if exc.code == 'subagent':
+                report['subagents'] += 1
+            else:
+                report['errors'][exc.code] += 1
             continue
-        first = next((e['timestamp'] for e in events if e.get('timestamp')), None)
-        last = next((e['timestamp'] for e in reversed(events) if e.get('timestamp')), None)
-        if last and instant(last, timezone.utc) > now - timedelta(minutes=IDLE_MINUTES):
-            # 还在进行的会话下一轮再采，免得同一条会话反复提取。
+        links.update((e['parent_session_id'], sid) for e in events if e.get('parent_session_id'))
+        stamps = [source_time(e['timestamp']) for e in events if e.get('timestamp')]
+        original_start, last = min(stamps, default=None), max(stamps, default=None)
+        if last and last > now - timedelta(minutes=IDLE_MINUTES):
             report['active'] += 1
+            _block(library, 's', name)
             continue
-        ready.append((str(first or meta[sid].get('created_at') or ''), sid, copies, events, gaps))
-    for _, sid, copies, events, gaps in sorted(ready, key=lambda item: item[:2]):
-        kept, dropped = turns(events)
-        count, parent = inherited(kept, seen)
-        for value in chain(kept):
-            seen.setdefault(value, sid)
-        if count:
-            spoken = [n for n, row in enumerate(kept) if row['role'] != 'tool']
-            kept = kept[spoken[count - 1] + 1:]
-            dropped['inherited'] = count
-        _store(client, library, report, preview, meta[sid], dict(
-            stamp=digest(copies), branch='fork' if count else 'main', parent=parent, subagents=children[sid],
-            gaps=sorted(gaps), dropped={k: v for k, v in dropped.items() if v}), kept)
+        # 判定防回流要先看会话开头，不能因时间下界移除标记。
+        pipeline = any(e['role'] == 'user' and MARK in e['text'][:200] for e in events)
+        selected, dropped = _window(events, args, gaps)
+        if not selected:
+            report['gaps'].update(gaps)
+            report['skipped']['outside_window'] += 1
+            _block(library, 's', name)
+            continue
+        old = library.sessions.get(name)
+        if old and old.get('file') and not in_window({'window': None, **old}, args, library):
+            # 无法把未选择的旧正文写入本轮材料，也不能用局部数据覆盖历史。
+            report['errors']['window_conflict'] += 1
+            _block(library, 's', name)
+            continue
+        info = meta[sid]
+        # 索引可能没有 thread_source 和父线程，点读原件时才能核实。
+        parents = {e.get('parent_session_id') for e in events} | {info['parent']}
+        parents -= {None, sid}
+        if len(parents) > 1:
+            gaps.add('parent_conflict')
+        entry = dict(stamp=todo[sid][1], window=bounds if dropped else None, subagents=children[sid],
+                     time_unknown=any(not e.get('timestamp') for e in selected), gaps=sorted(gaps),
+                     segments=info['segments'], parent=next(iter(parents)) if len(parents) == 1 else None)
+        kept, removed = turns(selected)
+        dropped.update(removed)
+        if dropped['outside_window'] or dropped['time_unknown']:
+            info['title'] = None
+        ready.append((original_start, sid, kept, dropped, entry, pipeline))
+
+    # 原件可能补充清单缺失的父线程信息。写入任何分叉前再次核对整条祖先链。
+    exclude_descendants(task, library, links)
+    # 首次命中同一项目时才查旧正文。更新较早会话不能把后面的会话当成祖先。
+    projects = {project_name(meta[sid]['project']) for _, sid, *_ in ready} - {GENERAL}
+    seen = defaultdict(lambda: defaultdict(dict))
+    for old in library.sessions.values():
+        if (old['client'] != client or old['session_id'] not in meta or old['session_id'] in todo
+                or not old.get('file') or old.get('window') or old.get('parent') or old['project'] not in projects
+                or not in_window(old, args, library) or ('s', client + ':' + old['session_id']) in library.unavailable):
+            continue
+        for _, _, value in _prefixes(library.rows(old['file'])):
+            seen[old['project']][value][old['session_id']] = source_time(old['started'])
+    for start, sid, kept, dropped, entry, pipeline in sorted(
+            ready, key=lambda item: (item[0] or now, bool(item[4]['parent']), item[1])):
+        if ('s', client + ':' + sid) in library.unavailable:
+            report['excluded'] += 1
+            continue
+        project = project_name(meta[sid]['project'])
+        if project in projects and not entry['window'] and not pipeline and not verdict(kept):
+            count, parent = _inherit(kept, seen[project], sid, start, entry['parent'])
+            if count:
+                dropped['inherited'] = sum(r['role'] != 'tool' for r in kept[:count])
+                kept = kept[count:]
+                entry['parent'] = parent
+            if not entry['parent']:
+                for _, _, value in _prefixes(kept):
+                    seen[project][value][sid] = start
+        entry.update(branch='fork' if entry['parent'] else 'main', dropped={k: v for k, v in dropped.items() if v})
+        _store(client, library, report, preview, meta[sid], entry, kept, pipeline)
 
 
-def _store(client, library, report, preview, meta, entry, kept):
+def _store(client, library, report, preview, meta, entry, kept, pipeline):
     sid = meta['session_id']
-    stamps = [r['timestamp'] for r in kept if r.get('timestamp')] or [meta.get('created_at') or meta.get('updated_at')]
+    stamps = [r['timestamp'] for r in kept if r.get('timestamp')]
+    fallback = meta.get('created_at') or meta.get('updated_at')
     entry.update(client=client, session_id=sid, project=project_name(meta.get('project')), directory=meta.get('project'),
-                 title=meta.get('title'), started=stamps[0], ended=stamps[-1], skip=verdict(kept),
+                 time_bounds=True, started=min(stamps, key=source_time, default=fallback), ended=max(stamps, key=source_time, default=fallback),
+                 title=meta.get('title'), skip='pipeline' if pipeline else verdict(kept),
                  messages=sum(r['role'] != 'tool' for r in kept), chars=sum(len(r['text']) for r in kept))
     for name in ('process', 'inherited'):
         report[name] += entry['dropped'].get(name, 0)
@@ -289,16 +630,18 @@ def _store(client, library, report, preview, meta, entry, kept):
     else:
         report['sessions'] += 1
         report['chars'] += entry['chars']
-        entry['digest'] = digest([[r['role'], r['text']] for r in kept])
-        entry['file'] = 'sources/sessions/%s/%s.jsonl' % (client, re.sub(r'[^\w-]', '_', sid))
+        filename = sid if re.fullmatch(r'[\w-]+', sid) else digest(sid)
+        entry['file'] = 'sources/sessions/%s/%s.jsonl' % (client, filename)
         rows = []
         for n, r in enumerate(kept, 1):
             row = dict(client=client, session_id=sid, id='m%d' % n, seq=n, timestamp=r.get('timestamp'),
                        project=entry['project'], role=r['role'], kind='tool_result' if r['role'] == 'tool' else 'message',
-                       text=r['text'], branch_type=entry['branch'], source_ref=r.get('record_ref'))
+                       text=r['text'], branch_type=entry['branch'],
+                       source_ref=r['source_ref'] if entry['segments'] else r['record_ref'])
             optional = dict(parent_session_id=entry['parent'], flags=r['flags'], receipt=r.get('receipt'))
             row.update({k: v for k, v in optional.items() if v})
             rows.append(row)
+        entry['digest'] = digest([entry['title'], entry['gaps'], rows])
         if preview:
             entry['rows'] = rows
         else:
@@ -306,52 +649,157 @@ def _store(client, library, report, preview, meta, entry, kept):
     library.keep(library.sessions, client + ':' + sid, entry)
 
 
+def _native_text(client, args, key, sources):
+    task = job(client, args, 'memory')
+    kind, _, value = key.partition(':')
+    if kind == 'thread':
+        task.source, task.thread = 'both', value
+        report = read(task, 'memory', 'check', '--thread=' + value, '--include-text', '--limit', '200')
+        if not report['coverage'].get('includes_text'):
+            raise Failure('incomplete_text', '读取器没有返回原生摘要')
+        rows = report['items']
+        if {r['source_ref']: r.get('sha256') for r in rows} != sources:
+            raise Failure('source_changed', '原生摘要在盘点后发生变化')
+        if any(not isinstance(r.get('text'), str) for r in rows):
+            raise Failure('incomplete_text', '部分摘要未通过预检')
+        docs = documents(task, report)
+        return [(d['sources'][0]['role'], d['sources'][0].get('version'), d['text']) for d in docs], value
+    task.source = 'file'
+    item, text = file_text(task, value)
+    if item['sha256'] != sources[value]:
+        raise Failure('source_changed', '记忆文件在盘点后发生变化')
+    sid = (item.get('native_session') or {}).get('id')
+    check_session(task, sid)
+    if args.exclude_session and not sid:
+        raise Failure('exclusion_unresolved', '无法核实记忆文件所对应的会话')
+    return [(item['role'], None, text)], sid
+
+
+def _native_blocked(library, client, sid):
+    name = client + ':' + (sid or '')
+    return (('s', name) in library.unavailable or name in library.data['ineligible']
+            or library.sessions.get(name, {}).get('skip') == 'pipeline')
+
+
+def _summary_coverage(rows):
+    """只有逐版可确认的会话摘要来源时间能证明覆盖范围，生成或重写时间不作依据。"""
+    versions = defaultdict(list)
+    for row in rows:
+        if row['role'] == 'session_summary':
+            times = versions[row.get('version')]
+            stamp = source_time(row.get('source_updated_at'))
+            if stamp:
+                times.append(stamp)
+    if not versions or not all(versions.values()):
+        return None
+    return min(min(times) for times in versions.values()).isoformat()
+
+
 def natives(client, args, library, report, preview):
     """原生记忆按线程或事实文件各存一份。汇总和索引类文件是二次转述，不采。"""
     task = job(client, args, 'memory')
     changes.scope(task)
-    pages = changes.collect(task)
-    times = {}
-    for row in (r for page in pages for r in page['items']):
-        # 客户端会整批重写摘要文件，文件时间不代表内容更新。数据库给出来源时间时以它为准。
-        native = row.get('source_updated_at') or row.get('generated_at')
-        times[row['source_ref']] = (native is not None, str(native or row.get('mtime') or ''))
-    current, skipped, _ = changes.snapshot(task, pages, {})
-    report['excluded'] += len(skipped)
-    start = instant(args.since) if args.since else None
-    end = instant(args.until) if args.until else None
+    # 仅在有索引时让 Reader 复核原生摘要的线程资格和工作区。无索引时保留已确认的失格状态。
+    has_state = client == 'codex' and any(
+        p.stem[6:].isdigit() for p in (Path.home() / '.codex').glob('state_*.sqlite'))
+    pages = changes.collect(Namespace(**dict(vars(task), with_state=has_state)))
+    _eligibility(task, library, pages)
+    source_rows = {r['source_ref']: r for page in pages for r in page['items']}
+    # 文件清单没有 frontmatter 中的会话 ID，点读后再按原生身份执行排除。
+    if client != 'codex':
+        task.exclude_session = []
+    current, skipped = _snapshot(task, pages, report)
+    for key in skipped:
+        _block(library, 'n', client + ':' + key)
     wanted = {}
     for key, copies in current.items():
         copies = [c for c in copies if c['role'] not in ('index', 'instructions', 'activity', 'consolidated')]
-        stamp = max((times[c['ref']] for c in copies), default=(False, ''))[1]
-        if not copies or (start and (not stamp or instant(stamp) < start)) or (end and stamp and instant(stamp) >= end):
+        if not copies:
             continue
         name = client + ':' + key
         old = library.natives.get(name)
-        if old and old['stamp'] == digest(copies):
+        sid = key.partition(':')[2] if key.startswith('thread:') else (old or {}).get('session_id')
+        linked = library.sessions.get(client + ':' + (sid or ''), {})
+        path = _project(copies, linked.get('directory'))
+        if not _selected(path, args) or _native_blocked(library, client, sid):
+            if args.project and not path:
+                report['gaps']['project_unresolved'] += 1
+            _block(library, 'n', name)
+            report['excluded'] += 1
+            continue
+        rows = [source_rows[c['ref']] for c in copies]
+        # 整批重写的文件使用已核实的同版 SQL 时间。不同版本均须落在本次范围。
+        times = {r.get('version'): r.get('source_updated_at') or r.get('generated_at')
+                 for r in rows if r.get('source_updated_at') or r.get('generated_at')}
+        stamps = [(times.get(r.get('version')) if r.get('comparison') == 'matched' else None)
+                  or r.get('source_updated_at') or r.get('generated_at') or r.get('mtime') for r in rows]
+        stamps = [t if source_time(t) else None for t in stamps]
+        if not all(stamps):
+            report['gaps']['time_unknown'] += 1
+        eligible = [in_window(dict(updated=t, window=None), args) for t in stamps]
+        if not all(eligible):
+            if any(eligible):
+                report['gaps']['mixed_native_window'] += 1
+            report['skipped']['outside_window'] += 1
+            _block(library, 'n', name)
+            continue
+        stamp = max(filter(None, stamps), default=None, key=source_time)
+        coverage = _summary_coverage(rows)
+        sources = {r['source_ref']: r.get('sha256') for r in rows}
+        revision = digest([GATHER_VERSION, copies, sources, stamps, project_name(path)])
+        if old and old.get('stamp') == revision and library.file(old['file']).is_file():
+            try:
+                check_session(job(client, args, 'memory'), sid)
+                if args.exclude_session and not sid:
+                    raise Failure('exclusion_unresolved', '无法确认原生来源是否属于排除会话')
+            except Failure:
+                _block(library, 'n', name)
+                report['excluded'] += 1
+                continue
+            if old.get('has_summary'):
+                old['coverage_until'] = coverage
             report['unchanged'] += 1
             continue
-        wanted[name] = (key, copies, stamp)
+        wanted[name] = (key, sources, path, stamp, revision, stamps, coverage)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        texts = {name: pool.submit(_native_text, client, args, value[0]) for name, value in wanted.items()}
-    for name, (key, copies, stamp) in wanted.items():
+        texts = {name: pool.submit(_native_text, client, args, value[0], value[1]) for name, value in wanted.items()}
+    for name, (key, _, path, stamp, revision, stamps, coverage) in wanted.items():
         try:
             docs, sid = texts[name].result()
         except Failure as exc:
-            report['errors'][exc.code] += 1
+            _block(library, 'n', name)
+            if exc.code in ('excluded_session', 'exclusion_unresolved', 'memory_ineligible'):
+                report['excluded'] += 1
+            else:
+                report['errors'][exc.code] += 1
             continue
-        if any(role == 'session_summary' for role, _, _ in docs):
-            docs = [d for d in docs if d[0] != 'raw_extract']
-        docs = [d for d in docs if d[2].strip()]
-        if not docs:
+        # 同版原始提取可能包含摘要未写的条件。只有全文一致才合并。
+        summaries = {(version, text) for role, version, text in docs if role == 'session_summary'}
+        docs = [d for d in docs if d[2].strip() and not (d[0] == 'raw_extract' and d[1:] in summaries)]
+        linked = library.sessions.get(client + ':' + (sid or ''), {})
+        if path and linked.get('directory') and project_name(path).casefold() != linked['project'].casefold():
+            report['gaps']['project_unresolved'] += 1
+            _block(library, 'n', name)
+            report['excluded'] += 1
             continue
-        project = next((c['project'] for c in copies if c.get('project')), None)
-        entry = dict(client=client, session_id=sid, stamp=digest(copies), project=project_name(project), updated=stamp,
-                     chars=sum(len(text) for _, _, text in docs), digest=digest(docs),
+        if not docs or _native_blocked(library, client, sid) or any(MARK in d[2] for d in docs):
+            _block(library, 'n', name)
+            report['excluded'] += 1
+            continue
+        entry = dict(client=client, session_id=sid, stamp=revision, project=project_name(path), updated=stamp,
+                     window=None, time_unknown=not all(stamps), started=min(filter(None, stamps), default=None, key=source_time),
+                     chars=sum(len(text) for _, _, text in docs), has_summary=any(d[0] == 'session_summary' for d in docs),
                      file='sources/native/%s/%s.jsonl' % (client, digest(key)))
-        lines = [dict(client=client, session_id=sid, id='n%d' % n, seq=n, timestamp=stamp, project=entry['project'],
-                      role='memory', kind=role, version=version, text=_clip(text, 24000), source_ref=key)
-                 for n, (role, version, text) in enumerate(docs, 1)]
+        if entry['has_summary']:
+            entry['coverage_until'] = coverage
+        lines = []
+        for role, version, text in docs:
+            for offset in range(0, len(text), NATIVE_CHARS):
+                n = len(lines) + 1
+                lines.append(dict(client=client, session_id=sid, id='n%d' % n, seq=n, timestamp=stamp,
+                                  project=entry['project'], role='memory', kind=role, version=version,
+                                  text=text[offset:offset + NATIVE_CHARS], source_ref=key, text_offset=offset))
+        entry['digest'] = digest(lines)
         if preview:
             entry['rows'] = lines
         else:
@@ -360,31 +808,20 @@ def natives(client, args, library, report, preview):
         report['natives'] += 1
 
 
-def _native_text(client, args, key):
-    task = job(client, args, 'memory')
-    kind, _, value = key.partition(':')
-    if kind == 'thread':
-        task.source, task.thread = 'both', value
-        report = read(task, 'memory', 'check', '--thread=' + value, '--include-text', '--limit', '200')
-        docs = documents(task, report)
-        return [(d['sources'][0].get('role'), d['sources'][0].get('version'), d['text']) for d in docs], value
-    task.source = 'file'
-    report = read(task, 'memory', 'read', '--path=' + value, '--max-chars', '100000')
-    sid = next(((r.get('native_session') or {}).get('id') for r in report['items']), None)
-    return [(r['role'], None, r.get('text') or '') for r in report['items']], sid
-
-
 def run(args, library, preview):
     result = {}
+    if not hasattr(library, 'unavailable'):
+        library.unavailable = set()
     for client in args.clients:
         report = dict(sessions=0, natives=0, unchanged=0, active=0, excluded=0, subagents=0, process=0, inherited=0, chars=0,
                       skipped=Counter(), gaps=Counter(), errors=Counter())
         for part in (sessions, natives):
-            if part is natives and client == 'antigravity':
+            if part is natives and (client == 'antigravity' or getattr(args, 'sessions_only', False)):
                 continue
             try:
                 part(client, args, library, report, preview)
             except Failure as exc:
+                _block(library, 's' if part is sessions else 'n', client)
                 report['errors'][exc.code] += 1
             if not preview:
                 library.save()

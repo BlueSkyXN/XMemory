@@ -26,7 +26,7 @@ import pipeline
 
 
 def parser():
-    app = argparse.ArgumentParser(description='检查共享库、复用原生记忆或提取指定会话。CLI 不写记忆。', allow_abbrev=False)
+    app = argparse.ArgumentParser(description='检查共享库、提取会话或生成独立加工库。CLI 不写正式记忆。', allow_abbrev=False)
     commands = status.arguments(app)
     sections.arguments(commands)
     pipeline.arguments(commands)

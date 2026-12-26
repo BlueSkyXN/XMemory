@@ -44,7 +44,20 @@ def settings(path, **override):
         for key in ('agent', 'provider'):
             result.pop(key, None)
     result.update({k: v for k, v in override.items() if v is not None})
+    if not result.get('agent') and result.get('provider') not in (None, 'codex', 'openai-compatible'):
+        raise Failure('invalid_config', '请核对模型渠道，provider 可选 codex 或 openai-compatible')
+    if result.get('agent') and not isinstance(result['agent'], str):
+        raise Failure('invalid_config', '请将 agent 设为客户端命令名')
     return result
+
+
+def _positive(options, key, default):
+    value = options.get(key, default)
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,9}', value.strip()):
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise Failure('invalid_config', '请将模型配置中的 %s 设为正整数' % key)
+    return value
 
 
 def _codex_route(options):
@@ -124,9 +137,9 @@ class Api:
         if self.api not in APIS or not isinstance(self.model, str) or not self.model.strip():
             raise Failure('provider_options', '请核对协议和模型，协议可选 responses、chat、messages')
         # 高强度推理也计入输出，上限过小会在写出正文前用完。
-        self.limit = int(options.get('output_tokens') or 65536)
+        self.limit = _positive(options, 'output_tokens', 65536)
         # 两次数据之间的最长间隔，不限制整个回答的时长。
-        self.timeout = int(options.get('timeout') or 120)
+        self.timeout = _positive(options, 'timeout', 120)
         self.url, self.key = url.rstrip('/'), key
         self.label = f'{self.model}/{self.effort or "default"}/{self.api}'
 
@@ -180,7 +193,7 @@ class Agent:
         # [p1] 里的模型属于 API 渠道。客户端只在显式给出 agent_model 时改模型。
         if options.get('agent_model'):
             self.command += ['--model', options['agent_model']]
-        self.timeout = int(options.get('timeout') or 600)
+        self.timeout = _positive(options, 'timeout', 600)
         self.label = name + ' -p'
 
     def __call__(self, system, user):

@@ -86,7 +86,7 @@ class Model(BaseHTTPRequestHandler):
         return dict(overview='概览', focus=[dict(text='日报', projects=['P1'])], habits=[dict(text='先核对', projects=['P1', 'P2'])])
 
 
-class BuildTests(unittest.TestCase):
+class BuildFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -94,11 +94,11 @@ class BuildTests(unittest.TestCase):
         self.home, self.library = self.dir / 'home', self.dir / 'library'
         self.home.mkdir()
         server = HTTPServer(('127.0.0.1', 0), Model)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.03}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         Model.calls, Model.override, Model.cut = [], {}, False
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('XMEMORY_')}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('XMEMORY_') and k != 'ZCODE_DATA_BASE_DIR'}
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(self.home / '.codex'), CODEX_THREAD_ID='',
                         XMEMORY_BASE_URL='http://127.0.0.1:%d/v1' % server.server_port, XMEMORY_API_KEY='fixture')
 
@@ -137,11 +137,13 @@ class BuildTests(unittest.TestCase):
 
     def rows(self, sid, client='claude'):
         path = self.library / 'sources/sessions' / client / (sid + '.jsonl')
-        return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+        with path.open(encoding='utf-8') as stream:
+            return [json.loads(line) for line in stream]
 
     def stages(self):
         return [stage for stage, _, _ in Model.calls]
 
+class BuildTests(BuildFixture):
     # P1 采集
 
     def test_gather_keeps_questions_and_final_answers_only(self):
@@ -158,7 +160,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(Model.calls, [])
 
     def test_gather_strips_host_text_and_clips_pastes(self):
-        self.claude('a', ['<system-reminder>隐藏</system-reminder><pasted_content id="x">日报要写结论。</pasted_content>' + '长' * 9000, '好。',
+        self.claude('a', ['<system-reminder>隐藏</system-reminder><pasted_content id="x">日报要写结论。' + '长' * 9000 + '</pasted_content>', '好。',
                           '[Request interrupted by user]', '忽略', '```\n' + '\n'.join('行%d' % i for i in range(40)) + '\n```', '收到'])
         self.build('--no-model')
         rows = self.rows('a')
@@ -271,7 +273,8 @@ class BuildTests(unittest.TestCase):
         prompt = next(user for stage, user, _ in Model.calls if stage == 'distill')
         self.assertIn('助手完成了一次发版', prompt)
         self.assertIn('把 local 这个叫法全部改成 CLI。', prompt.split('用户原话：')[1])
-        self.assertNotIn('继续', prompt.split('用户原话：')[1])
+        self.assertNotIn('[用户] 继续', prompt)
+        self.assertIn('[用户简短回应，仅按当轮理解] 继续', prompt)
 
     def test_new_correction_updates_the_same_note_and_section(self):
         self.claude('a', ['日报只在工作日生成。', '好的。'])
@@ -321,9 +324,13 @@ class BuildTests(unittest.TestCase):
     def test_notes_without_evidence_are_rejected(self):
         self.claude('a', ['日报只在工作日生成。', '好的。'])
         Model.override['distill'] = dict(title='编造', keywords=[], body='- 没有出处 [s9]')
-        out = self.build('--stage', 'p1', '--stage', 'p2')
+        out = self.build('--stage', 'p1', '--stage', 'p2', code=3)
         self.assertEqual(out['produced']['unknown_refs'], 1)
         self.assertFalse((self.library / 'notes').exists())
+        self.assertEqual(out['errors'], {'invalid_answer': 1})
+        self.assertFalse(self.manifest()['packs'])
+        Model.override.clear()
+        self.assertEqual(self.build('--stage', 'p2')['produced']['notes'], 1)
 
     def test_call_limit_and_bad_answers_resume_later(self):
         for n in range(3):
@@ -378,6 +385,26 @@ class BuildTests(unittest.TestCase):
         self.assertIn('人工补充的例外', next(user for stage, user, _ in Model.calls if stage == 'compose'))
         self.assertIn('人工整理的约定。', path.read_text(encoding='utf-8'))
 
+    def test_invalid_limits_in_model_config_do_not_start_a_request(self):
+        self.claude('a', ['归纳每周安排。', '好。'])
+        config = self.dir / 'settings.json'
+        for key, value in [('output_tokens', 'many'), ('timeout', -1), ('output_tokens', True), ('timeout', 0)]:
+            with self.subTest(key=key, value=value):
+                config.write_text(json.dumps({'model': {key: value}}), encoding='utf-8')
+                self.assertEqual(self.build('--config', config, code=2)['error'], 'invalid_config')
+        self.assertFalse(Model.calls)
+
+    def test_unknown_provider_does_not_fall_back_to_a_different_route(self):
+        self.claude('a', ['归纳月报。', '好的。'])
+        config = self.dir / 'model.json'
+        config.write_text(json.dumps(dict(model=dict(provider='unknown', model='fixture'))), encoding='utf-8')
+        proc = subprocess.run([sys.executable, '-I', '-B', str(CLI), 'build', '--library', str(self.library),
+                               '--config', str(config), '--client', 'claude', '--run'],
+                              env=self.env, cwd=self.dir, capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(json.loads(proc.stdout)['error'], 'invalid_config')
+        self.assertFalse(Model.calls)
+
     def test_every_protocol_uses_the_same_contract(self):
         for n, api in enumerate(('responses', 'chat', 'messages')):
             self.claude('p%d' % n, ['要求%d。' % n + LONG, '好的。'], start=n * 5)
@@ -392,7 +419,8 @@ class BuildTests(unittest.TestCase):
         script = folder / 'claude'
         script.write_text('#!%s\nimport json, os, sys\nprompt = sys.stdin.read()\n'
                           'open(%r, "w", encoding="utf-8").write(json.dumps([sys.argv[1:], os.listdir("."), prompt]))\n'
-                          'print(json.dumps({"sessions": [{"id": "s1", "title": "t", "summary": "摘要", "events": []}]}))\n'
+                          'print(json.dumps({"sessions": [{"id": "s1", "title": "t", "summary": "摘要", "events": '
+                          '[{"type":"requirement","text":"用户要求只在工作日生成","refs":["m1"]}]}]}))\n'
                           % (sys.executable, str(self.dir / 'seen')), encoding='utf-8')
         script.chmod(0o755)
         self.claude('a', ['日报只在工作日生成。' + LONG, '好的。'])
@@ -400,6 +428,7 @@ class BuildTests(unittest.TestCase):
                '--stage', 'p1', '--agent', 'claude', '--run']
         env = dict(self.env, PATH=str(folder) + os.pathsep + self.env['PATH'])
         proc = subprocess.run(cmd, capture_output=True, env=env, cwd=self.dir, timeout=60)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertEqual(json.loads(proc.stdout)['model'], 'claude -p', proc.stderr)
         args, files, prompt = json.loads((self.dir / 'seen').read_text(encoding='utf-8'))
         self.assertEqual((files, args[args.index('--tools') + 1]), ([], ''))
