@@ -4,8 +4,9 @@ import re
 
 from library import digest
 from model import MARK
-from refine import (HOLD, REF, SAFE, STATE_RULE, check_current_state, day, markdown, parallel,
-                    record_failure, resolve, safe, split_note, valid_day, words)
+from refine import (HOLD, REF, SAFE, STATE_RULE, check_current_state, conflicting_refs, day, grants_permission,
+                    held_clauses, markdown, note_refs, parallel, record_failure, resolve, safe, split_note,
+                    stated_target, valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -33,12 +34,6 @@ SUMMARY = MARK + ''' 你负责给记忆库的总摘要补充导航。输入是�
 SECTION = re.compile(r'^<!-- project:([^\n]+?) -->\n## ([^\n]+)\n(.*?)(?=^<!-- project:|^ {0,3}#{1,2}(?:[ \t]|$)|\Z)', re.S | re.M)
 DEFINITION = re.compile(r'^\[(N\d+)\]: (\S+)\n?', re.M)
 ARCHIVE = '### 已失效'
-PERMISSION = re.compile(r'允许|已同意|已批准|已授权|获准|可直接|可自动|无需(?:再次?|另行)?确认|(?:已经?|现在|即日起)恢复'
-                        r'|^恢复(?:自动)?(?:投递|发送|发布|执行)(?![前时的]|(?:仍|尚)?(?:须|需|要等|有待|必须)|条件|时间)')
-
-
-def note_refs(text):
-    return {ref for group in REF.findall(text) for ref in re.split(r'\s*[,，、]\s*', group)}
 
 
 def note_date(text):
@@ -70,6 +65,11 @@ def remainder(line, quoted):
     return line.replace(text, ''.join(parts).strip(), 1)
 
 
+def current_note(note):
+    current = note.partition('### 当前有效\n')[2] or note
+    return re.split(r'^### (?:经过|已失效)\s*$', current, maxsplit=1, flags=re.M)[0]
+
+
 def check_permissions(before, updated, notes, unaffected):
     """核对仍生效的许可与暂停。笔记经过里的历史暂停不改变已恢复的安排。"""
     def decisions(body):
@@ -81,25 +81,40 @@ def check_permissions(before, updated, notes, unaffected):
                 part = part.strip()
                 if HOLD.search(part):
                     holds.add(part)
-                elif PERMISSION.search(part) and not re.search(r'未获|不允许|未经|未被|尚未|不得|禁止|不能|不可|不代表|不构成', part):
+                elif grants_permission(part):
                     permissions.add(part)
         return permissions, holds
 
     prior, previous_holds = decisions(before)
     active, holds = decisions(updated)
-    if not active:
-        return
+    if conflicting_refs(updated):
+        raise Failure('invalid_answer', '同一依据同时写着暂停和原许可仍有效。请核对当前状态并按更正日期归档失效条目')
     # 旧许可不能因模型遗漏新暂停而继续生效。只回看本轮笔记的当前部分。
     review = set()
     if holds:
         review = active if holds - previous_holds else active - prior
-    for note in re.split(r'^===== N\d+\n', notes, flags=re.M):
-        current = note.partition('### 当前有效\n')[2] or note
-        if HOLD.search(re.split(r'^### (?:经过|已失效)\s*$', current, maxsplit=1, flags=re.M)[0]):
-            # 首次建章也可能只摘录历史许可。已按日期和新旧依据归档的暂停则允许恢复；
-            # 笔记里仍会保留暂停的经过，不能因此拒绝新许可。
-            review |= (active & prior) if previous_holds - holds else active
-            break
+    earlier = set(before.splitlines())
+    added = defaultdict(list)
+    for line in updated.partition(ARCHIVE)[0].splitlines():
+        refs = note_refs(line)
+        if len(refs) == 1 and line not in earlier:
+            added[next(iter(refs))].extend(held_clauses(claim(line)))
+    for ref, current in notes.items():
+        if not HOLD.search(current):
+            continue
+        # 只核对单一依据明确写出的对象，其他笔记和旧章节中的独立事项不能串用。
+        pauses = list(held_clauses(current))
+        if any(stated_target(part) for part in pauses):
+            for part in added[ref]:
+                target = stated_target(part)
+                if target and not any(target in source for source in pauses):
+                    raise Failure('invalid_answer', '新条目暂停的投递对象与所引笔记不符，请按原对象重写')
+        # 已按日期和新旧依据归档的暂停允许恢复。unaffected 不能保留同一事项的旧许可。
+        review |= (active & prior) if previous_holds - holds else active
+        for permission in review:
+            target = stated_target(permission)
+            if target and any(target in part for part in pauses):
+                raise Failure('invalid_answer', '当前许可与笔记中暂停的投递对象相同，请重新核对更正范围')
     kept = {item['old'].strip().rstrip('。；;') for item in (unaffected if isinstance(unaffected, list) else [])
             if isinstance(item, dict) and isinstance(item.get('old'), str) and safe(item.get('reason'), 200)}
     if review - kept:
@@ -273,6 +288,14 @@ def prepare(library, options, report, *, preview, upstream=None):
                 blocked[key] = '章节待更新，请核对来源范围和新笔记，勿沿用旧许可。'
             continue
         if paths:
+            # 旧版可能正确记录了暂停，却在章节里保留“原许可仍然有效”。只重做有冲突的依据。
+            conflicts = conflicting_refs(old)
+            recheck = [path for ref, path in paths.items() if ref in conflicts and
+                       any(held_clauses(current_note(split_note(library.text(path))[0])))]
+            if recheck:
+                fresh = list(dict.fromkeys(recheck + fresh))
+                if not preview:
+                    mark_pending(library, {key: '章节中的许可与暂停冲突，请先核对笔记，勿沿用旧许可。'})
             normalized = separate_refs(old)
             if old != normalized and not preview:
                 title = current[key][0]
@@ -302,11 +325,11 @@ def saved_overview(library, entry):
 def pending(library, options, report):
     """只读计算各项目待更新的章节、摘要与依据缺口。"""
     current, eligible, dates, _, todo, blocked = prepare(library, options, report, preview=True)
-    entry = library.text('memory_summary.md')
-    known = saved_overview(library, entry).get('projects', {}) if entry else {}
+    known, stale = summary_state(library, current, eligible)
+    blocked.update(stale)
     tokens = summary_tokens(library, current, eligible, dates)
     fresh = {key: len(paths) for key, paths, _ in todo}
-    projects = set(fresh) | {key for key, token in tokens.items() if known.get(key) != token}
+    projects = set(fresh) | set(stale) | {key for key, token in tokens.items() if known.get(key) != token}
     return projects, fresh, blocked
 
 
@@ -343,21 +366,24 @@ def compose(library, calls, options, report, *, upstream=None):
         key, fresh, tokens = job
         state, body = library.projects[key], current.get(key, ('', ''))[1]
         text = '项目：%s\n\n已有章节：\n%s\n\n本轮笔记：\n' % (state['name'], body or '（无）')
-        remaining, group = options.budget - len(text.encode('utf-8')), {}
+        remaining, group, notes = options.budget - len(text.encode('utf-8')), {}, {}
         for path in fresh:
-            block = '===== %s\n%s\n\n' % (library.number(path), library.text(path).partition('\n## 来源\n')[0])
+            ref = library.number(path)
+            note = library.text(path).partition('\n## 来源\n')[0]
+            block = '===== %s\n%s\n\n' % (ref, note)
             size = len(block.encode('utf-8'))
             if size > remaining:
                 break
             text += block
             remaining -= size
             group[path] = tokens[path]
+            notes[ref] = current_note(split_note(note)[0])
         if not group:
             raise Failure('input_too_large', '现有章节和单篇笔记超出请求上限，请提高 --budget 或分拆内容')
         limit = min(SECTION_LIMIT, 1200 + 200 * len(state['notes']))
         def validate(got):
-            updated = update_body(body, got.get('body'), {library.number(p) for p in group}, periods, report)
-            check_permissions(body, updated, text.rpartition('\n\n本轮笔记：\n')[2], got.get('unaffected'))
+            updated = update_body(body, got.get('body'), set(notes), periods, report)
+            check_permissions(body, updated, notes, got.get('unaffected'))
             return updated, group, safe(got.get('hook'), 80).replace('\n', ' '), words(got.get('keywords'))
         return calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
 
@@ -437,24 +463,79 @@ def habit_supported(library, text, keys, current, eligible, *, recheck=None):
     return True
 
 
-def checked_summary(got):
+def retired_permissions(body):
+    """匹配明确归档为暂停且未再次生效的许可原句，不从别的项目推断。"""
+    active, _, archive = body.partition(ARCHIVE)
+    if not archive:
+        return set()
+    current = {part.strip() for line in active.splitlines() if note_refs(line)
+               for part in re.split(r'[。；;]', claim(line))}
+    revoked = set()
+    for line in archive.splitlines():
+        match = re.fullmatch(r'\d{4}-\d\d-\d\d[：:]\s*(.+?)\s*→\s*(.+)', claim(line))
+        if match and HOLD.search(match[2]):
+            old = match[1].rstrip('。；;')
+            if grants_permission(old) and old not in current:
+                revoked.add(old)
+    return revoked
+
+
+def repeats_retired(text, title, forbidden):
+    # 摘要提示要求写项目名。仅移除本条依据对应的标题，不略过其他项目或“此前”等限定。
+    prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
+    return any(prefix.sub('', part.strip()) in forbidden for part in re.split(r'[。；;！!\n]', text))
+
+
+def summary_state(library, current, eligible):
+    """旧版入口也可能照抄已归档的许可。仅核对能按内容指纹和单项目归属认出的生成行。"""
+    entry = library.text('memory_summary.md')
+    if not entry:
+        return {}, {}
+    saved = saved_overview(library, entry)
+    retired = {key: retired_permissions(current[key][1]) for key in eligible if key in current}
+    stale = {}
+    if any(retired.values()):
+        heading = ''
+        for line in entry.splitlines():
+            if line.startswith('## '):
+                heading = line
+            if heading not in ('', '## 近期重点'):
+                continue
+            owners = saved.get('lines', {}).get(digest([heading, line]), [])
+            if len(owners) == 1 and owners[0] in retired:
+                text = line[2:].rpartition('（[')[0] if heading else line
+                if repeats_retired(text, current[owners[0]][0], retired[owners[0]]):
+                    stale[owners[0]] = '摘要中有已暂停的许可，请先查主记忆。'
+    return saved.get('projects', {}), stale
+
+
+def checked_summary(got, retired, include_intro):
+    def check(text, refs):
+        check_current_state(text)
+        if isinstance(refs, list) and refs and isinstance(refs[0], str) and all(r == refs[0] for r in refs):
+            if refs[0] in retired and repeats_retired(text, *retired[refs[0]]):
+                raise Failure('invalid_answer', '摘要重复了已暂停的许可原句，请按本项目的当前条目重写')
+
     intro = safe(got.get('overview'), 400)
     if not intro and not any(isinstance(got.get(name), list) and got[name] for name in ('focus', 'habits')):
         raise Failure('invalid_answer', '摘要没有返回可用内容')
-    check_current_state(intro)
+    check(intro, list(retired) if include_intro else [])
     if isinstance(got.get('focus'), list):
         for item in got['focus'][:8]:
             if isinstance(item, dict):
-                check_current_state(safe(item.get('text'), 200))
+                check(safe(item.get('text'), 200), item.get('projects'))
     return got
 
 
 def overview(library, calls, options, current, eligible, dates, report):
-    known = library.overview.setdefault('projects', {})
-    if not library.text('memory_summary.md'):
-        known.clear()
+    known, stale = summary_state(library, current, eligible)
+    if not known:
+        library.overview.setdefault('projects', {}).clear()
+    if stale:
+        mark_pending(library, stale)
     tokens = summary_tokens(library, current, eligible, dates)
-    pending = sorted((k for k in tokens if known.get(k) != tokens[k]), key=lambda k: (dates.get(k, ''), k), reverse=True)
+    pending = sorted((k for k in tokens if k in stale or known.get(k) != tokens[k]),
+                     key=lambda k: (dates.get(k, ''), k), reverse=True)
     titles = digest({key: title for key, (title, _) in current.items()})
     if not pending and tokens and library.overview.get('titles') != titles:
         write_summary(library, current, defaultdict(list), set(), dates, eligible, completed={})
@@ -473,9 +554,11 @@ def overview(library, calls, options, current, eligible, dates, report):
             remaining -= size
         if not blocks:
             raise Failure('input_too_large', '单个章节超出摘要请求上限，请提高 --budget 或分拆章节')
-        got = calls.ask('p3', SUMMARY, ''.join(blocks), checked_summary)
+        retired = {ref: (current[key][0], retired_permissions(current[key][1])) for ref, key in labels.items()}
+        complete = len(labels) == len(current)
+        got = calls.ask('p3', SUMMARY, ''.join(blocks), lambda value: checked_summary(value, retired, complete))
         lines = defaultdict(list)
-        if len(labels) == len(current):
+        if complete:
             intro = safe(got.get('overview'), 400).replace('\n', ' ')
             if intro and not re.match(r'^#{1,2}(?:\s|$)', intro):
                 lines[''].append((intro, list(labels.values())))

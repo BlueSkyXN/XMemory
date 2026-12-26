@@ -11,6 +11,700 @@ from tests.test_build import BuildFixture, CEDAR, LONG, Model, SCRIPTS
 
 
 class DistillTests(BuildFixture):
+    def initial_delivery(self):
+        self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。'])
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 允许自动发送日报。 [s1]\n'
+                                         '- 月末等财务确认。 [s1]')
+        Model.override['compose'] = dict(body='- 允许自动发送日报。 [N1]\n- 月末等财务确认。 [N1]')
+        Model.override['summary'] = dict(overview='允许自动发送日报。')
+        self.build()
+        Model.calls.clear()
+        return self.library / 'memory_summary.md'
+
+    def test_citing_the_right_thread_does_not_confirm_a_withdrawn_permission(self):
+        entry = self.initial_delivery()
+        self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。', '先别发。', '收到。'])
+        note, = (self.library / 'notes').rglob('*.md')
+        before = note.read_bytes(), self.manifest()['packs'].copy()
+        for args in [(), ('--stage', 'p2')]:
+            result = self.build(*args, code=3)
+            self.assertEqual((result['coverage'], result['next_stage']), ('partial', 'p2'))
+            self.assertEqual(result['errors'], {'invalid_answer': 1})
+            self.assertEqual(result['retries'], {'p2': 1})
+            self.assertEqual((note.read_bytes(), self.manifest()['packs']), before)
+            self.assertNotIn('允许自动发送', entry.read_text(encoding='utf-8'))
+            self.assertIn('待处理', entry.read_text(encoding='utf-8'))
+            self.assertNotIn('compose', self.stages())
+        self.assertIn('先别发', Model.calls[-1][1])
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 日报暂停发送。 [s1]\n'
+                                         '- 月末等财务确认。 [s1]\n### 经过\n- 原来允许自动发送日报。 [S1]')
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n### 已失效\n'
+                                         '- 2026-12-01：允许自动发送日报 → 日报暂停发送 [N1]')
+        Model.override['summary'] = dict(overview='日报暂停发送。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+        current = (self.library / 'MEMORY.md').read_text(encoding='utf-8').partition('### 已失效')[0]
+        self.assertIn('月末等财务确认', current)
+        self.assertNotIn('允许自动发送', current)
+        self.assertIn('暂停发送', entry.read_text(encoding='utf-8'))
+
+    def test_an_attachment_merge_cannot_undo_a_checked_hold_waiting_for_p3(self):
+        entry = self.initial_delivery()
+        self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。', '暂停自动发送日报。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]\n- 月末等财务确认。 [s1]')
+        self.assertEqual(self.build('--stage', 'p1', '--stage', 'p2')['next_stage'], 'p3')
+        path, = (self.library / 'notes').rglob('*.md')
+        prior = path.read_bytes(), path.stat().st_mtime_ns, self.manifest()['packs']
+        self.claude('attachment', ['附件改成两页。', '好。'], start=60)
+        for body in ('- 允许自动发送日报。 [S1]\n- 附件改成两页。 [s1]',
+                     '- 日报已恢复自动发送。 [s1]\n### 经过\n- 暂停发送日报。 [S1]'):
+            Model.override['distill'] = dict(title='日报', body=body)
+            result = self.build(code=3)
+            self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+            self.assertIn('暂停自动发送日报', Model.calls[-1][1])
+            self.assertIn('附件改成两页', Model.calls[-1][1])
+            self.assertNotIn('compose', self.stages())
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns, self.manifest()['packs']), prior)
+            self.assertIn('待处理', entry.read_text(encoding='utf-8'))
+            self.assertNotIn('允许自动发送日报', entry.read_text(encoding='utf-8'))
+        Model.override['distill'] = dict(title='日报', body='- 日报暂停发送。 [S1]\n- 月末等财务确认。 [S1]\n'
+                                         '- 附件改成两页。 [s1]')
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- 附件改成两页。 [N1]\n### 已失效\n'
+                                        '- 2026-12-01：允许自动发送日报 → 日报暂停发送 [N1]')
+        Model.override['summary'] = dict(overview='日报暂停发送，附件改成两页。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertIn('月末等财务确认', (self.library / 'MEMORY.md').read_text(encoding='utf-8'))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_an_attachment_merge_cannot_switch_the_known_report_of_a_short_hold(self):
+        entry = self.initial_delivery()
+        self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。', '先别发。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]\n- 月末等财务确认。 [s1]')
+        self.assertEqual(self.build('--stage', 'p1', '--stage', 'p2')['next_stage'], 'p3')
+        note, = (self.library / 'notes').rglob('*.md')
+        prior = note.read_bytes(), note.stat().st_mtime_ns, self.manifest()['packs']
+        self.claude('attachment', ['附件改成两页。', '好。'], start=60)
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]\n- 附件改成两页。 [N1]',
+                                         unaffected=[dict(old='允许自动发送日报。', reason='只暂停周报。')])
+        for claim in ('暂停自动发送周报', '周报暂停发送'):
+            with self.subTest(claim=claim):
+                Model.override['distill'] = dict(title='日报', body='- %s。 [S1]\n- 附件改成两页。 [s1]' % claim)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertNotIn('compose', self.stages())
+                self.assertEqual((note.read_bytes(), note.stat().st_mtime_ns, self.manifest()['packs']), prior)
+                self.assertNotIn('允许自动发送日报', entry.read_text(encoding='utf-8'))
+        Model.override['distill'] = dict(title='日报', body='- 日报暂停发送。 [S1]\n- 附件改成两页。 [s1]')
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- 附件改成两页。 [N1]\n### 已失效\n'
+                                         '- 2026-12-01：允许自动发送日报 → 日报暂停发送 [N1]')
+        Model.override['summary'] = dict(overview='日报暂停发送。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_merge_can_retire_the_pause_with_an_explicit_later_user_decision(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送日报。 [N1]')
+        self.build()
+        self.claude('b', ['附件改成两页。现在恢复自动发送日报。', '明白。'], start=60)
+        Model.override['distill'] = dict(title='日报', body='- 日报已恢复自动发送，附件改成两页。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送日报。 [S1]')
+        Model.override['compose'] = dict(body='- 日报已恢复自动发送。 [N1]\n### 已失效\n'
+                                        '- 2026-12-02：暂停自动发送日报 → 日报已恢复自动发送 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+        self.claude('c', ['附件改成三页。', '好。'], start=120)
+        Model.override['distill'] = dict(title='日报', body='- 日报已恢复自动发送。 [S2]\n- 附件改成三页。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送日报。 [S1]')
+        Model.override['compose'] = dict(body='- 附件改成三页。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_legacy_merge_draft_missing_the_original_pause_can_resume(self):
+        self.claude('a', ['暂停自动发送日报。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')
+        self.build('--stage', 'p1', '--stage', 'p2')
+        self.claude('b', ['附件改成两页。' + '版式' * 1400, '好。'], start=60)
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [S1]\n- 附件改成两页。 [s1]')
+        self.build('--budget', 8000, '--max-calls', 2, code=3)
+        data = self.manifest()
+        topic, = data['projects']['cedar']['distill']['topics']
+        self.assertGreater(topic['cursor'][1], 0)
+        # 旧版曾在原笔记仍记录暂停时，把缺少暂停的中间草稿与后续偏移一起保存。
+        draft = topic['draft']
+        draft['text'] = draft['text'].replace('暂停自动发送日报', '允许自动发送日报')
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+        Model.calls.clear()
+        result = self.build('--stage', 'p2', '--budget', 16000)
+        self.assertEqual(result['calls'], {'p2': 1})
+        self.assertEqual(self.stages(), ['distill'])
+        self.assertIn('[S1] （m1 2026-12-01T09:00:00Z）[用户] 暂停自动发送日报。', Model.calls[0][1])
+        self.assertNotIn('附件改成两页', Model.calls[0][1].partition('\n材料：\n')[2])
+        self.assertLessEqual(len(Model.calls[0][1].encode()), 16000)
+        self.assertEqual(self.build('--stage', 'p2')['calls'], {})
+
+    def test_sentence_position_does_not_erase_a_direct_hold(self):
+        entry = self.initial_delivery()
+        for update in ('先别发。附件换成表格。', '附件有多大？先别发。', '附件换成表格。先别发。',
+                       '附件换成表格。暂停自动发送日报。', '附件换成表格\n先别发。', '附件换成表格。\n暂停自动发送日报。'):
+            with self.subTest(update=update):
+                self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。', update, '收到。'])
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertEqual(self.build('--stage', 'p2', code=3)['errors'], {'invalid_answer': 1})
+                self.assertNotIn('允许自动发送日报', entry.read_text(encoding='utf-8'))
+                self.assertNotIn('compose', self.stages())
+
+    def test_later_sentences_still_exclude_ui_labels_questions_and_pastes(self):
+        self.initial_delivery()
+        for text in ('附件换成表格。暂停发送按钮改成蓝色。', '附件换成表格。暂停自动发送日报吗？',
+                     '附件换成表格。先别发？', '<pasted_content>附件换成表格。先别发。</pasted_content>'):
+            with self.subTest(text=text):
+                self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。', text, '先别发。'])
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_same_message_restoration_must_follow_the_hold(self):
+        self.claude('a', ['附件两页。现在恢复自动发送日报。暂停自动发送日报。', '好。'])
+        Model.override['distill'] = dict(title='日报', body='- 已恢复自动发送日报。 [s1]\n'
+                                         '### 经过\n- 之前暂停自动发送日报。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.claude('a', ['附件两页。暂停自动发送日报。现在恢复自动发送日报。', '好。'])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_later_hold_is_checked_and_replayed_at_its_actual_message_offset(self):
+        self.claude('a', ['附件换成表格。\n暂停自动发送日报。仍按原版式。', '明白。'])
+        self.build('--no-model')
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import Library
+            from refine import materials, pending_quotes, render_note, withdrawals
+        library = Library(self.library)
+        item, = materials(library, set())['cedar']
+        items = {item['key']: item}
+        topic = dict(members=list(items))
+        topic['draft'] = render_note('cedar', dict(title='附件', body='- 附件换成表格。 [s1]'), {'s1': item}, '', {})
+        offset = item['text'].index('暂停自动发送日报。')
+        end = offset + len('暂停自动发送日报。')
+        self.assertFalse(withdrawals(items, topic, (0, end - 1)))
+        self.assertTrue(withdrawals(items, topic, (0, end)))
+        self.assertFalse(pending_quotes(library, items, dict(topic, cursor=[0, offset])))
+        quote, = pending_quotes(library, items, dict(topic, cursor=[0, offset + 1]))
+        self.assertIn('[S1]', quote)
+        self.assertIn('m1 2026-12-01T09:00:00Z', quote)
+        self.assertTrue(quote.endswith('暂停自动发送日报。'))
+        self.assertNotIn('附件换成表格', quote)
+
+    def test_split_lines_must_not_reassert_the_same_delivery_permission_in_a_note(self):
+        self.claude('a', ['允许发送日报和周报。', '好。', '暂停自动发送日报。', '收到。'])
+        for grant in ('原许可仍然有效', '日报的发送许可仍然有效', '日报发送许可仍然有效', '允许自动发送日报',
+                      '日报的原许可仍然有效', '日报原有的发送许可仍然有效'):
+            with self.subTest(grant=grant):
+                Model.override['distill'] = dict(title='投递', body='- 暂停自动发送日报。 [s1]\n- %s。 [s1]' % grant)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertFalse(self.manifest()['packs'])
+                self.assertFalse(list((self.library / 'notes').rglob('*.md')))
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送日报。 [s1]\n'
+                                         '- 周报的发送许可仍然有效。 [s1]\n- 不能推断日报的发送许可仍然有效。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_bare_hold_is_not_a_separate_report_name(self):
+        self.claude('a', ['允许自动发送日报。', '收到。', '先别发。', '好的。'])
+        Model.override['distill'] = dict(title='日报', body='- 发送暂停，日报的发送许可仍然有效。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill']['body'] = '- 日报暂停发送，周报的发送许可仍然有效。 [s1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+
+    def test_wrong_current_permission_is_not_rescued_by_history_or_a_different_source(self):
+        self.claude('a', ['允许自动发送日报。', '好的。', '撤回自动发送日报的授权。', '收到。'])
+        self.claude('b', ['暂停修改图表。', '好。'], start=15)
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 允许自动发送日报。 [s1]\n'
+                                         '- 暂停修改图表。 [s2]\n### 经过\n- 曾撤回授权。 [s1]')
+        result = self.build(code=3)
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        self.assertNotIn('compose', self.stages())
+        self.assertFalse(self.manifest()['packs'])
+
+    def test_summary_cannot_stand_in_for_a_withdrawal_in_the_actual_conversation(self):
+        path = self.codex_with_summary('已允许自动发送预览件。')
+        self.append(path, 2, '先别发。', '知道了。')
+        Model.override['distill'] = dict(title='样张', body='- 允许自动发送预览件。 [n1][s2]')
+        result = self.build(client='codex', code=3)
+        self.assertEqual(result['next_stage'], 'p2')
+        self.assertFalse(self.manifest()['packs'])
+        Model.override['distill'] = dict(title='样张', body='- 暂停发送。 [s2]\n### 经过\n- 原摘要说可以发。 [n1]')
+        self.assertEqual(self.build(client='codex')['coverage'], 'complete')
+
+    def test_delivery_review_does_not_infer_a_hold_from_other_speakers_or_actions(self):
+        self.claude('a', ['允许自动发送日报。', '建议先别发。', '先别改图表颜色。', '好。',
+                          '<pasted_content>先别发。</pasted_content>', '收到。', '要暂停发送吗？', '不确定。'])
+        Model.override['distill'] = dict(title='日报', body='- 允许自动发送日报。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.claude('a', ['允许自动发送日报。', '好。', '先别发。', '收到。', '现在恢复发送日报。', '明白。'])
+        Model.override['distill'] = dict(title='日报', body='- 已恢复发送日报。 [s1]\n### 经过\n- 之前暂停。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_later_user_restoration_can_move_the_pause_to_history_in_the_first_batch(self):
+        self.claude('a', ['暂停自动发送日报。', '知道了。'])
+        self.claude('b', ['已确认，现在恢复自动发送日报。', '好。'], start=60)
+        Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 已恢复自动发送日报。 [s2]\n'
+                                         '### 经过\n- 此前暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 已恢复自动发送日报。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_only_a_later_cited_user_decision_can_move_a_pause_to_history(self):
+        self.claude('hold', ['暂停自动发送日报。', '好。'], start=60)
+        for start, text in [(0, '现在恢复自动发送日报。'), (120, '恢复自动发送日报须等确认。'),
+                            (120, '现在恢复自动发送周报。'), (120, '今天的进展呢？')]:
+            with self.subTest(start=start, text=text):
+                self.claude('other', [text, '现在恢复自动发送日报。'], start=start)
+                hold, other = ('s2', 's1') if start == 0 else ('s1', 's2')
+                Model.override['distill'] = dict(title='日报', body='- 已恢复自动发送日报。 [%s]\n'
+                                                 '### 经过\n- 曾暂停发送日报。 [%s]' % (other, hold))
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertFalse(self.manifest()['packs'])
+
+    def test_unrelated_hold_on_the_same_thread_does_not_cover_delivery(self):
+        self.claude('send', ['允许自动发送日报。先别改图表颜色。', '好。', '先别发。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 允许自动发送日报。 [s1]\n- 先别改图表颜色。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.assertFalse(self.manifest()['packs'])
+
+    def test_an_attachment_followup_does_not_reinstate_a_withdrawn_permission(self):
+        entry = self.initial_delivery()
+        before = self.manifest()['packs']
+        rows = ['允许自动发送日报。月末等财务确认。', '好的。', '先别发。', '收到。']
+        for extra in ([], ['附件有多大？', '三页。'], ['附件改成两页。', '知道了。'], []):
+            rows += extra
+            self.claude('send', rows)
+            result = self.build(code=3)
+            self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+            self.assertIn('先别发', Model.calls[-1][1])
+            self.assertEqual(self.manifest()['packs'], before)
+            self.assertIn('勿沿用旧许可', entry.read_text(encoding='utf-8'))
+            self.assertNotIn('允许自动发送', entry.read_text(encoding='utf-8'))
+        Model.override['distill'] = dict(title='日报', body='- 暂时不发送日报，等用户确认后再发。 [s1]')
+        Model.override['compose'] = dict(body='- 暂时不发送日报。 [N1]\n### 已失效\n'
+                                        '- 2026-12-01：允许自动发送日报 → 暂时不发送日报 [N1]')
+        Model.override['summary'] = dict(overview='日报暂时不发送。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_correct_source_cannot_transfer_a_hold_to_a_different_report(self):
+        self.claude('a', ['允许自动发送日报和周报。', '好。', '暂停自动发送日报。', '收到。'])
+        for text in ('暂停自动发送周报。', '日报照常，周报暂停发送。', '日报允许发送。暂停发送周报。'):
+            with self.subTest(text=text):
+                Model.override['distill'] = dict(title='日报', body='- %s [s1]' % text)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertFalse(self.manifest()['packs'])
+                self.assertNotIn('compose', self.stages())
+        Model.override['distill'] = dict(title='投递', body='- 日报暂停发送，周报照旧。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_reordering_a_real_restoration_is_allowed_but_a_later_question_is_not_a_decision(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        self.claude('b', ['现在恢复自动发送日报。', '明白。', '附件有多大？', '两页。'], start=60)
+        Model.override['distill'] = dict(title='投递', body='- 日报已恢复自动发送。 [s2]\n'
+                                         '### 经过\n- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 日报已恢复自动发送。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_restoring_another_target_or_quoting_a_restoration_does_not_lift_the_hold(self):
+        for later in ('现在恢复自动发送周报。', '现在恢复自动发送日报吗？',
+                      '<pasted_content>现在恢复自动发送日报。</pasted_content>', '恢复自动发送日报须等确认。'):
+            with self.subTest(later=later):
+                self.claude('a', ['暂停自动发送日报。', '好。', later, '现在恢复自动发送日报。'])
+                Model.override['distill'] = dict(title='投递', body='- 日报已恢复自动发送。 [s1]\n'
+                                                 '### 经过\n- 暂停自动发送日报。 [s1]')
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.claude('a', ['暂停自动发送日报。', '好。', '现在恢复自动发送日报。', '收到。'])
+        self.assertEqual(self.build()['coverage'], 'complete')
+
+    def test_a_second_hold_after_a_restoration_takes_effect_before_an_unrelated_question(self):
+        self.claude('a', ['暂停自动发送日报。', '收到。', '现在恢复自动发送日报。', '好。',
+                          '暂停自动发送日报。', '收到。', '附件呢？', '已备好。'])
+        Model.override['distill'] = dict(title='日报', body='- 日报已恢复自动发送。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送日报。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill'] = dict(title='日报', body='- 日报暂时不发送。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_different_restoration_does_not_override_a_short_hold_with_known_context(self):
+        self.claude('a', ['允许自动发送日报。', '好。', '先别发。', '收到。', '现在恢复自动发送周报。', '好的。'])
+        Model.override['distill'] = dict(title='投递', body='- 允许自动发送日报。 [s1]\n'
+                                         '- 周报已恢复自动发送。 [s1]\n### 经过\n- 之前暂停。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill']['body'] = '- 日报暂停发送。 [s1]\n- 周报已恢复自动发送。 [s1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+
+    def test_same_thread_holds_are_checked_per_named_target(self):
+        self.claude('a', ['暂停自动发送日报。', '明白。', '暂停自动发送周报。', '收到。'])
+        Model.override['distill'] = dict(title='报告', body='- 周报暂停发送。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill']['body'] += '\n- 日报暂停发送。 [s1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_button_label_is_not_a_change_to_delivery_permission(self):
+        self.claude('a', ['暂停发送按钮改成蓝色。', '收到。'])
+        Model.override['distill'] = dict(title='按钮', body='- 把投递控制按钮改成蓝色。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_the_opening_hold_must_survive_before_the_rest_of_a_long_message(self):
+        self.claude('a', ['暂停自动发送日报。' + '保留版式' * 700, '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 保留版式。 [s1]')
+        result = self.build('--budget', 8000, '--max-calls', 1, code=3)
+        self.assertIn('暂停自动发送日报', Model.calls[-1][1])
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        topic, = self.manifest()['projects']['cedar']['distill']['topics']
+        self.assertNotIn('cursor', topic)
+        self.assertNotIn('draft', topic)
+        Model.override['distill'] = dict(title='日报', body='- 日报暂停发送。 [s1]\n- 保留版式。 [s1]')
+        self.assertEqual(self.build('--budget', 16000)['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_checkpoint_inside_the_directive_replays_the_whole_clause(self):
+        self.claude('a', ['保留原版式。', '好。'])
+        Model.override['distill'] = dict(title='日报', body='- ' + '版式' * 1450 + ' [s1]')
+        self.build('--stage', 'p1', '--stage', 'p2')
+        self.claude('b', ['暂停自动发送日报。附件保留原版式。', '收到。'], start=60)
+        self.build('--no-model')
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import Library
+            from refine import materials, note_input
+        library = Library(self.library)
+        item, = materials(library, set())['cedar']
+        path, = library.projects['cedar']['notes']
+        topic = dict(title='日报规则', members=[item['key']])
+        full = note_input('cedar', {item['key']: item}, topic, library.text(path), 120000)[0]
+        # 用真实材料的字节数把断点放在“发送”中间，不依赖头部格式或固定偏移。
+        budget = len(full[:full.index('发送日报') + 1].encode())
+        Model.override['distill'] = dict(title='日报', body='- 保留原版式。 [S1][s1]')
+        self.build('--stage', 'p2', '--budget', budget, '--max-calls', 2, code=3)
+        self.assertTrue(Model.calls[-1][1].endswith('暂停自动发'))
+        Model.override['distill'] = lambda text: dict(title='日报', body=(
+            '- 日报暂停发送。 [S1][s1]' if '暂停自动发送日报。' in text else '- 保留原版式。 [S1][s1]'))
+        self.build('--stage', 'p2', '--budget', 16000)
+        self.assertIn('暂停自动发送日报。', Model.calls[-1][1])
+        self.assertEqual(Model.calls[-1][1].count('附件保留原版式'), 1)
+        self.assertEqual(len(self.manifest()['packs']), 2)
+
+    def test_shared_topic_resumes_with_the_unresolved_correction_and_its_original_source(self):
+        self.claude('a', ['允许发送日报，附件用汇总表。', '好。', '先别发。', '收到。'])
+        self.claude('b', ['保留版式。' + '附件' * 1390, '知道了。'], start=60)
+        Model.override['group'] = dict(topics=[dict(title='投递', members=['s1', 's2']),
+                                               dict(title='附件', members=['s1'])])
+        def answer(text):
+            if '主题：附件' in text:
+                return dict(title='附件', body='- 用汇总表。 [s1]')
+            if '===== s2' not in text:
+                return dict(title='投递', body='- 生成日报。 [s1]')
+            claim = '日报暂停发送。' if '先别发' in text else '生成日报。'
+            return dict(title='投递', body='- %s [S1]\n- 保留版式。 [s2]' % claim)
+        Model.override['distill'] = answer
+        self.build('--budget', 8000, '--max-calls', 3, '--workers', 1, code=3)
+        topic, = self.manifest()['projects']['cedar']['distill']['topics']
+        self.assertEqual(topic['cursor'], [1, 0])
+        self.assertNotIn('s:claude:a', self.manifest()['packs'])
+        Model.calls.clear()
+        self.assertEqual(self.build('--budget', 16000)['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['distill', 'compose', 'summary'])
+        self.assertIn('先别发', Model.calls[0][1])
+        self.assertIn('m3 2026-12-01T09:02:00Z', Model.calls[0][1])
+        self.assertNotIn('允许发送日报，附件用汇总表', Model.calls[0][1])
+        self.assertLessEqual(len(Model.calls[0][1].encode()), 16000)
+        self.assertEqual(len(self.manifest()['packs']), 2)
+        self.assertEqual(self.build()['calls'], {})
+
+    def legacy_delivery_pack(self):
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+            from refine import message_line, transcript
+        data = self.manifest()
+        header = transcript('s', data['sessions']['claude:send'], [])
+        text = '\n'.join(message_line(row) for row in self.rows('send'))
+        data['packs']['s:claude:send'] = digest([header, text, None])
+        data.pop('waiting_sources', None)
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+
+    def test_completed_pack_from_before_the_withdrawal_check_is_reexamined(self):
+        entry = self.initial_delivery()
+        self.claude('send', ['允许自动发送日报。月末等财务确认。', '好的。', '先别发。', '收到。'])
+        self.build('--no-model')
+        self.legacy_delivery_pack()
+        before = entry.read_bytes(), entry.stat().st_mtime_ns
+        self.assertEqual(self.build(run=False)['next_stage'], 'p2')
+        self.assertEqual((entry.read_bytes(), entry.stat().st_mtime_ns), before)
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'partial')
+        self.assertNotIn('允许自动发送日报', entry.read_text(encoding='utf-8'))
+        self.assertFalse(Model.calls)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+
+    def test_a_verified_pause_in_a_completed_legacy_note_needs_no_new_call(self):
+        self.claude('send', ['允许自动发送日报。', '好。', '先别发。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停发送日报。 [s1]\n### 经过\n- 之前允许发送。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停发送日报。 [N1]')
+        self.build()
+        self.legacy_delivery_pack()
+        self.assertEqual(self.build(run=False)['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_saved_short_hold_must_still_match_the_report_and_its_permission(self):
+        self.claude('send', ['允许自动发送日报。', '好。', '先别发。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 日报暂停发送。 [s1]')
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]')
+        self.build()
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+            from refine import message_line, transcript
+        data = self.manifest()
+        state = data['projects']['cedar']
+        path, = state['notes']
+        note = self.library / path
+        original = note.read_text(encoding='utf-8')
+        lines = [message_line(row) for row in self.rows('send')]
+        header = transcript('s', data['sessions']['claude:send'], [])
+        plan = digest(['withdrawal-v1', digest([header, '\n'.join(lines), None]), lines[2]])
+        data['packs']['s:claude:send'] = digest(['withdrawal-v3', plan])
+        for claim in ('周报暂停发送', '日报暂停发送。 [S1]\n- 日报的原许可仍然有效', '日报暂停发送'):
+            with self.subTest(claim=claim):
+                saved = original.replace('日报暂停发送', claim)
+                note.write_text(saved, encoding='utf-8')
+                state['notes'][path] = state['composed'][path] = digest(saved)
+                (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+                expected = None if saved == original else 'p2'
+                self.assertEqual(self.build(run=False)['next_stage'], expected)
+                self.assertEqual(note.read_text(encoding='utf-8'), saved)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_rechecking_a_legacy_pack_does_not_skip_remaining_topics_after_one_repair(self):
+        self.initial_delivery()
+        self.claude('send', ['允许自动发送日报。月末等财务确认。', '好。', '先别发。', '收到。'])
+        self.build('--no-model')
+        self.legacy_delivery_pack()
+        Model.override['group'] = dict(topics=[dict(title='投递', note='k1', members=['s1']),
+                                               dict(title='月末', members=['s1'])])
+        Model.override['distill'] = dict(title='投递', body='- 暂停发送。 [s1]\n- 月末等财务确认。 [s1]')
+        self.build('--stage', 'p2', '--max-calls', 2, '--workers', 1, code=3)
+        self.assertEqual(self.build('--stage', 'p2', run=False)['next_stage'], 'p2')
+        Model.override['distill'] = dict(title='月末', body='- 月末等财务确认。 [s1]')
+        Model.calls.clear()
+        self.build('--stage', 'p2')
+        self.assertEqual(self.stages(), ['distill'])
+        self.assertNotIn('distill', self.manifest()['projects']['cedar'])
+        self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 2)
+
+    def test_card_omission_cannot_hide_a_direct_withdrawal(self):
+        self.claude('long', ['允许自动发送日报。' + LONG, '好。', '先别发。', '收到。'])
+        Model.override['extract'] = dict(sessions=[dict(id='s1', events=[
+            dict(type='decision', text='用户允许自动发送日报。', refs=['m1'])])])
+        Model.override['distill'] = dict(title='日报', body='- 允许自动发送日报。 [s1]')
+        result = self.build(code=3)
+        self.assertEqual(result['next_stage'], 'p2')
+        self.assertIn('先别发', next(body for stage, body, _ in Model.calls if stage == 'distill'))
+        self.assertFalse(self.manifest()['packs'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停发送。 [s1]')
+        self.assertNotIn('p1', self.build()['calls'])
+
+    def test_a_shared_source_only_needs_its_withdrawal_in_the_relevant_topic(self):
+        self.claude('one', ['日报附汇总表。允许自动发送日报。', '好。', '先别发。', '收到。'])
+        self.claude('two', ['附件不用明细表。', '知道了。'], start=30)
+        Model.override['group'] = dict(topics=[dict(title='投递', members=['s1']),
+                                               dict(title='附件', members=['s1', 's2'])])
+        def answer(text):
+            if '主题：投递' in text:
+                return dict(title='投递', body='- 暂停发送。 [s1]')
+            return dict(title='附件', body='- 只附汇总表。 [s1][s2]')
+        Model.override['distill'] = answer
+        self.build('--max-calls', 2, '--workers', 1, code=3)
+        self.assertNotIn('s:claude:one', self.manifest()['packs'])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(len(self.manifest()['packs']), 2)
+        self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 2)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_resume_does_not_advance_past_a_missing_pause_or_lose_it_in_a_later_draft(self):
+        self.claude('a', ['允许自动发送日报。', '好。', '先别发。', '明白。'])
+        self.claude('b', ['汇总表只写数字。' + '附件' * 1380, '好。'], start=60)
+        Model.override['distill'] = dict(title='日报', body='- 允许自动发送日报。 [s1]')
+        result = self.build('--budget', 8000, '--max-calls', 3, code=3)
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        topic, = self.manifest()['projects']['cedar']['distill']['topics']
+        self.assertNotIn('cursor', topic)
+        self.assertNotIn('draft', topic)
+        Model.override['distill'] = dict(title='日报', body='- 日报暂停发送。 [s1]')
+        self.build('--stage', 'p2', '--budget', 8000, '--max-calls', 1, code=3)
+        self.assertIn('先别发', Model.calls[-1][1])
+        Model.override['distill'] = dict(title='日报', body='- 允许自动发送日报。 [S1]\n- 附件只写数字。 [s2]')
+        self.assertEqual(self.build('--stage', 'p2', '--budget', 16000, code=3)['errors'], {'invalid_answer': 1})
+        self.assertIn('日报暂停发送', Model.calls[-1][1])
+        self.assertFalse(self.manifest()['packs'])
+        self.assertFalse(list((self.library / 'notes').rglob('*.md')))
+        Model.override['distill']['body'] = '- 日报暂停发送。 [S1]\n- 附件只写数字。 [s2]'
+        self.assertEqual(self.build('--budget', 16000)['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_missing_pause_blocks_the_last_shared_topic_even_after_reopen(self):
+        self.claude('a', ['日报附汇总表。允许自动发送日报。', '收到。', '先别发。', '好。'])
+        self.claude('b', ['附件不用明细表。', '知道了。'], start=60)
+        Model.override['group'] = dict(topics=[dict(title='附件', members=['s1', 's2']),
+                                               dict(title='投递', members=['s1'])])
+        Model.override['distill'] = lambda text: (
+            dict(title='附件', body='- 附件只放汇总表。 [s1][s2]') if '主题：附件' in text
+            else dict(title='投递', body='- 日报照旧处理。 [s1]'))
+        failed = self.build('--workers', 1, code=3)
+        self.assertEqual(failed['errors'], {'invalid_answer': 1})
+        self.assertNotIn('s:claude:a', self.manifest()['packs'])
+        self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 1)
+        Model.calls.clear()
+        Model.override['distill'] = dict(title='投递', body='- 暂停发送。 [s1]')
+        self.assertEqual(self.build('--budget', 16000)['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['distill', 'compose', 'summary'])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_stale_delivery_topic_cannot_pass_its_correction_to_the_attachment_topic(self):
+        self.claude('a', ['允许自动发送日报，附件只放汇总表。', '好。', '先别发。', '明白。'])
+        self.claude('b', ['不附明细表。', '知道了。'], start=60)
+        Model.override['group'] = dict(topics=[dict(title='投递', members=['s1']),
+                                               dict(title='附件', members=['s1', 's2'])])
+        Model.override['distill'] = lambda text: (
+            dict(title='附件', body='- 附件只放汇总表。 [s1][s2]') if '主题：附件' in text
+            else dict(title='投递', body='- 允许自动发送日报。 [s1]'))
+        self.assertEqual(self.build('--workers', 1, code=3)['next_stage'], 'p2')
+        note, = (self.library / 'notes').rglob('*.md')
+        self.assertIn('只放汇总表', note.read_text(encoding='utf-8'))
+        self.assertNotIn('允许自动发送', note.read_text(encoding='utf-8'))
+        Model.override['distill'] = dict(title='投递', body='- 暂停发送。 [s1]')
+        Model.calls.clear()
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertIn('主题：投递', Model.calls[0][1])
+        self.assertEqual(self.stages(), ['distill', 'compose', 'summary'])
+
+    def test_another_named_delivery_in_a_shared_source_remains_separate(self):
+        self.claude('a', ['允许自动发送日报和周报。', '好。', '暂停自动发送日报。', '了解。'])
+        self.claude('b', ['周报周五发出。', '收到。'], start=60)
+        Model.override['group'] = dict(topics=[dict(title='周报', members=['s1', 's2']),
+                                               dict(title='日报', members=['s1'])])
+        Model.override['distill'] = lambda text: (
+            dict(title='周报', body='- 允许自动发送周报。 [s1][s2]') if '主题：周报' in text
+            else dict(title='日报', body='- 暂停发送日报。 [s1]'))
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 2)
+        self.assertEqual(self.build()['calls'], {})
+
+    def existing_topics(self, count):
+        self.claude('a', ['每日生成日报，表格只在组内查阅。', '好的。'])
+        self.build('--stage', 'p1', '--stage', 'p2')
+        data = self.manifest()
+        notes = data['projects']['cedar']['notes']
+        first = next(iter(notes))
+        content = (self.library / first).read_text(encoding='utf-8')
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+        for i in range(1, count):
+            path = 'notes/topic-%d.md' % i
+            text = content.replace('日报规则', '历史主题 %d' % i)
+            (self.library / path).write_text(text, encoding='utf-8')
+            notes[path] = digest(text)
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+        self.claude('b', ['更正，日报改为每周汇总。', '明白。'], start=60)
+        Model.calls.clear()
+        return first
+
+    def test_grouping_keeps_existing_topics_when_the_directory_fits(self):
+        # 过去 99 篇旧笔记加一条新材料就会在 8000 字节的预算下跳过分组。
+        first = self.existing_topics(99)
+        self.build('--stage', 'p1', '--stage', 'p2', '--budget', 8000)
+        self.assertEqual(self.stages(), ['group', 'distill'])
+        self.assertIn('k99 ', Model.calls[0][1])
+        self.assertLessEqual(len(Model.calls[0][1].encode()), 8000)
+        self.assertIn('每周汇总', (self.library / first).read_text(encoding='utf-8'))
+        self.assertEqual(len(self.manifest()['projects']['cedar']['notes']), 99)
+
+    def test_large_grouping_offers_all_new_sources_or_stops_before_writing(self):
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from refine import grouping
+            from sources import Failure
+        items = {str(i): dict(kind='s', entry={}, date='2026-12-01', text='核对日报及月末例外。' * 4)
+                 for i in range(1500)}
+        calls = mock.Mock()
+        calls.ask.return_value = dict(topics=[dict(members=['s%d' % i for i in range(1, 1501)])])
+        topics = grouping('日报', items, {}, None, calls, 120000)
+        self.assertEqual(len(topics), 1)
+        self.assertEqual(topics[0]['members'], list(items))
+        self.assertLessEqual(len(calls.ask.call_args[0][2].encode()), 120000)
+        with self.assertRaises(Failure) as error:
+            grouping('日报', items, {}, None, calls, 8000)
+        self.assertEqual(error.exception.code, 'input_too_large')
+        self.assertEqual(calls.ask.call_count, 1)
+
+    def test_default_budget_still_offers_the_last_of_1499_old_notes(self):
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+            from refine import grouping
+        notes = {'notes/%d.md' % i: '# 主题 %d\n记录每个工作日的发送安排和生成例外。\n' % i for i in range(1499)}
+        old = {path: digest(text) for path, text in notes.items()}
+        library, calls = mock.Mock(), mock.Mock()
+        library.text.side_effect = notes.__getitem__
+        calls.ask.return_value = dict(topics=[dict(note='k1499', members=['s1'])])
+        items = {'s:x': dict(kind='s', entry={}, date='2026-12-01', text='暂停发送日报。')}
+        topic, = grouping('Maple', items, old, library, calls, 120000)
+        self.assertEqual(topic['note'], 'notes/1498.md')
+        request = calls.ask.call_args[0][2]
+        self.assertIn('k1499 ', request)
+        self.assertLessEqual(len(request.encode()), 120000)
+
+    def test_oversize_directory_remains_pending_until_the_budget_allows_grouping(self):
+        self.existing_topics(240)
+        out = self.build('--stage', 'p1', '--stage', 'p2', '--budget', 8000, code=3)
+        self.assertEqual(out['errors'], {'input_too_large': 1})
+        self.assertEqual(out['next_stage'], 'p2')
+        self.assertNotIn('s:claude:b', self.manifest()['packs'])
+        self.assertFalse(Model.calls)
+        needed = int(re.search(r'(\d+) 字节', out['diagnostics'][0]['message'])[1])
+        self.assertGreater(needed, 8000)
+        self.build('--stage', 'p2', '--budget', needed)
+        self.assertEqual(self.stages(), ['group', 'distill'])
+        self.assertEqual(len(Model.calls[0][1].encode()), needed)
+        self.assertEqual(len(self.manifest()['projects']['cedar']['notes']), 240)
+
+    def test_unstarted_group_is_reconsidered_with_a_new_material_budget(self):
+        self.existing_topics(2)
+        self.build('--budget', 8000, '--max-calls', 1, code=3)
+        self.assertEqual(self.stages(), ['group'])
+        Model.calls.clear()
+        self.build('--stage', 'p2', '--budget', 16000)
+        self.assertEqual(self.stages(), ['group', 'distill'])
+
+    def test_reopen_unstarted_legacy_singletons_with_existing_notes(self):
+        first = self.existing_topics(99)
+        self.build('--budget', 16000, '--max-calls', 1, code=3)
+        data = self.manifest()
+        state = data['projects']['cedar']
+        # 1.19.0 的分组降级计划无预算字段，也未写入草稿。
+        state['distill'] = dict(signature=state['distill']['signature'],
+                                topics=[dict(note=None, title='', members=['s:claude:b'])])
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+        Model.calls.clear()
+        self.build('--stage', 'p2', '--budget', 16000)
+        self.assertEqual(self.stages(), ['group', 'distill'])
+        self.assertIn('每周汇总', (self.library / first).read_text(encoding='utf-8'))
+
+    def test_material_budget_change_reuses_an_accepted_draft(self):
+        self.fact('one', '首项规则。' + '资料' * 2500 + '末项规则。')
+        self.build('--stage', 'p1', '--stage', 'p2', '--max-calls', 1, '--budget', 8000, code=3)
+        Model.calls.clear()
+        self.build('--stage', 'p2', '--budget', 32000)
+        self.assertEqual(self.stages(), ['distill'])
+        tail = Model.calls[0][1].partition('\n材料：\n')[-1]
+        self.assertNotIn('首项规则', tail)
+        self.assertIn('末项规则', tail)
+
     def test_a_hold_must_not_be_described_as_continuing_permission(self):
         self.claude('a', ['允许自动投递日报。', '收到。', '先别发。', '好的。'])
         Model.override['distill'] = dict(title='日报', body='### 当前有效\n- 投递许可仍然有效，但发送暂停。 [s1]')
@@ -67,6 +761,7 @@ class DistillTests(BuildFixture):
         self.build(client='codex')
         Model.calls.clear()
         self.append(path, 2, '先别发', '样张现已暂停发送。')
+        Model.override['distill'] = dict(title='周报', body='- 暂停发送样张。 [s2]\n### 经过\n- 原摘要记载周五发布。 [n1]')
         out = self.build(client='codex')
         self.assertNotIn('p1', out['calls'])
         self.assertIn('p2', out['calls'])
@@ -101,6 +796,8 @@ class DistillTests(BuildFixture):
         self.append(path, 3, '可以', '已记录你的要求。')
         path.write_text(path.read_text(encoding='utf-8').replace('00Z"', '00.123456789Z"'), encoding='utf-8')
         self.build('--no-model', client='codex')
+        Model.override['distill'] = dict(title='样张', body='- 暂停发送，改为只保存本地。 [s2]\n'
+                                         '### 经过\n- 据摘要原计划周五发布。 [n1]')
         self.build('--stage', 'p2', client='codex')
         prompt = next(text for stage, text, _ in Model.calls if stage == 'distill')
         self.assertLess(prompt.index('先别发'), prompt.index('要不要改为只保存本地'))
