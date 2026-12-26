@@ -12,7 +12,8 @@ import sys
 CLIENTS = ('codex', 'claude', 'zcode', 'qodercn', 'workbuddy', 'antigravity')
 PAGE_CHARS = 24000
 READER_TIMEOUT = 180
-UPGRADE = '请核对 Client Readers 0.10.0 或兼容版本及对应技能路径'
+READER_VERSION = '0.11.0'
+UPGRADE = f'请核对 Client Readers {READER_VERSION} 或兼容版本及对应技能路径'
 
 
 class Failure(Exception):
@@ -36,14 +37,16 @@ def reader_script(client, explicit=None):
         plugin = skills.parent
         if (plugin.parent.name == 'xmemory' and plugin.parent.parent.name == 'xmemory-marketplace'
                 and plugin.parent.parent.parent.name == 'cache'):
-            locations.append(plugin.parent.parent / 'client-readers' / '0.10.0' / 'skills')
+            locations.append(plugin.parent.parent / 'client-readers' / READER_VERSION / 'skills')
         scripts = [folder / name / 'scripts/read.py' for folder in locations]
     else:
         scripts = [explicit.expanduser().absolute()]
     for path in scripts:
         if tuple(path.parts[-3:]) == (name, 'scripts', 'read.py') and path.is_file():
             return path
-    raise Failure('reader_unavailable', '未找到对应读取器，请用 --reader 指定 ' + name + '/scripts/read.py')
+    if explicit is not None:
+        raise Failure('reader_unavailable', f'请将 --reader 指向 {name}/scripts/read.py')
+    raise Failure('reader_unavailable', f'请安装 Client Readers {READER_VERSION}，独立安装时将 {name}/ 与 xmemory/ 放在同一技能目录下')
 
 
 def read(args, *command):

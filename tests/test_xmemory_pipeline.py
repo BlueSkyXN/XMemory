@@ -269,13 +269,18 @@ class PipelineTests(unittest.TestCase):
 
     def test_plugin_cache_locates_only_its_matching_reader(self):
         cache = self.base / 'plugins/cache/xmemory-marketplace'
-        target = cache / 'xmemory/1.18.0/skills/xmemory/scripts'
+        version = json.loads((ROOT / 'plugins/xmemory/plugin.json').read_text(encoding='utf-8'))['version']
+        readers = json.loads((CR.parent / 'plugin.json').read_text(encoding='utf-8'))['version']
+        target = cache / 'xmemory' / version / 'skills/xmemory/scripts'
         shutil.copytree(XM.parent, target)
-        stub = cache / 'client-readers/0.10.0/skills/read-codex'
+        stub = cache / 'client-readers' / readers / 'skills/read-codex'
         shutil.copytree(CR / 'read-codex', stub)
         self.assertEqual(self.extract(entry=target / 'xmemory.py')['messages'], 3)
         stub.parent.parent.rename(stub.parent.parent.with_name('99.0.0'))
-        self.assertEqual(self.extract(entry=target / 'xmemory.py', code=2)['error'], 'reader_unavailable')
+        missing = self.extract(entry=target / 'xmemory.py', code=2)
+        self.assertEqual(missing['error'], 'reader_unavailable')
+        self.assertIn('Client Readers ' + readers, missing['message'])
+        self.assertNotIn('--reader', missing['message'])
 
     def test_spoken_secrets_are_removed_before_agent_and_runner(self):
         self.events([('user', 'message', '数据库密码DEMO_PRIVATE，先查范围。'),
@@ -616,12 +621,31 @@ class PipelineTests(unittest.TestCase):
         target = self.base / 'portable/skills'
         shutil.copytree(XM.parents[2], target)
         other = target / 'xmemory/scripts/xmemory.py'
-        self.assertEqual(self.extract(entry=other, code=2)['error'], 'reader_unavailable')
-        self.extract('--reader', CR / 'read-claude/scripts/read.py', entry=other, code=2)
+        missing = self.extract(entry=other, code=2)
+        self.assertEqual(missing['error'], 'reader_unavailable')
+        self.assertIn('read-codex/', missing['message'])
+        wrong = self.extract('--reader', CR / 'read-claude/scripts/read.py', entry=other, code=2)
+        self.assertIn('--reader', wrong['message'])
         explicit = self.extract('--reader', CR / 'read-codex/scripts/read.py', entry=other)
         self.assertEqual(explicit['messages'], 3)
         shutil.copytree(CR / 'read-codex', target / 'read-codex')
         self.assertEqual(self.extract(entry=other)['source_revision'], explicit['source_revision'])
+
+    def test_build_discovers_separately_installed_reader_without_reader_option(self):
+        target = self.base / 'portable/skills'
+        shutil.copytree(XM.parents[2], target)
+        entry = target / 'xmemory/scripts/xmemory.py'
+        self.jsonl([dict(type='user', uuid='one', sessionId='week', cwd='/demo/Maple',
+                         timestamp='2020-01-01T12:00:00Z', message=dict(role='user', content='仅限本周。'))],
+                   self.home / '.claude/projects/-demo-Maple/week.jsonl')
+        build = ['build', '--client', 'claude', '--sessions-only', '--no-model', '--library', self.base / 'library']
+        unavailable = self.cli(*build, entry=entry, code=3)
+        self.assertIn('reader_unavailable', unavailable['errors'])
+        self.assertNotIn('--reader', str(unavailable))
+        shutil.copytree(CR / 'read-claude', target / 'read-claude')
+        result = self.cli(*build, entry=entry)
+        self.assertEqual(result['status'], 'planned')
+        self.assertEqual(result['gathered']['claude']['sessions'], 1)
 
     def baseline(self, *args):
         first = self.cli('changes', *args)

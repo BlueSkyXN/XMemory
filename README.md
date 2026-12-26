@@ -17,9 +17,9 @@ flowchart LR
     class C current
 ```
 
-[三道加工图解与新旧对照](docs/pipeline-design.md) · [使用指南](plugins/xmemory/docs/usage.md) · [运行与恢复](plugins/xmemory/skills/xmemory/references/build.md) · [验证记录](docs/validation.md#三道流水线的跨轮验证)
+[三道加工图解与新旧对照](docs/pipeline-design.md) · [使用指南](plugins/xmemory/docs/usage.md) · [运行与恢复](plugins/xmemory/skills/xmemory/references/build.md) · [验证记录](docs/validation.md#1190-发布前验证)
 
-本分支的清单版本仍为 1.18.0。已发布的 [v1.18.0](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.18.0) 没有 `build`。从仓库根运行 `python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py --help`，可以查看手头这份源码支持的命令。
+XMemory 1.19.0 新增 `build`，随附 Client Readers 0.11.0。[下载安装包](https://github.com/BlueSkyXN/XMemory/releases/latest)或从仓库根运行 `python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py build --help` 查看参数。原有的提取、增量采集和三层 Markdown 可以继续使用。
 
 ## 日常维护正式记忆
 
@@ -72,7 +72,7 @@ python3 -B "$xm" read --section "Maple 北港日报"
 - “继续这个项目，先查过去的约定与未完成事项。”
 - “记住：这个要求只适用于当前项目。”
 
-查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.10.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。
+查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.11.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。
 
 ## 独立脚本和定时采集
 
@@ -102,6 +102,8 @@ python3 -B "$xm" build --library "$lib" --project Maple --since 2026-12-01 --no-
 ```
 
 第一条只预览，第二条只把材料写到独立库的 `sources/`。只要对话时两条都加 `--sessions-only`。确认可发送的材料、模型渠道和费用后，去掉第二条中的 `--no-model` 再运行，生成 `notes/`、`MEMORY.md` 和 `memory_summary.md`。也可以先用[四端虚构样本](evals/three-stage/README.md)离线试跑。
+
+默认检查四端的全部项目。想先了解全库规模，可以在第一条命令中去掉 `--project Maple --since 2026-12-01`，保留预览。检查来源、排除项和用量后再决定实际运行范围。返回的 `status` 说明选定阶段是否跑完，`coverage`、`pending` 和 `next_stage` 说明这批材料还有哪些工作。只跑 P2 时，即使笔记已包含更正，旧章节也可能仍在等待 P3 更新。
 
 ## CLI 和 Skill 怎么配合
 

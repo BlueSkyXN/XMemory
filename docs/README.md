@@ -2,14 +2,15 @@
 
 ## 想看这次改了什么
 
-已发布的 [v1.18.0](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.18.0) 支持单会话提取和增量采集。本分支保留这两种用法，新增 `build`，把多端历史整理成一份可查阅、可续跑的独立加工库。插件清单仍为 XMemory 1.18.0、Client Readers 0.10.0。
+XMemory 1.19.0 和 Client Readers 0.11.0 保留了 [v1.18.0](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.18.0) 的单会话提取和增量采集。新增的 `build` 把多端历史整理成一份可查阅、可续跑的独立加工库。
 
 | 你想知道 | 从这里读 |
 |---|---|
 | 旧 P1/P2 和新 P1/P2/P3 各负责什么 | [新旧流程图与分工对照](pipeline-design.md#旧流程和新流程怎样分工) |
 | 一句“先别发”怎样改变旧结论，如何找回原话 | [从原生摘要到当前知识](pipeline-design.md#一次更正会改哪些文件) |
 | 怎样预览、只采集、指定模型、恢复中断 | [批量加工指南](../plugins/xmemory/skills/xmemory/references/build.md) |
-| 如何复测，早期草稿和修订版差在哪 | [四端样本与问题](../evals/three-stage/README.md) · [跨轮验证结果](validation.md#三道流水线的跨轮验证) |
+| 命令已完成，为什么还有旧结论 | [查看处理进度和下一步](../plugins/xmemory/skills/xmemory/references/build.md#判断这批材料是否处理完) |
+| 如何复测，早期草稿和修订版差在哪 | [四端样本与问题](../evals/three-stage/README.md) · [1.19.0 验证](validation.md#1190-发布前验证) · [早期对照](validation.md#三道流水线的跨轮验证) |
 
 ## 安装、日常使用与开发
 
