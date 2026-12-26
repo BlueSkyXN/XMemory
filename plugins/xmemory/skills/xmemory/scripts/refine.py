@@ -596,12 +596,12 @@ def materials(library, projects):
                 checks[evidence_id(marker, target, holds)] = (start, start + len(statement.text), statement.quote())
             plan_token = digest(['withdrawal-v1', original, *lines])
         # 分组和草稿仍按实际输入续跑，完成记录另标校验版本。只回查旧版已完成的材料。
-        token = digest(['withdrawal-v4', plan_token]) if checks else original
+        token = digest(['withdrawal-v5', plan_token]) if checks else original
         saved = library.packs.get(key)
         if saved == token:
             return
         if saved and (saved in (original, plan_token)
-                      or checks and any(saved == digest([version, plan_token]) for version in ('withdrawal-v2', 'withdrawal-v3'))
+                      or checks and any(saved == digest(['withdrawal-v%d' % version, plan_token]) for version in (2, 3, 4))
                       or legacy and saved == digest([header, *legacy()])):
             if not checks or already_recorded(project, key, checks):
                 return
@@ -864,11 +864,22 @@ def stated_target(part):
     if last:
         return last[1].removesuffix('的')
     target = delivery_target(text)
-    if target == '':
-        first = re.fullmatch(r'(\w{2,30}?)(?:已)?(?:允许|暂停|暂时不)(?:自动)?' + DELIVERY, text)
-        if first:
-            return first[1]
+    if not target:
+        # 宾语前置或省略“发送”时，以既有动作词为界，不能在整句里查找名称子串。
+        action = HOLD.search(text) or (target == '' and PERMISSION.search(text))
+        if action:
+            first = re.fullmatch(r'(\w{2,30}?)(?:已经?)?', text[:action.start()])
+            if first and first[1] not in ('之前', '此前'):
+                return first[1]
     return target
+
+
+def permission_clauses(text):
+    """仅取写明投递许可的分句，别把同行另一事项的名称当作授权对象。"""
+    for part in re.split(r'[。！!；;，,\n]', REF.sub('', text)):
+        part = part.strip(' -*')
+        if (re.search(DELIVERY, part) or STILL_ALLOWED.search(part)) and grants_permission(part):
+            yield part
 
 
 def conflicting_refs(body, *, topic=False):
@@ -920,9 +931,9 @@ def withdrawal_refs(library, text, shared=()):
         markers = {sources[ref][0] for ref in re.findall(r'\[(S\d+)\]', line) if ref in sources}
         if not markers:
             continue
-        clauses = list(held_clauses(line))
-        grant = not history and grants_permission(line) and (re.search(DELIVERY, line) or STILL_ALLOWED.search(line))
-        if not clauses and not grant:
+        paused = {stated_target(part) or '' for part in held_clauses(line)}
+        grants = [] if history else list(permission_clauses(line))
+        if not paused and not grants:
             continue
         for marker in markers:
             if marker not in evidence:
@@ -932,20 +943,17 @@ def withdrawal_refs(library, text, shared=()):
             holds, restores = evidence[marker]
             for target, statement in holds.items():
                 key = evidence_id(marker, target, holds)
-                if grant and key in shared and (not target or target in line):
+                if key in shared and any(not target or target == stated_target(part) for part in grants):
                     claims.add(key)
                 # “先别发”可以照录。若笔记点名了暂停对象，就要与原话或此前的许可一致。
-                if any(not statement.scope or statement.scope in part or (not target and not stated_target(part))
-                       for part in clauses):
+                if paused and (not statement.scope or statement.scope in paused or (not target and '' in paused)):
                     if history:
                         historical[key] = statement
                     else:
                         confirmed[key] = marker, statement.quote()
-            if grant:
-                for target, statement in restores.items():
-                    if any(target in part and re.search(DELIVERY, part) and grants_permission(part)
-                           for part in re.split(r'[。！!；;，,]', line)):
-                        restored.append(statement)
+            for target, statement in restores.items():
+                if any(stated_target(part) == target and re.search(DELIVERY, part) for part in grants):
+                    restored.append(statement)
     for key, hold in historical.items():
         if any(r.later_than(hold) and (not hold.scope or hold.scope == r.scope) for r in restored):
             confirmed.setdefault(key, None)

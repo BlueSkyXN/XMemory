@@ -345,6 +345,46 @@ class DistillTests(NoteBuildFixture):
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def test_restoration_requires_the_whole_report_name_in_either_source_order(self):
+        self.claude('a', ['周报和双周报分开发送。暂停自动发送周报。', '好。'])
+        self.claude('b', ['现在恢复自动发送周报。', '收到。'], start=60)
+        for order in (['s1', 's2'], ['s2', 's1']):
+            with self.subTest(order=order):
+                self.library = self.dir / order[0]
+                Model.calls.clear()
+                Model.override['group'] = dict(topics=[dict(title='投递', members=order)])
+                history = '\n### 经过\n- 暂停自动发送周报。 [%s]' % order[0]
+                for claim in ('已恢复自动发送双周报', '双周报已恢复自动发送', '已恢复自动发送月报'):
+                    Model.override['distill'] = dict(title='投递', body='- %s。 [%s]' % (claim, order[1]) + history)
+                    result = self.build(code=3)
+                    self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+                    self.assertFalse(self.manifest()['packs'])
+                    self.assertFalse((self.library / 'MEMORY.md').exists())
+                self.assertNotIn('compose', self.stages())
+                Model.override['distill'] = dict(title='投递', body='- 周报已恢复自动发送。 [%s]' % order[1] + history)
+                Model.override['compose'] = dict(body='- 已恢复自动发送周报。 [N1]')
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_a_longer_name_cannot_supply_the_missing_hold_on_a_shorter_name(self):
+        self.claude('a', ['暂停自动发送纪要。', '好。'])
+        for claim in ('暂停自动发送会议纪要', '会议纪要暂停发送', '会议纪要暂停'):
+            Model.override['distill'] = dict(title='投递', body='- %s。 [s1]' % claim)
+            self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+            self.assertFalse(self.manifest()['packs'])
+        Model.override['distill']['body'] = '- 纪要暂停发送。 [s1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+
+    def test_the_same_named_hold_can_be_written_with_the_object_first(self):
+        self.claude('a', ['暂停自动发送周报。', '好。'])
+        for claim in ('周报暂停', '周报暂缓发送', '周报停止发送'):
+            with self.subTest(claim=claim):
+                self.library = self.dir / claim
+                Model.override['distill'] = dict(title='投递', body='- %s。 [s1]' % claim)
+                Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]')
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
     def test_restoring_another_target_or_quoting_a_restoration_does_not_lift_the_hold(self):
         for later in ('现在恢复自动发送周报。', '现在恢复自动发送日报吗？',
                       '<pasted_content>现在恢复自动发送日报。</pasted_content>', '恢复自动发送日报须等确认。'):
@@ -503,9 +543,10 @@ class DistillTests(NoteBuildFixture):
         lines = [message_line(row) for row in self.rows('send')]
         header = transcript('s', data['sessions']['claude:send'], [])
         plan = digest(['withdrawal-v1', digest([header, '\n'.join(lines), None]), lines[2]])
-        data['packs']['s:claude:send'] = digest(['withdrawal-v3', plan])
-        for claim in ('周报暂停发送', '日报暂停发送。 [S1]\n- 日报的原许可仍然有效', '日报暂停发送'):
-            with self.subTest(claim=claim):
+        for version, claim in ((3, '周报暂停发送'), (3, '日报暂停发送。 [S1]\n- 日报的原许可仍然有效'),
+                               (3, '日报暂停发送'), (4, '工作日报暂停发送'), (4, '日报暂停发送')):
+            with self.subTest(version=version, claim=claim):
+                data['packs']['s:claude:send'] = digest(['withdrawal-v%d' % version, plan])
                 saved = original.replace('日报暂停发送', claim)
                 note.write_text(saved, encoding='utf-8')
                 state['notes'][path] = state['composed'][path] = digest(saved)
@@ -628,6 +669,18 @@ class DistillTests(NoteBuildFixture):
             else dict(title='日报', body='- 暂停发送日报。 [s1]'))
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(len(list((self.library / 'notes').rglob('*.md'))), 2)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_shared_source_can_grant_the_longer_name_and_hold_the_shorter_one(self):
+        self.claude('a', ['允许自动发送双周报。', '好。', '暂停自动发送周报。', '明白。'])
+        self.claude('b', ['双周报只发给组内。', '好。'], start=60)
+        Model.override['group'] = dict(topics=[dict(title='双周报', members=['s1', 's2']),
+                                               dict(title='周报', members=['s1'])])
+        Model.override['distill'] = lambda text: (
+            dict(title='双周报', body='- 允许自动发送双周报。 [s1][s2]') if '主题：双周报' in text
+            else dict(title='周报', body='- 暂停自动发送周报。 [s1]'))
+        self.assertEqual(self.build('--workers', 1)['coverage'], 'complete')
+        self.assertEqual(len(self.manifest()['projects']['cedar']['notes']), 2)
         self.assertEqual(self.build()['calls'], {})
 
     def existing_topics(self, count):

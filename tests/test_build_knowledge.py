@@ -239,6 +239,77 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def test_overlapping_names_are_independent_in_either_source_order(self):
+        self.claude('a', ['周报和双周报是两份独立的报告。允许自动发送周报。', '好。'])
+        self.claude('b', ['暂停自动发送双周报。', '收到。'], start=60)
+        for order in (['s1', 's2'], ['s2', 's1']):
+            with self.subTest(order=order):
+                self.library = self.dir / order[0]
+                Model.override['group'] = dict(topics=[dict(title='投递', members=order)])
+                Model.override['distill'] = dict(title='投递', body='- 允许自动发送周报。 [%s]\n'
+                                                 '- 暂停自动发送双周报。 [%s]' % tuple(order))
+                Model.override['compose'] = dict(body='- 允许自动发送周报。 [N1]\n- 双周报暂停发送。 [N1]',
+                                                 unaffected=[dict(old='允许自动发送周报。', reason='只暂停了双周报。')])
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertIn('允许自动发送周报。', self.read())
+                self.assertIn('双周报暂停发送。', self.read())
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_one_note_cannot_move_a_hold_or_restoration_to_an_overlapping_name(self):
+        self.claude('a', ['暂停自动发送双周报。', '好。'])
+        Model.override['distill'] = dict(title='投递', body='- 双周报暂停发送。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        self.claude('b', ['现在恢复自动发送双周报。', '好。'], start=60)
+        Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送双周报。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送双周报。 [S1]')
+        Model.override['compose'] = dict(body='- 周报已恢复自动发送。 [N1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 双周报已恢复自动发送。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_rephrasing_a_restoration_as_permission_cannot_change_its_target(self):
+        self.claude('a', ['暂停自动发送周报。', '好。', '现在恢复自动发送周报。', '明白。'])
+        for wording in ('已恢复', '允许'):
+            with self.subTest(wording=wording):
+                self.library = self.dir / wording
+                Model.override['distill'] = dict(title='投递', body='- %s自动发送周报。 [s1]\n'
+                                                 '### 经过\n- 暂停自动发送周报。 [s1]' % wording)
+                self.build('--stage', 'p1', '--stage', 'p2')
+                for claim in ('已恢复自动发送双周报', '允许自动发送双周报'):
+                    Model.override['compose'] = dict(body='- %s。 [N1]' % claim)
+                    self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+                    self.assertFalse((self.library / 'MEMORY.md').exists())
+                Model.override['compose'] = dict(body='- 允许自动发送周报。 [N1]')
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_cached_restoration_must_still_match_the_note(self):
+        self.claude('a', ['暂停自动发送周报。', '好。', '现在恢复自动发送周报。', '明白。'])
+        Model.override['distill'] = dict(title='投递', body='- 周报已恢复自动发送。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送周报。 [s1]')
+        Model.override['compose'] = dict(body='- 已恢复自动发送周报。 [N1]')
+        self.build()
+        note = self.library / self.note('cedar')[0]
+        original = note.read_bytes(), note.stat().st_mtime_ns
+        old = self.read().replace('已恢复自动发送周报。 [N1]', '已恢复自动发送双周报。 [N1]\n人工批注：保留底稿。')
+        self.write('MEMORY.md', old)
+        Model.calls.clear()
+        preview = self.build(run=False)
+        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 1))
+        self.assertEqual(self.read(), old)
+        self.assertFalse(Model.calls)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['compose']['body'] += '\n### 已失效\n- 2026-12-01：已恢复自动发送双周报 → 已恢复自动发送周报 [N1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual((note.read_bytes(), note.stat().st_mtime_ns), original)
+        self.assertIn('人工批注：保留底稿。', self.read())
+        self.assertNotIn('已恢复自动发送双周报', self.read().partition('### 已失效')[0])
+        self.assertEqual(self.build()['calls'], {})
+
     def test_only_the_owned_stale_summary_is_reopened_after_an_upgrade(self):
         self.permission_then_hold()
         self.build()

@@ -5,8 +5,8 @@ import re
 from library import digest
 from model import MARK
 from refine import (HOLD, REF, SAFE, STATE_RULE, check_current_state, conflicting_refs, day, grants_permission,
-                    held_clauses, markdown, note_refs, parallel, record_failure, resolve, safe, split_note,
-                    stated_target, valid_day, words)
+                    held_clauses, markdown, note_refs, parallel, permission_clauses, record_failure, resolve,
+                    safe, split_note, stated_target, valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -70,6 +70,33 @@ def current_note(note):
     return re.split(r'^### (?:经过|已失效)\s*$', current, maxsplit=1, flags=re.M)[0]
 
 
+def delivery_targets(text):
+    """分别取暂停和许可的完整对象名。明确恢复和恢复后的许可指向同一对象。"""
+    paused = {stated_target(part) for part in held_clauses(text)}
+    permitted = {stated_target(part) for part in permission_clauses(text)}
+    return paused - {None, ''}, permitted - {None, ''}
+
+
+def cited_targets(body):
+    """只核对能归到单篇笔记的现行条目，多篇合引时不推断各自的对象。"""
+    lines = defaultdict(list)
+    for line in body.partition(ARCHIVE)[0].splitlines():
+        refs = note_refs(line)
+        if len(refs) == 1:
+            lines[next(iter(refs))].append(claim(line))
+    result = {}
+    for ref, parts in lines.items():
+        targets = delivery_targets('\n'.join(parts))
+        if any(targets):
+            result[ref] = targets
+    return result
+
+
+def changed_target(stated, source):
+    # 只有笔记和章节都对同一种动作点名了对象，才能判定写错。
+    return any(known and names - known for names, known in zip(stated, source))
+
+
 def check_permissions(before, updated, notes, unaffected):
     """核对仍生效的许可与暂停。笔记经过里的历史暂停不改变已恢复的安排。"""
     def decisions(body):
@@ -93,27 +120,18 @@ def check_permissions(before, updated, notes, unaffected):
     review = set()
     if holds:
         review = active if holds - previous_holds else active - prior
-    earlier = set(before.splitlines())
-    added = defaultdict(list)
-    for line in updated.partition(ARCHIVE)[0].splitlines():
-        refs = note_refs(line)
-        if len(refs) == 1 and line not in earlier:
-            added[next(iter(refs))].extend(held_clauses(claim(line)))
+    cited = cited_targets(updated)
     for ref, current in notes.items():
+        targets = delivery_targets(current)
+        if ref in cited and changed_target(cited[ref], targets):
+            raise Failure('invalid_answer', '暂停或许可的投递对象与所引笔记不符，请按原对象重写或归档旧条目')
         if not HOLD.search(current):
             continue
-        # 只核对单一依据明确写出的对象，其他笔记和旧章节中的独立事项不能串用。
-        pauses = list(held_clauses(current))
-        if any(stated_target(part) for part in pauses):
-            for part in added[ref]:
-                target = stated_target(part)
-                if target and not any(target in source for source in pauses):
-                    raise Failure('invalid_answer', '新条目暂停的投递对象与所引笔记不符，请按原对象重写')
         # 已按日期和新旧依据归档的暂停允许恢复。unaffected 不能保留同一事项的旧许可。
         review |= (active & prior) if previous_holds - holds else active
+        paused, _ = targets
         for permission in review:
-            target = stated_target(permission)
-            if target and any(target in part for part in pauses):
+            if stated_target(permission) in paused:
                 raise Failure('invalid_answer', '当前许可与笔记中暂停的投递对象相同，请重新核对更正范围')
     kept = {item['old'].strip().rstrip('。；;') for item in (unaffected if isinstance(unaffected, list) else [])
             if isinstance(item, dict) and isinstance(item.get('old'), str) and safe(item.get('reason'), 200)}
@@ -253,7 +271,9 @@ def prepare(library, options, report, *, preview, upstream=None):
     for key, state in library.projects.items():
         if options.projects and key not in options.projects:
             continue
-        paths, tokens = {}, {}
+        paths, tokens, recheck = {}, {}, []
+        old = current.get(key, ('', ''))[1]
+        conflicts, cited = conflicting_refs(old), cited_targets(old)
         try:
             for path in state['notes']:
                 if not library.file(path).is_file():
@@ -263,6 +283,12 @@ def prepare(library, options, report, *, preview, upstream=None):
                     paths[ref], tokens[path] = path, digest(text)
                     periods[ref] = list(event_ranges(library, text))
                     dates[key] = max(dates.get(key, ''), note_date(text))
+                    # 用本次读到的笔记核对旧章，避免再次读取或混用不同版本。
+                    if ref in conflicts or ref in cited:
+                        note = current_note(split_note(text)[0])
+                        if ((ref in conflicts and any(held_clauses(note)))
+                                or (ref in cited and changed_target(cited[ref], delivery_targets(note)))):
+                            recheck.append(path)
         except Failure as exc:
             record_failure(report, 'p3', exc)
             dates.pop(key, None)
@@ -277,7 +303,6 @@ def prepare(library, options, report, *, preview, upstream=None):
                 blocked[key] = upstream[key]
             continue
         fresh = [p for p in sorted(tokens) if state['composed'].get(p) != tokens[p] or key not in current]
-        old = current.get(key, ('', ''))[1]
         invalid_links = any(paths.get(ref) != path for ref, path in definitions.get(key, []))
         if invalid_links or (old and (not note_refs(old) or note_refs(old) - paths.keys())):
             # 混合来源的旧章无法安全拆开，既不送模型，也不覆盖它。
@@ -288,14 +313,10 @@ def prepare(library, options, report, *, preview, upstream=None):
                 blocked[key] = '章节待更新，请核对来源范围和新笔记，勿沿用旧许可。'
             continue
         if paths:
-            # 旧版可能正确记录了暂停，却在章节里保留“原许可仍然有效”。只重做有冲突的依据。
-            conflicts = conflicting_refs(old)
-            recheck = [path for ref, path in paths.items() if ref in conflicts and
-                       any(held_clauses(current_note(split_note(library.text(path))[0])))]
             if recheck:
                 fresh = list(dict.fromkeys(recheck + fresh))
                 if not preview:
-                    mark_pending(library, {key: '章节中的许可与暂停冲突，请先核对笔记，勿沿用旧许可。'})
+                    mark_pending(library, {key: '章节中的投递对象或许可状态有冲突，请先核对笔记，勿沿用旧许可。'})
             normalized = separate_refs(old)
             if old != normalized and not preview:
                 title = current[key][0]
