@@ -8,6 +8,7 @@
 |---|---|
 | `plugins/xmemory/skills/` | 三个正式技能、模板、参考与只读 status |
 | `plugins/xmemory/skills/xmemory/scripts/` | `xmemory.py` 入口、`status.py` 盘点和 Markdown 分析、`sections.py` 只读章节及分页、`sources.py` 取材、`changes.py` 比较清单、`overview.py` 识别整合记忆与活动线索、`extraction.py` 会话分段与引用校验 |
+| 同目录的流水线模块 | `pipeline.py` 命令与范围，`gather.py` 采集与清洗，`extract_parts.py` 分段与断点，`refine.py` 单会话提取和跨会话归纳，`knowledge.py` 章节、归档与入口，`library.py` 库读写和出处，`model.py` 直连接口和客户端命令 |
 | `tools/xmemory_openai.py` | 可选的独立 SDK 适配器，由明确的供应商指令调用 |
 | `tools/build_standalone.py` | 将相同的 CLI 与六端读取器组装到独立目录。`standalone.py` 处理输入和配置，`collection.py` 执行一轮采集，`progress.py` 管理私有进度 |
 | `tools/client_readers/` | 六端读取器公共维护源及两份输出契约 |
@@ -67,6 +68,9 @@ python3 -B -m unittest discover -s tests -v
 |---|---|
 | 复用、单次程序、Agent 和可选供应商 | `tests.test_xmemory_pipeline`、`tests.test_xmemory_provider` |
 | 批量读取、调用限额、中断与按进度恢复 | `tests.test_collection`、`tests.test_dual_sources` |
+| 三道流水线、三种接口协议和客户端命令 | `tests.test_build` |
+| 范围、清洗、分段恢复、主题归纳与知识维护 | `tests.test_build_scope`、`tests.test_build_gather`、`tests.test_build_extract`、`tests.test_build_distill`、`tests.test_build_knowledge` |
+| 四端公开夹具和三轮离线采集 | `tests.test_three_stage_fixture` |
 | status、入口精简、章节选择、续读与库内链接判断 | `tests.test_xmemory_status` |
 | 会话读取与引用 | `tests.test_client_readers` |
 | 原生记忆与项目候选 | `tests.test_client_memory` |
@@ -74,7 +78,9 @@ python3 -B -m unittest discover -s tests -v
 | 文件优先、候选范围、同源分段和续读 | `tests.test_file_first`、`tests.test_reader_scope`、`tests.test_dual_sources` |
 | 清单、技能结构与打包 | `tests.test_package` |
 
-运行时兼容检查使用现有 Python 3.9 解释器执行 `tests.test_xmemory_status tests.test_xmemory_pipeline tests.test_collection tests.test_client_readers tests.test_client_memory tests.test_client_runtime tests.test_file_first tests.test_reader_scope tests.test_dual_sources`。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+运行时兼容检查使用现有 Python 3.9 解释器，分别执行 [Validate 工作流](../.github/workflows/validate.yml)中 `runtime-python39` 矩阵的两组模块。本机缺少某解释器时记录未运行范围，不为文档检查引入新依赖。
+
+三道流水线的程序测试使用本机模型替身。改动选材、提示词或引用规则时，另用[四端虚构样本](../evals/three-stage/README.md)核对首次加工、追加更正、无变化复用和新会话召回。调用真实模型前先明确授权、可发送材料和预算，失败轮与私有证据留在本地。
 
 用 `python3 -B evals/reader-performance/benchmark.py --baseline <基线源码目录> --rounds 5` 对照同一台机器上的两个版本。基线可从 `4c2e01c` 导出到新目录。脚本只用临时目录中的合成数据，交替运行两个版本，核对完整 JSON 后报告中位耗时。单元测试另查启动次数、完整扫描次数和隐私边界，不用绝对毫秒数判定 CI 成败。
 
@@ -89,13 +95,13 @@ python3 -B tools/verify_release.py dist/release-check
 
 | 当前产物 | 内容与文档位置 |
 |---|---|
-| `XMemory-1.18.0.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
-| `XMemory-1.18.0-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
-| `ClientReaders-0.10.0-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
+| `XMemory-1.19.0.zip` | 三端市场、两个插件与可选供应商适配器，含 `INSTALL.md`，以及各插件 README、docs、技能参考 |
+| `XMemory-1.19.0-skills.zip` | XMemory `skills/`、可选供应商适配器、`INSTALL.md`、许可证 |
+| `ClientReaders-0.11.0-skills.zip` | 读取器 `skills/`、README、`docs/validation.md`、许可证 |
 
 构建还生成各包外部 `.zip.sha256` 与内部 `SHA256SUMS`。归档文件名来自插件清单版本；写入 ZIP 使用固定时间与权限，便于比较相同载荷的构建结果。构建拒绝覆盖已有归档。
 
-独立脚本在源码仓库中单独构建，保留现有发行附件清单。测试将输出目录移动到独立位置，用合成输入运行，检查调用上限、增量、日期、失败续跑和正式库隔离。使用方式见[脚本采集说明](../plugins/xmemory/skills/xmemory/references/collection.md)。
+独立脚本在源码仓库中单独构建，保留现有发行附件清单。测试将输出目录移到独立位置，用合成输入核对 `p1` 预览、`build --no-model` 实际采集和正式库隔离。目录中同时附带[脚本采集说明](../plugins/xmemory/skills/xmemory/references/collection.md)和[批量加工说明](../plugins/xmemory/skills/xmemory/references/build.md)。
 
 ```bash
 python3 -B tools/build_standalone.py --output dist/xmem-cli
@@ -120,13 +126,14 @@ python3 -B tools/build_client_readers.py --output dist/readers-check
 
 ## CI 与行为评测
 
-当前 [Validate 工作流](../.github/workflows/validate.yml)包含四个独立任务：
+当前 [Validate 工作流](../.github/workflows/validate.yml)执行五项检查。Python 3.9 的两组用例并行运行，各自保留 10 分钟的上限。
 
 | 环境 | 执行内容 |
 |---|---|
 | Ubuntu / Python 3.11 | 包检查、全套 unittest、构建三份发行包、解压验收并保留产物。PR 和主分支推送还检查读取器独立构建 |
-| Ubuntu / Python 3.9 | status、提取流程、会话、原生记忆、运行环境、文件优先读取、来源范围和双来源八组测试 |
-| Windows / Python 3.11 | 与 Ubuntu / Python 3.9 相同的八组运行时测试 |
+| Ubuntu / Python 3.9 运行时 | status、提取流程、采集、会话、原生记忆、运行环境、文件优先读取、来源范围和双来源测试 |
+| Ubuntu / Python 3.9 三道流水线 | `build` 的命令、取材、分段、主题归纳和跨轮知识维护 |
+| Windows / Python 3.11 | 一次运行 Ubuntu / Python 3.9 两组合计的全部运行时测试 |
 | Ubuntu / Python 3.11 + zstandard | 在 CI runner 安装可选后端，执行 `tests.ci_zstandard_backend` |
 
 `tests.ci_zstandard_backend` 不由常规 `discover` 收集，需要有该后端的环境单独运行。工作流定义只说明检查内容，具体提交的完成结果查 [Actions](https://github.com/BlueSkyXN/XMemory/actions)及[验证记录](validation.md)。
@@ -141,7 +148,7 @@ python3 -B evals/v1.7.0/make_fixture.py /absolute/path/to/new-evaluation --repo 
 
 ## 发布与重试
 
-PR 和推送到 `main` 自动运行 Validate。构建任务将三个 ZIP 和三个同名校验文件保存到本次运行的 Artifacts，保留 7 天。产物名称包含提交 SHA、运行编号和尝试次数。是否通过全部检查要看四个任务的结果。
+PR 和推送到 `main` 自动运行 Validate。构建任务将三个 ZIP 和三个同名校验文件保存到本次运行的 Artifacts，保留 7 天。产物名称包含提交 SHA、运行编号和尝试次数。核对结果时同时查看五项检查。
 
 1. 在版本 PR 中更新两个插件各自的清单、对应市场条目和安装说明。XMemory 版本决定整套发行标签。读取器包内容保持一致时可沿用其版本，技能、README 或验证文档导致独立读取器包变化时需要升级读取器版本。工作流不会替维护者修改版本号。
 2. 合并后打开 [Actions → Release](https://github.com/BlueSkyXN/XMemory/actions/workflows/release.yml)，选择 `main`。默认执行只读演练。确认要对外发布时，勾选正式发布并运行。也可以在仓库中使用下列命令，按目的选择其中一条。
@@ -154,7 +161,7 @@ gh workflow run release.yml --ref main -f publish=false
 gh workflow run release.yml --ref main -f publish=true
 ```
 
-[Release 工作流](../.github/workflows/release.yml) 固定触发时的提交，复用 Validate 的四个任务。构建任务核对内外 SHA256、ZIP 目录及逐文件内容，在隔离目录执行打包后的入口和读取器回归。验证通过后，后续任务按同次运行的 artifact ID 取得附件，复核提交和六个文件的摘要。正式发布串行执行，只有发布任务有 `contents: write` 权限，使用 GitHub 自动签发的临时令牌。
+[Release 工作流](../.github/workflows/release.yml) 固定触发时的提交，复用 Validate 的全部检查。构建任务核对内外 SHA256、ZIP 目录及逐文件内容，在隔离目录执行打包后的入口和读取器回归。验证通过后，后续任务按同次运行的 artifact ID 取得附件，复核提交和六个文件的摘要。正式发布串行执行，只有发布任务有 `contents: write` 权限，使用 GitHub 自动签发的临时令牌。
 
 演练只读 GitHub 元数据。已发布版本与当前提交不同、六份附件相同时，会提示该版本已发布及标签所指的提交。正式发布遇到标签指向其他提交、旧版本回退或同名包内容冲突时停止。新版本自动生成发布说明，建立草稿，逐个核对 GitHub 返回的附件名、状态、大小及摘要，再创建标签并公开，最后检查标签、发行页和 Latest。
 

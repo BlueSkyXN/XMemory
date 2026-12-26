@@ -12,6 +12,8 @@ import overview
 from progress import Progress, directory, write
 from sources import Failure, dialogue, open_session_batch, warning_codes
 
+CITATION = re.compile(r'<oai-mem-citation>.*?</oai-mem-citation>', re.S)
+
 
 def arguments(cmd):
     cmd.set_defaults(part=None, revision=None, window=None, summary=False, only_changes=False,
@@ -114,8 +116,16 @@ def get_window(args):
         return dialogue(args)
 
 
+def same_message(client, event):
+    """两种原件各自记时，同一条消息的时间戳不一致，不能用来判重。Antigravity 有共同的步骤号，
+    其他端比较角色和正文。同样的话出现几次由计数保留。Codex 只在文件里附记忆引用标记。"""
+    identity = event.get('record_id') if client == 'antigravity' else None
+    text = ' '.join(CITATION.sub('', event['text']).split())
+    return changes.digest([identity, event['role'], text, event.get('text_offset')])
+
+
 def read_rows(job, key, copies, with_state):
-    """按实际来源读取。文件和步骤库相同的问答按时间、角色、正文和出现次数合并。"""
+    """按实际来源读取。文件和数据库里相同的问答按角色、正文和出现次数合并。"""
     merged, seen = [], Counter()
     sid = key.partition(':')[2]
     if all(r['role'] == 'index_only' for r in copies):
@@ -147,10 +157,7 @@ def read_rows(job, key, copies, with_state):
             for event in d['items']:
                 if event['kind'] == 'user_command' or not event['text'].strip():
                     continue
-                # Antigravity 两种原件的时钟精度不同，step_index 才是同一条记录的标识。
-                identity = event.get('record_id') if job.client == 'antigravity' else None
-                signature = changes.digest([identity or event.get('timestamp'), event['role'], event['text'].strip(),
-                                            event.get('text_offset')])
+                signature = same_message(job.client, event)
                 counts[signature] += 1
                 if counts[signature] > seen[signature]:
                     merged.append(event)

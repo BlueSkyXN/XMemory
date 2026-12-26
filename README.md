@@ -1,6 +1,27 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.18.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 把分散在不同客户端的决定、理由、更正和例外整理成 Markdown。换到另一个客户端后，先查当前做法，需要核对时再沿笔记找到原话。
+
+**日常使用**由三个 Skill 维护正式库。**批量整理历史**可以用 `build` 先生成一份独立加工库，检查结果后再指定要合入正式库的主题。
+
+```mermaid
+flowchart LR
+    A["P1 · 核对来源<br/>原话与出处"] --> B["P2 · 归纳主题<br/>写主题笔记"]
+    B --> C["P3 · 更新项目<br/>当前做法与导航"]
+    C -.->|另行确认| D["Agent 复核<br/>合入正式库"]
+    classDef evidence fill:#e7f0ff,stroke:#4776b9,color:#112e53
+    classDef topic fill:#f2ebff,stroke:#9166c3,color:#3e265f
+    classDef current fill:#dcf4ed,stroke:#31846c,color:#103d34
+    class A evidence
+    class B topic
+    class C current
+```
+
+[三道加工图解与新旧对照](docs/pipeline-design.md) · [使用指南](plugins/xmemory/docs/usage.md) · [运行与恢复](plugins/xmemory/skills/xmemory/references/build.md) · [验证记录](docs/validation.md#1190-发布前验证)
+
+XMemory 1.19.0 新增 `build`，随附 Client Readers 0.11.0。[下载安装包](https://github.com/BlueSkyXN/XMemory/releases/latest)或从仓库根运行 `python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py build --help` 查看参数。原有的提取、增量采集和三层 Markdown 可以继续使用。
+
+## 日常维护正式记忆
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -51,7 +72,7 @@ python3 -B "$xm" read --section "Maple 北港日报"
 - “继续这个项目，先查过去的约定与未完成事项。”
 - “记住：这个要求只适用于当前项目。”
 
-查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.10.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。
+查阅共享库和即时更正只需宿主文件工具。从客户端读取新的原生记忆正文时，请使用对应的 [Client Readers 0.11.0](plugins/client-readers/README.md) 和 Python 3.9+。按[抽取与防回流](plugins/xmemory/skills/xmemory/references/initialization.md)完成一个主题后回读。
 
 ## 独立脚本和定时采集
 
@@ -67,6 +88,23 @@ dist/xmem-cli/xmem collect --client codex --client claude --dry-run
 
 一轮采集中的同一客户端会话共用一个临时读取进程。读取多个会话的 JSONL 时，程序在内存里按会话记录行首位置，按需回读原件。退出后释放进程和位置表，无需运行后台服务。
 
+## 用三道流水线批量加工
+
+1.18.0 已能用 `p1` 和 `collect` 提取候选，后续由一个 Agent 跨会话整理、判断新旧并写入正式库。新增的 `build` 把主题归纳和当前知识更新分开保存，长会话与未完成的主题可以续跑。它从 Codex、Claude Code、ZCode 和 Antigravity CLI 取材，默认输出到 `~/.local/share/xmemory/library/`。
+
+例如，旧摘要记录了“允许自动投递”，用户后来只补了一句“先别发”。P1 保留短更正，P2 把它和同一线程的旧摘要分别列为依据，P3 把原许可移入历史。下次查到的是“暂停发送，生成安排照旧”。具体哪些文件会变，见[更正示例](docs/pipeline-design.md#一次更正会改哪些文件)。
+
+```bash
+xm=plugins/xmemory/skills/xmemory/scripts/xmemory.py
+lib="$HOME/.local/share/xmemory/maple-review"
+python3 -B "$xm" build --library "$lib" --project Maple --since 2026-12-01
+python3 -B "$xm" build --library "$lib" --project Maple --since 2026-12-01 --no-model --run
+```
+
+第一条只预览，第二条只把材料写到独立库的 `sources/`。只要对话时两条都加 `--sessions-only`。确认可发送的材料、模型渠道和费用后，去掉第二条中的 `--no-model` 再运行，生成 `notes/`、`MEMORY.md` 和 `memory_summary.md`。也可以先用[四端虚构样本](evals/three-stage/README.md)离线试跑。
+
+默认检查四端的全部项目。想先了解全库规模，可以在第一条命令中去掉 `--project Maple --since 2026-12-01`，保留预览。检查来源、排除项和用量后再决定实际运行范围。返回的 `status` 说明选定阶段是否跑完，`coverage`、`pending` 和 `next_stage` 说明这批材料还有哪些工作。只跑 P2 时，即使笔记已包含更正，旧章节也可能仍在等待 P3 更新。
+
 ## CLI 和 Skill 怎么配合
 
 三个 Skill 负责理解意图、提炼和维护。CLI 在本地预检材料，核实作者、范围和引文。只读盘点、复用原生记忆、预览一条会话可分别执行以下命令。
@@ -79,7 +117,7 @@ python3 -B "$xm" reuse --client codex --source both
 python3 -B "$xm" extract --client antigravity --session ID --dry-run
 ```
 
-已有原生记忆直接复用。需要从 Session 提取时，P1 可交给当前 Agent 或明确选用的单次模型程序。P2 由一个 Agent 整合三层 Markdown。默认不调用外部模型。可选 SDK 适配器支持 Codex 当前自定义渠道或独立配置的兼容渠道，能选择 Responses 或 Chat Completions。详见[提取流程与命令](plugins/xmemory/skills/xmemory/references/pipeline.md)。
+日常维护正式库时，已有原生记忆直接复用。需要从 Session 提取时，可交给当前 Agent 或明确选用的单次模型程序，由一个 Agent 整合三层 Markdown。默认不调用外部模型。可选 SDK 适配器支持 Codex 当前自定义渠道或独立配置的兼容渠道，能选择 Responses 或 Chat Completions。详见[提取流程与命令](plugins/xmemory/skills/xmemory/references/pipeline.md)。
 
 需要补充上次以来的材料时，用 [changes](plugins/xmemory/skills/xmemory/references/changes.md) 对照两轮私有清单。它会区分正文更新、新增版本、副本移动和来源缺口。原生摘要减少时保留共享库已有的决定与例外。会话清单只提示哪里可能有新问答。
 
@@ -97,11 +135,11 @@ python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py status
 python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py status --portable --summary
 ```
 
-固定根中的旧试验内容不自动迁移或覆盖；使用 1.8 前先明确既有文件的处置。多客户端顺序共用同一目录，本版不协调并发写入。
+若正式根已有旧试验内容，先确定保留位置和处置方式，XMemory 不自动迁移或覆盖。多个客户端共用正式库时，请按顺序写入。
 
 ## 开发
 
-[开发指南](docs/development.md) · [使用指南](plugins/xmemory/docs/usage.md) · [1.9 来源读取方案](docs/v1.9/README.md) · [历史文档导航](docs/README.md)
+[开发指南](docs/development.md) · [使用指南](plugins/xmemory/docs/usage.md) · [1.9 来源读取方案](docs/v1.9/README.md) · [文档导航](docs/README.md)
 
 开发工具使用 Python 3.11+，客户端运行的可选脚本兼容 Python 3.9+。
 

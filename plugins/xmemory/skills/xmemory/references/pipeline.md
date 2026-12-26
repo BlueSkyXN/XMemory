@@ -1,12 +1,14 @@
 # 从来源到共享记忆
 
+这里沿用 1.18.0 的两步分工。P1 从会话提取候选，P2 由一个 Agent 归纳并按授权写入正式库。要从多端历史直接生成独立加工库，见 [`build` 的三道流程](build.md)。其中 P2 只写主题笔记，P3 更新项目章节和入口。
+
 先确认允许的客户端、主题、时间、工作区和排除项。原生记忆直接交给整合 Agent。仅在用户选择会话或允许用会话补证时才做 P1。当前对话的明确要求走 [xmemory-note](../../xmemory-note/SKILL.md)。
 
 ## 选择入口
 
 直接接脚本时用 [p1 或 collect](collection.md)。`p1` 只处理指定会话，`collect` 按私有进度采集多端变化，可由外部程序定时触发。两者共用下文的分段与引用校验规则。
 
-[CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.10.0 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
+[CLI](../scripts/xmemory.py) 用 Python 3.9+ 运行。在下面的示例中，把 `$xm` 换成本技能包内 `xmemory/scripts/xmemory.py` 的实际路径。CLI 通过同组技能或完整市场包的 Client Readers 0.11.0 取材。在 Codex 同一 xmemory-marketplace 缓存里自动定位配套版本。其他独立安装布局传 `--reader /absolute/path/read-<client>/scripts/read.py`。不借用其他客户端的读取器。只检查共享库用 [status](status.md)。
 
 - **比较**。补充上次以来的变化时，先用 [changes](changes.md) 找到需要复核的来源。只有活动线索时先确认提问和回复。
 - **复用**。没有选定原件时仅盘点，选定后得到预检后的材料。限定文件加 `--source file`，限定 SQLite 加 `--source sqlite`。已知 SQL 引用用 `--ref`，已知 Markdown 用 `--path`。Codex 可用 `--thread` 核同一线程的两版内容，单独选版用 `--version v2`。只有明确允许查询线程索引时才加 `--with-state`。
@@ -23,7 +25,7 @@ python3 -B "$xm" extract --client antigravity --session ID --source sqlite --dry
 python3 -B "$xm" extract --client antigravity --session ID --mode agent
 ```
 
-`--dry-run` 仍会读取并预检选定材料，返回范围、分段数和预计命令调用次数，不输出正文也不发起模型调用。不要用空页或缺少某一侧作为遗忘依据。检查 `coverage`、`warnings` 和 `next_part`。指定 `--part N --revision VALUE` 续取，VALUE 取上次的 `source_revision`。材料变化后重新定位。CLI 不落盘保存原文、指纹或候选。
+`extract --dry-run` 仍会读取并预检选定材料，返回范围、分段数和预计命令调用次数，不输出正文也不发起模型调用。不要用空页或缺少某一侧作为遗忘依据。检查 `coverage`、`warnings` 和 `next_part`。指定 `--part N --revision VALUE` 续取，VALUE 取上次的 `source_revision`。材料变化后重新定位。`extract` 自身不落盘保存原文、指纹或候选。`collect` 和 `build` 另有各自的私有目录和进度。
 
 ## P1 单会话提取
 

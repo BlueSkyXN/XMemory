@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 
 from . import json_sessions
+from ..common import epoch
 from ..memory import inode, store
 
 
@@ -12,6 +13,42 @@ _COMMAND_NAME = r'<command-name>[^<]*</command-name>'
 _COMMAND_MESSAGE = r'<command-message>[^<]*</command-message>'
 _LOCAL_COMMAND = re.compile(rf'(?:{_COMMAND_NAME}\s*{_COMMAND_MESSAGE}|{_COMMAND_MESSAGE}\s*{_COMMAND_NAME})'
                             r'\s*<command-args>.*</command-args>', re.DOTALL)
+
+
+def attachment_kind(row):
+    """执行中插话的外层 renderedRole 可以是 system，只认内层明确的人类输入。"""
+    if row.get('isMeta') or row.get('isCompactSummary'):
+        return 'metadata'
+    item = row.get('attachment')
+    if not isinstance(item, dict) or not isinstance(item.get('type'), str):
+        return 'unsupported'
+    if item['type'] != 'queued_command':
+        return 'unsupported' if 'prompt' in item or item.get('humanTurn') else 'metadata'
+    origin = item.get('origin')
+    kind = origin.get('kind') if isinstance(origin, dict) else None
+    if kind == 'task-notification':
+        return 'metadata'
+    if (kind != 'human' or item.get('humanTurn') is not True or item.get('commandMode') != 'prompt'
+            or not isinstance(item.get('prompt'), str) or not item['prompt'].strip()):
+        return 'unsupported'
+    return 'body'
+
+
+def queued_timestamp(row):
+    """只用已确认的人类插话时间扩展会话活动范围。"""
+    if attachment_kind(row) == 'body':
+        stamp = row['attachment'].get('timestamp')
+        if isinstance(stamp, str) and epoch(stamp, None) is not None:
+            return stamp
+    return None
+
+
+def queued_message(row):
+    """已确认的人类插话沿用普通 user 消息的分块、预检与定位流程。"""
+    item = row['attachment']
+    stamp = queued_timestamp(row) or row.get('timestamp')
+    return dict(row, type='user', origin=item['origin'], timestamp=stamp, source_uuid=item.get('source_uuid'),
+                message={'id': item.get('source_uuid'), 'content': item['prompt']})
 
 
 def message_content(row, role, content):

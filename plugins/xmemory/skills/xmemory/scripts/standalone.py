@@ -37,6 +37,8 @@ def configure(args):
             path = default
     data = read_config(path) if path else {}
     allowed = {'p1': {'provider', 'api', 'model', 'effort', 'prompt_file', 'provider_python'},
+               # 供 build 使用，单会话命令不读取。
+               'model': {'provider', 'api', 'model', 'effort', 'agent', 'agent_model', 'output_tokens', 'timeout'},
                'limits': {'budget', 'output_tokens', 'context_tokens', 'max_calls', 'timeout'},
                'collection': {'clients', 'timezone', 'state_dir', 'run', 'overview', 'session_clients'}}
     bad = Failure('invalid_config', '请检查配置的字段、类型及客户端范围。凭据使用环境变量')

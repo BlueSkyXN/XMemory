@@ -1,4 +1,4 @@
-# Client Readers 0.10.0
+# Client Readers 0.11.0
 
 只读地读取 Codex、Claude Code、ZCode、Qoder CN、WorkBuddy 和 Antigravity CLI 留在本机的会话与原生记忆。每个客户端有一个技能及自包含 `scripts/read.py`，可独立用于历史查阅、工作接续或为 XMemory 提供来源。
 
@@ -49,7 +49,7 @@ python3 -B "$reader_script" sessions list --source both --session THREAD_ID
 
 运行读取脚本需要用户自己的 Python 3.9+，普通读取使用标准库。插件与 XMemory 一起列在 `xmemory-marketplace`，可以单独安装 `client-readers@xmemory-marketplace`。完整市场包及迁移步骤见[安装说明](https://github.com/BlueSkyXN/XMemory/blob/main/docs/release-install.md)。
 
-独立技能包为 `ClientReaders-0.10.0-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
+独立技能包为 `ClientReaders-0.11.0-skills.zip`。按需复制完整的 `read-<client>/` 目录，保留脚本与参考文件；无需统一 CLI、PATH 配置、MCP 或后台服务。
 
 从 Conversation Readers 升级时，通过宿主移除旧 `conversation-readers` 插件并保留需要的数据，再安装本插件。独立技能安装需处理旧的五个 `read-*-conversations` 目录。同一客户端避免同时启用插件和同名独立技能。
 
@@ -83,6 +83,8 @@ python3 -B "$reader_script" projects --limit 40
 项目总览的 `parent` / `children` 在筛选与分页前计算；`aliases` 保留已确认的同 inode 路径。`projects --since` 过滤近期会话计数，有记忆的项目仍可显示，`memory_without_sessions` 按全部会话判断。项目候选由用户选择后再用于采集配置。
 
 ## 读取会话
+
+查找 Claude Code 执行任务时用户补充的要求，可用 `sessions search` 搜索原话。读取器会把[可确认来自用户的排队输入](skills/read-claude/references/sessions.md)计入问答，按发言时间核对，过滤任务通知和重复副本。
 
 先按项目或标题定位，也可以用 `--root` 指定已知目录、JSONL 或受支持的 SQLite：
 

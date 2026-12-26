@@ -22,12 +22,14 @@ import overview
 import sections
 import standalone
 import collection
+import pipeline
 
 
 def parser():
-    app = argparse.ArgumentParser(description='检查共享库、复用原生记忆或提取指定会话。CLI 不写记忆。', allow_abbrev=False)
+    app = argparse.ArgumentParser(description='检查共享库、提取会话或生成独立加工库。CLI 不写正式记忆。', allow_abbrev=False)
     commands = status.arguments(app)
     sections.arguments(commands)
+    pipeline.arguments(commands)
     for name, title in (('changes', '核对两次来源清单，只报告需复核的变化，不读取共享库或调用模型'),
                         ('reuse', '只读原生记忆，不查会话正文，不调用模型'),
                         ('extract', '读取一个会话的问答，按需调用指定程序或交给 Agent'),
@@ -127,6 +129,8 @@ def main(argv=None):
             raise sources.Failure('root_scope', '--root 只用于 status 或 read，指定会话原件请用 --session-root')
         elif args.command == 'changes':
             result = changes.run(args)
+        elif args.command == 'build':
+            result = pipeline.run(args)
         elif args.command in ('p1', 'collect'):
             if args.command == 'collect':
                 # 只有预先配置好的原样任务可自动执行。临时切换来源、模型或重试都要显式 --run。
@@ -144,7 +148,7 @@ def main(argv=None):
         print(json.dumps(dict(error=exc.code, message=str(exc), **exc.details), ensure_ascii=False))
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 3 if args.command == 'collect' and result['status'] == 'partial' else 0
+    return 3 if args.command in ('collect', 'build') and result['status'] == 'partial' else 0
 
 
 if __name__ == '__main__':

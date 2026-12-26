@@ -21,14 +21,14 @@ def private_path(path):
         raise Failure('invalid_output', '请检查私有输出目录') from None
 
 
-def write(path, data):
+def write_text(path, text):
+    """先写同目录临时文件再替换，中断时保留原文件。"""
     if private_path(path) != path:
         raise Failure('invalid_output', '请将进度和候选写入私有目录内的普通文件')
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', dir=path.parent, delete=False) as f:
         try:
-            json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
-            f.write('\n')
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         except BaseException:
@@ -40,6 +40,10 @@ def write(path, data):
     except OSError:
         Path(f.name).unlink(missing_ok=True)
         raise
+
+
+def write(path, data):
+    write_text(path, json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n')
 
 
 @contextmanager
