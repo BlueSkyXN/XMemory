@@ -513,6 +513,13 @@ class DeliveryStatement(NamedTuple):
         return first is not None and last is not None and first < last
 
 
+def restoration_target(sentence):
+    match = RESTORE.fullmatch(sentence.rstrip('；;'))
+    if match and not re.search(r'须|需|条件|要等|有待|之前|以后', match[2]):
+        return match[2]
+    return None
+
+
 def delivery_evidence(rows):
     """按投递对象取用户最近一次直接暂停和明确恢复。追问、转贴和助手回答不覆盖决定。"""
     holds, restores, prior = {}, {}, ''
@@ -529,9 +536,9 @@ def delivery_evidence(rows):
                 clause = re.split(r'(?<=[，,])', sentence, maxsplit=1)[0]
                 holds[target] = DeliveryStatement(row, part.start(), clause, target or prior)
                 continue
-            match = RESTORE.fullmatch(sentence.rstrip('；;'))
-            if match and not re.search(r'须|需|条件|要等|有待|之前|以后', match[2]):
-                restores[match[2]] = DeliveryStatement(row, part.start(), sentence, match[2])
+            target = restoration_target(sentence)
+            if target is not None:
+                restores[target] = DeliveryStatement(row, part.start(), sentence, target)
             if grants_permission(sentence):
                 prior = delivery_target(sentence) or prior
     return holds, restores
@@ -570,8 +577,9 @@ def materials(library, projects):
                 text = library.text(path)
                 if (digest(text) == saved and library.note_allowed(path, project, text)
                         and not conflicting_refs(split_note(text)[0], topic=True)):
-                    confirmed, _ = withdrawal_refs(library, text)
-                    reviewed[project].update(confirmed)
+                    review = withdrawal_refs(library, text)
+                    if not review.unsupported:
+                        reviewed[project].update(review.confirmed)
         return checks.keys() <= reviewed[project]
 
     def add(kind, name, entry, text, dialogue=None, legacy=None, rows=()):
@@ -596,12 +604,12 @@ def materials(library, projects):
                 checks[evidence_id(marker, target, holds)] = (start, start + len(statement.text), statement.quote())
             plan_token = digest(['withdrawal-v1', original, *lines])
         # 分组和草稿仍按实际输入续跑，完成记录另标校验版本。只回查旧版已完成的材料。
-        token = digest(['withdrawal-v5', plan_token]) if checks else original
+        token = digest(['withdrawal-v6', plan_token]) if checks else original
         saved = library.packs.get(key)
         if saved == token:
             return
         if saved and (saved in (original, plan_token)
-                      or checks and any(saved == digest(['withdrawal-v%d' % version, plan_token]) for version in (2, 3, 4))
+                      or checks and any(saved == digest(['withdrawal-v%d' % version, plan_token]) for version in (2, 3, 4, 5))
                       or legacy and saved == digest([header, *legacy()])):
             if not checks or already_recorded(project, key, checks):
                 return
@@ -916,11 +924,25 @@ def conflicting_refs(body, *, topic=False):
     return conflicts
 
 
+class WithdrawalReview(NamedTuple):
+    confirmed: dict
+    claims: set
+    unsupported: dict
+
+    def reminders(self):
+        # 旧笔记可能只重读了暂停的来源。补回错引的恢复原话，沿用该行的对话编号。
+        return ['[%s] %s' % (ref, statement.quote()) for ref, statements in self.unsupported.items()
+                for statement in statements]
+
+
 def withdrawal_refs(library, text, shared=()):
     """仍生效的暂停返回原话。经过中的暂停只有更晚的恢复依据才能核销，核销后无需再补原话。"""
     body, sources = split_note(text)
     confirmed, historical, restored, claims = {}, {}, [], set()
-    evidence = {}
+    evidence, unsupported = {}, {}
+
+    def citations(part):
+        return {ref: sources[ref][0] for ref in re.findall(r'\[(S\d+)\]', part) if ref in sources}
 
     history = False
     for line in body.splitlines():
@@ -928,22 +950,28 @@ def withdrawal_refs(library, text, shared=()):
             history = True
         if line.lstrip().startswith('#'):
             continue
-        markers = {sources[ref][0] for ref in re.findall(r'\[(S\d+)\]', line) if ref in sources}
-        if not markers:
-            continue
+        refs = citations(line)
         paused = {stated_target(part) or '' for part in held_clauses(line)}
-        grants = [] if history else list(permission_clauses(line))
+        grants = [] if history else [(stated_target(part), part) for part in permission_clauses(line)]
         if not paused and not grants:
             continue
-        for marker in markers:
+        # 带编号的条目只看本行。无编号的开头结论可以概括笔记所引对话，但不能据此核销暂停。
+        unmatched = {name for name, part in grants if name and restoration_target(part.removeprefix(name)) is not None}
+        if not refs and not unmatched:
+            continue
+        cited = refs or citations(body)
+        for marker in cited.values():
             if marker not in evidence:
                 entry = library.source(marker)
                 rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
                 evidence[marker] = delivery_evidence(rows)
             holds, restores = evidence[marker]
+            unmatched.difference_update(restores)
+            if not refs:
+                continue
             for target, statement in holds.items():
                 key = evidence_id(marker, target, holds)
-                if key in shared and any(not target or target == stated_target(part) for part in grants):
+                if key in shared and any(not target or target == name for name, _ in grants):
                     claims.add(key)
                 # “先别发”可以照录。若笔记点名了暂停对象，就要与原话或此前的许可一致。
                 if paused and (not statement.scope or statement.scope in paused or (not target and '' in paused)):
@@ -952,12 +980,15 @@ def withdrawal_refs(library, text, shared=()):
                     else:
                         confirmed[key] = marker, statement.quote()
             for target, statement in restores.items():
-                if any(stated_target(part) == target and re.search(DELIVERY, part) for part in grants):
+                if any(name == target and re.search(DELIVERY, part) for name, part in grants):
                     restored.append(statement)
+        if unmatched:
+            for ref, marker in cited.items():
+                unsupported[ref] = evidence[marker][1].values()
     for key, hold in historical.items():
         if any(r.later_than(hold) and (not hold.scope or hold.scope == r.scope) for r in restored):
             confirmed.setdefault(key, None)
-    return confirmed, claims
+    return WithdrawalReview(confirmed, claims, unsupported)
 
 
 def pending_quotes(library, items, topic, inherited=()):
@@ -974,10 +1005,10 @@ def pending_quotes(library, items, topic, inherited=()):
     if not crossed:
         return []
     draft = topic['draft']['text']
-    confirmed, _ = withdrawal_refs(library, draft)
+    review = withdrawal_refs(library, draft)
     refs = {marker: ref for ref, (marker, _) in split_note(draft)[1].items()}
     return ['[%s] %s' % (refs[marker], quote) for key, (marker, quote) in crossed.items()
-            if key not in confirmed and marker in refs]
+            if key not in review.confirmed and marker in refs] + review.reminders()
 
 
 def missing_withdrawal():
@@ -1033,9 +1064,12 @@ def distill(library, calls, options, report, projects):
         project, items, old, topic, required = job
         original = unchanged_note(library, topic['note'], old) if topic['note'] else ''
         # 新会话可能只改附件。即使原对话已登记完成，合并时也要保留旧笔记中仍生效的暂停。
-        previous = withdrawal_refs(library, original)[0] if original and HOLD.search(original) else {}
-        inherited = {key: evidence for key, evidence in previous.items() if evidence}
+        previous = withdrawal_refs(library, original) if original and HOLD.search(original) else None
+        verified = previous.confirmed if previous else {}
+        inherited = {key: evidence for key, evidence in verified.items() if evidence}
         reminders = pending_quotes(library, items, topic, inherited)
+        if previous and not topic.get('draft'):
+            reminders.extend(previous.reminders())
         text, selected, current, cursor = note_input(project, items, topic, original, options.budget, reminders)
         seen = withdrawals(items, topic, cursor)
         limit = min(4000, 1500 + 300 * len(topic['members']))
@@ -1050,8 +1084,12 @@ def distill(library, calls, options, report, projects):
             # 此时还有本段原话可供重试。含遗漏的草稿一旦前移断点，续跑只能看到后面的材料。
             final = note or topic.get('draft')
             confirmed, claims = {}, set()
-            if final and (seen or inherited):
-                confirmed, claims = withdrawal_refs(library, final['text'], seen - required)
+            # 归入经过的暂停无需再写回当前部分，但合并时仍须核对恢复对象。
+            if final and (seen or verified):
+                review = withdrawal_refs(library, final['text'], seen - required)
+                if review.unsupported:
+                    raise Failure('invalid_answer', '请在每条投递恢复说明中引用用户明确恢复同一事项的对话编号')
+                confirmed, claims = review.confirmed, review.claims
                 if inherited.keys() - confirmed.keys():
                     raise missing_withdrawal()
             covered = seen.intersection(confirmed)
