@@ -124,6 +124,153 @@ class ReaderTests(unittest.TestCase):
                 tool = self.read(client, p, 'read', '--role', 'tool')['items']
                 self.assertEqual([(e['kind'], e['text']) for e in tool], [('tool_result', '检查通过')])
 
+    def queued_prompt(self, **fields):
+        attachment = dict(type='queued_command', origin={'kind': 'human'}, humanTurn=True, commandMode='prompt',
+                          prompt='先别发', source_uuid='source-1', delivery_id='delivery-1', timestamp='2026-10-01T08:01:00Z')
+        attachment.update(fields)
+        return dict(type='attachment', sessionId='session-demo', uuid='row-1', parentUuid='u1', cwd='/work/demo',
+                    renderedRole='system', timestamp='2026-10-01T08:01:01Z', attachment=attachment)
+
+    def test_claude_queued_human_prompt_is_visible_once_and_locatable(self):
+        queue = dict(type='queue-operation', sessionId='session-demo', content='先别发', timestamp='2026-10-01T08:04:00Z')
+        rows = [self.claude(), dict(queue, operation='enqueue'), self.queued_prompt(), dict(queue, operation='remove'),
+                self.queued_prompt(origin={'kind': 'task-notification'}, prompt='后台提醒', timestamp='2026-10-01T08:02:00Z'),
+                dict(self.queued_prompt(), attachment={'type': 'file', 'content': '文件内容'}),
+                dict(self.queued_prompt(prompt='内部信息'), isMeta=True),
+                dict(self.queued_prompt(prompt='续接摘要'), isCompactSummary=True)]
+        path = self.write('queued.jsonl', rows)
+        original = path.read_bytes()
+        start = original.index(b'{"type": "attachment"')
+        for view in ('dialogue', 'evidence', 'user'):
+            flags = [] if view == 'user' else ['--complete', '--session', 'session-demo']
+            out = self.read('claude', path, 'read', '--view', view, *flags)
+            self.assertTrue(out['coverage']['scan_complete'], out['warnings'])
+            self.assertEqual([e['text'] for e in out['items']], [rows[0]['message']['content'], '先别发'])
+            event = out['items'][-1]
+            self.assertEqual((event['role'], event['kind'], event['native_session_id'], event['project']),
+                             ('user', 'message', 'session-demo', '/work/demo'))
+            self.assertEqual((event['message_id'], event['record_id'], event['parent_id']), ('source-1', 'row-1', 'u1'))
+            self.assertEqual(event['timestamp'], rows[2]['attachment']['timestamp'])
+            self.assertTrue(event['source_ref'].startswith(f'{path}#byte:{start}/attachment'))
+        hits = self.read('claude', path, 'search', '--query', '先别', '--until', '2026-10-01T08:01:00Z')['items']
+        self.assertEqual([e['record_ref'] for e in hits], [event['record_ref']])
+        self.assertEqual(self.read('claude', path, 'read', '--record', event['record_ref'])['items'], [event])
+        listed = self.read('claude', path, 'list', '--time-basis', 'dialogue', '--since', '2026-10-01T08:01:00Z')
+        self.assertEqual([e['last_message_at'] for e in listed['items']], [event['timestamp']])
+        self.assertEqual(self.read('qodercn', path, 'search', '--query', '先别')['items'], [])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_claude_queued_prompt_before_delivery_crosses_activity_cutoff(self):
+        sent, cutoff, delivered = ('2026-10-01T08:59:55Z', '2026-10-01T09:00:00Z', '2026-10-01T09:00:01Z')
+        row = dict(self.queued_prompt(timestamp=sent), timestamp=delivered)
+        prefix = dict(type='mode', sessionId='session-demo', timestamp=delivered, cwd='/work/demo')
+        for preamble in ([], [prefix]):
+            with self.subTest(preamble=bool(preamble)):
+                path = self.write('delayed.jsonl', [*preamble, row])
+                for flags in ([], ['--catalog-metadata'], ['--time-basis', 'dialogue']):
+                    result = self.read('claude', path, 'list', '--until', cutoff, *flags)['items']
+                    self.assertEqual([e['created_at'] for e in result], [sent])
+                    if flags:
+                        self.assertEqual((result[0]['last_message_at'], result[0]['updated_at']), (sent, delivered))
+                out = self.read('claude', path, 'read', '--view', 'dialogue', '--session', 'session-demo',
+                                '--complete', '--until', cutoff)
+                self.assertEqual([e['timestamp'] for e in out['items']], [sent])
+        for changed in (dict(origin={'kind': 'task-notification'}), dict(timestamp='invalid')):
+            item = dict(row, attachment=dict(row['attachment'], **changed))
+            path = self.write('not-earlier.jsonl', [item])
+            for flags in ([], ['--catalog-metadata']):
+                self.assertEqual(self.read('claude', path, 'list', '--until', cutoff, *flags)['items'], [])
+
+    def test_claude_queued_prompt_beyond_header_keeps_uncertain_candidate(self):
+        sent, cutoff, delivered = ('2026-10-01T08:59:55Z', '2026-10-01T09:00:00Z', '2026-10-01T09:00:01Z')
+        path = self.write('late.jsonl', [dict(type='mode', sessionId='session-demo', timestamp=delivered),
+                          dict(type='api-request-blob', sessionId='session-demo', message={'content': 'x' * 100000}),
+                          dict(self.queued_prompt(timestamp=sent), timestamp=delivered)])
+        for flags in ([], ['--project', '/work/demo']):
+            out = self.read('claude', path, 'list', '--until', cutoff, *flags)
+            self.assertEqual([e['time_filter_status'] for e in out['items']], ['unknown'])
+            self.assertIsNone(out['items'][0]['created_at'])
+            self.assertEqual(out['coverage']['unknown_creation_times'], 1)
+            full = self.read('claude', path, 'list', '--until', cutoff, '--catalog-metadata', *flags)
+            self.assertEqual([e['created_at'] for e in full['items']], [sent])
+
+    def test_claude_queued_prompt_dedup_requires_same_source_and_content(self):
+        for ordinary in (dict(self.claude(text='先别发'), uuid='source-1'),
+                         dict(self.claude(text='先别发'), source_uuid='source-1')):
+            for pair in ([ordinary, self.queued_prompt()], [self.queued_prompt(), ordinary]):
+                with self.subTest(first=pair[0]['type'], uuid=ordinary['uuid']):
+                    path = self.write('copies.jsonl', pair + [
+                        dict(self.queued_prompt(), uuid='redelivery'),
+                        dict(self.queued_prompt(source_uuid='source-2'), uuid='row-2'),
+                        dict(self.queued_prompt(prompt='更正要求'), uuid='row-3'),
+                        dict(self.claude(text='先别发'), uuid='independent')])
+                    events = self.read('claude', path, 'read', '--view', 'user')['items']
+                    self.assertEqual([e['text'] for e in events], ['先别发', '先别发', '更正要求', '先别发'])
+                    self.assertEqual(events[0]['record_id'], pair[0]['uuid'])
+                    path = self.write('pair.jsonl', pair)
+                    info = self.read('claude', path, 'list', '--time-basis', 'dialogue')['items'][0]
+                    self.assertEqual(info['last_message_at'], events[0]['timestamp'])
+
+    def test_claude_queued_prompt_needs_confirmed_origin_and_text(self):
+        bad = [self.queued_prompt(**fields) for fields in (
+            dict(origin=None), dict(origin={}), dict(origin={'kind': 'unknown'}), dict(humanTurn=1),
+            dict(commandMode='unknown'), dict(prompt=[]), dict(prompt=' '), dict(source_uuid={}),
+            dict(type='unknown_prompt'))]
+        missing = self.queued_prompt()
+        del missing['attachment']['prompt']
+        bad += [missing, dict(self.queued_prompt(), attachment=None), dict(self.queued_prompt(), uuid=[])]
+        path = self.write('unknown.jsonl', [self.claude(text='正常'), *bad, self.queued_prompt(prompt='尾句')])
+        out = self.read('claude', path, 'read', '--view', 'user')
+        self.assertEqual([e['text'] for e in out['items']], ['正常', '尾句'])
+        self.assertEqual(out['coverage']['content_status'], 'partial')
+        self.assertEqual(len(out['warnings']), len(bad))
+        self.assertNotIn('先别发', str(out))
+        info = self.read('claude', path, 'list', '--time-basis', 'dialogue')['items'][0]
+        self.assertEqual(info['dialogue_time_status'], 'unknown')
+
+    def test_claude_user_malformed_origin_is_not_legacy_user_input(self):
+        path = self.write('origin.jsonl', [self.claude(text='早期输入'),
+                          *[self.claude(text='未知来源', origin=value) for value in ({}, 'human', {'kind': ''})],
+                          self.claude(text='已确认', origin={'kind': 'human'})])
+        out = self.read('claude', path, 'read', '--view', 'user')
+        self.assertEqual([e['text'] for e in out['items']], ['早期输入', '已确认'])
+        self.assertEqual(out['coverage']['content_status'], 'partial')
+
+    def test_claude_queued_only_without_identity_or_time_keeps_independent_messages(self):
+        row = dict(self.queued_prompt(source_uuid=None, timestamp=None), uuid=None, timestamp=None)
+        path = self.write('untimed.jsonl', [row, row])
+        args = ['--source', 'file', '--session', 'session-demo', '--view', 'dialogue', '--complete']
+        out = self.read('claude', path, 'read', *args)
+        self.assertEqual([e['text'] for e in out['items']], ['先别发', '先别发'])
+        self.assertTrue(all(e['timestamp'] is None and e['record_id'] is None for e in out['items']))
+        bounded = self.read('claude', path, 'read', *args, '--since', '2026-10-01')
+        self.assertEqual(bounded['items'], [])
+        self.assertTrue(any(w.startswith('event_time_unknown:') for w in bounded['warnings']))
+        listing = self.read('claude', path, 'list', '--time-basis', 'dialogue')
+        self.assertEqual(listing['items'][0]['dialogue_time_status'], 'unknown')
+
+    def test_claude_queued_prompt_privacy_and_long_assistant_response(self):
+        prompt = self.queued_prompt(prompt='请暂停 password="fixture-hidden-value"', source_uuid=None)
+        del prompt['attachment']['timestamp']
+        answer = '可见回复' * 3000 + '尾部依据'
+        path = self.write('long.jsonl', [prompt, dict(type='assistant', sessionId='session-demo', uuid='a',
+                          message={'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': '内部过程'},
+                                     {'type': 'text', 'text': answer}]})])
+        out = self.read('claude', path, 'read', '--session', 'session-demo', '--view', 'evidence', '--complete')
+        self.assertEqual(out['coverage']['privacy']['redacted'], 1)
+        self.assertNotIn('fixture-hidden-value', str(out))
+        self.assertNotIn('内部过程', str(out))
+        self.assertEqual(out['items'][0]['timestamp'], prompt['timestamp'])
+        self.assertEqual(out['items'][1]['text'], answer)
+        self.assertEqual(self.read('claude', path, 'search', '--query', 'fixture-hidden-value')['items'], [])
+        hit = self.read('claude', path, 'search', '--query', '尾部依据', '--max-chars', '20')['items'][0]
+        self.assertEqual(hit['text_chars'], len(answer))
+        self.assertTrue(hit['text'].endswith('尾部依据'))
+        from client_readers.common import PreflightError
+        damaged = self.write('damaged.jsonl', [self.queued_prompt(prompt='password="unclosed')])
+        with self.assertRaises(PreflightError):
+            self.read('claude', damaged, 'search', '--query', 'unrelated')
+
     def test_codex_typed_provenance_and_invalid_positional_data(self):
         def row(text, meta):
             return {'type': 'response_item', 'payload': {

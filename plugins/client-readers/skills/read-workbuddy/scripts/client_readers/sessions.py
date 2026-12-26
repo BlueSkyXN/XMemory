@@ -147,6 +147,9 @@ def json_record_kind(client, row):
                 return "body"
             return "unsupported"
     elif client in {"claude", "qodercn"}:
+        if client == 'claude' and typ == 'attachment':
+            from .clients.claude import attachment_kind
+            return attachment_kind(row)
         if client == 'claude' and typ == 'api-request-blob' and isinstance(row.get('message'), dict):
             return 'metadata'
         if row.get("isMeta") or typ in {"system", "progress", "thinking", "reasoning", "redacted_thinking"}:
@@ -232,6 +235,14 @@ def record_dialogue_time(item, stamp):
         item.update(dialogue_time_status='known', last_message_at=iso(stamp))
 
 
+def activity_times(client, row):
+    """插话的发言时间和投递时间都属于会话活动，问答仍只计发言时间。"""
+    if client == 'claude' and row.get('type') == 'attachment':
+        from .clients.claude import queued_timestamp
+        return row.get('timestamp'), queued_timestamp(row)
+    return (row.get('timestamp'),)
+
+
 def json_summary(client, path, warnings, *, dialogue_times=True):
     if client == "zcode":
         raise ReaderError("unsupported_source: ZCode 使用已核实的 SQLite 对话表")
@@ -246,6 +257,7 @@ def json_summary(client, path, warnings, *, dialogue_times=True):
     if not dialogue_times and client in ('claude', 'workbuddy'):
         result['_tool_groups'] = set()
     recognized, identities = False, set()
+    seen_prompts = set()
     parse_warnings = []
     counts = {"body": 0, "metadata": 0, "unsupported": 0}
     for offset, row in json_rows(path, parse_warnings):
@@ -292,9 +304,10 @@ def json_summary(client, path, warnings, *, dialogue_times=True):
             title = row.get("aiTitle") or row.get("customTitle") or row.get("title")
             if title:
                 result.update(title=title, title_origin=typ)
-        stamp = row.get("timestamp")
-        instant = epoch(stamp, None)
-        if instant is not None:
+        for stamp in activity_times(client, row):
+            instant = epoch(stamp, None)
+            if instant is None:
+                continue
             if result["created_basis"] != "native" and (
                     result["created_at"] is None or instant < epoch(result["created_at"])):
                 result.update(created_at=iso(stamp), created_basis="earliest_visible_record")
@@ -304,6 +317,10 @@ def json_summary(client, path, warnings, *, dialogue_times=True):
             # 与 read/search 共享可见事件的身份、来源及阶段判断，复用当前行，不重开文件。
             issues = []
             for e in json_events(result, issues, rows=((offset, row),)):
+                if '_prompt_key' in e:
+                    if e['_prompt_key'] in seen_prompts:
+                        continue
+                    seen_prompts.add(e['_prompt_key'])
                 if e['kind'] in ('message', 'user_command') and e['role'] in ('user', 'assistant') and e['text']:
                     record_dialogue_time(result, e['timestamp'])
             if issues:
@@ -525,12 +542,13 @@ def file_metadata(client, path, index, *, thread_metadata=False):
     return item
 
 
-def read_metadata_header(item, warnings, *, lookup_project=False):
+def read_metadata_header(item, warnings, *, lookup_project=False, until=None):
     """在有界文件头内组合原生身份、工作区和时间，允许元数据分多行保存。"""
     client, path = item['client'], Path(item['source'])
     item['metadata_scan'] = 'file_header'
     found_id = None
     use_tail = lookup_project and client in ('claude', 'qodercn', 'workbuddy')
+    check_cutoff = client == 'claude' and until is not None
     with closing(metadata_rows(path, warnings, project_tail=use_tail)) as rows:
         for region, row in rows:
             sid = native_session_id(client, row)
@@ -553,24 +571,31 @@ def read_metadata_header(item, warnings, *, lookup_project=False):
             project = json_project(client, row)
             if project:
                 item.update(project=project, projects=[project])
-            stamp = row.get('timestamp')
+            stamps = activity_times(client, row)
             basis = 'first_visible_record'
             if client == 'codex' and row.get('type') == 'session_meta' and isinstance(row.get('payload'), dict):
                 payload = row['payload']
-                stamp = payload.get('timestamp') or stamp
+                stamps = (payload.get('timestamp') or row.get('timestamp'),)
                 basis = 'native'
                 for key, field in (('thread_source', 'thread_source'), ('parent_session_id', 'parent_thread_id'),
                                    ('agent_path', 'agent_path')):
                     if isinstance(payload.get(field), str):
                         item[key] = payload[field]
-            if (item['created_at'] is None or basis == 'native') and epoch(stamp, None) is not None:
-                item.update(created_at=iso(stamp), created_basis=basis)
+            for stamp in stamps:
+                instant = epoch(stamp, None)
+                if instant is not None and (item['created_at'] is None or basis == 'native'
+                        or (client == 'claude' and instant < epoch(item['created_at']))):
+                    item.update(created_at=iso(stamp), created_basis=basis)
             if row.get('type') in ('ai-title', 'custom-title'):
                 title = row.get('aiTitle') or row.get('customTitle') or row.get('title')
                 if isinstance(title, str) and title:
                     item.update(title=title, title_origin=row['type'])
             if found_id and item['project'] and item['created_at'] is not None:
-                break
+                # 较早提交的插话可能排在较晚的投递记录之后。仅在即将排除时继续查有界文件头。
+                if not check_cutoff or epoch(item['created_at']) <= until:
+                    break
+    if check_cutoff and warnings and item['created_at'] and epoch(item['created_at']) > until:
+        item.update(created_at=None, created_basis=None)
     if not found_id:
         warnings.append(f'session_identity_unverified: {path}; 文件头未提供会话身份，可用 --catalog-metadata 核对')
 
@@ -650,7 +675,7 @@ def activity_files(client, paths, index, args, warnings, source_warnings, famili
             continue
         if needs_header:
             local = []
-            read_metadata_header(item, local, lookup_project=bool(args.project))
+            read_metadata_header(item, local, lookup_project=bool(args.project), until=args.until)
             if args.project and not item['projects']:
                 warnings.append(f'project_unknown: {path}; 未能核实工作区，可用 --catalog-metadata')
             if filename_only and not native_name and item['id_origin'] == 'filename':
@@ -1013,6 +1038,13 @@ def json_events(s, warnings, rows=None):
                 yield event(s, loc, "tool", p.get("output", ""), kind="tool_result",
                             native_id=p.get("id"), call_id=p.get("call_id"), stamp=o.get("timestamp"), native_session_id=native, project=context_project)
         elif s["client"] in {"claude", "qodercn"}:
+            if s['client'] == 'claude' and typ == 'attachment':
+                from .clients.claude import attachment_kind, queued_message
+                if attachment_kind(o) != 'body':
+                    continue
+                o = queued_message(o)
+                typ = o['type']
+                loc += '/attachment:queued_command/prompt'
             if typ not in {"user", "assistant"} or o.get("isMeta"):
                 continue
             m = o.get("message", {})
@@ -1027,11 +1059,25 @@ def json_events(s, warnings, rows=None):
                 continue
             from .clients.claude import message_content
             role, text_kind, content = message_content(o, typ, m.get("content"))
-            yield from blocks(s, content, loc,
-                              dict(role=role, native_id=m.get("id") or o.get("uuid"),
-                                   record_id=o.get("uuid"), parent_id=o.get("parentUuid"),
-                                   stamp=o.get("timestamp"), native_session_id=native, project=project), warnings, text_kind=text_kind,
-                              native_group=assistant_group(s["client"], o))
+            if s['client'] == 'claude' and typ == 'user' and 'origin' in o and text_kind != 'summary':
+                origin = o['origin']
+                kind = origin.get('kind') if isinstance(origin, dict) else None
+                if not isinstance(kind, str) or not kind.strip():
+                    warnings.append(f'unsupported_body: {s["source"]}#{loc}/origin; 无法确认消息来源')
+                    role, text_kind, content = 'context', 'system_message', m.get('content')
+            prompt_id = None
+            if s['client'] == 'claude' and role == 'user' and text_kind == 'message':
+                if not valid_id(o, 'source_uuid', f'{s["source"]}#{loc}', warnings):
+                    continue
+                prompt_id = o.get('source_uuid') or o.get('uuid')
+            base = dict(role=role, native_id=m.get("id") or o.get("uuid"), record_id=o.get("uuid"),
+                        parent_id=o.get("parentUuid"), stamp=o.get("timestamp"), native_session_id=native, project=project)
+            for item in blocks(s, content, loc, base, warnings, text_kind=text_kind,
+                               native_group=assistant_group(s["client"], o)):
+                # 同一条输入可能同时出现在普通消息和插话中。保留不同来源、不同块和正文更新。
+                if prompt_id and item['kind'] == 'message':
+                    item['_prompt_key'] = (prompt_id, item['record_ref'].partition('/block:')[2], _content_key(item['text']))
+                yield item
         elif s["client"] == "workbuddy":
             base = dict(native_id=o.get("id"), parent_id=o.get("parentId"), stamp=o.get("timestamp"), native_session_id=native, project=project)
             if typ == "message" and o.get("role") in ("user", "assistant"):
@@ -1286,13 +1332,15 @@ def render_event(item, seen, privacy, location):
     item['text'] = privacy.check(raw, location, tool_text if item['kind'] in TOOL_KINDS else redact)
     if item['text'] is None:
         return False
-    if item['record_id'] is None:
+    key = item.pop('_prompt_key', None)
+    if key is None and item['record_id'] is None:
         return True
-    block = item['record_ref'].partition('/block:')[2]
-    key = (item['record_id'], item['role'], item['kind'], item['call_id'], block,
-           hashlib.sha256(item['text'].encode()).digest())
-    if MEDIA_PLACEHOLDER in item['text']:
-        key += (_content_key(raw),)
+    if key is None:
+        block = item['record_ref'].partition('/block:')[2]
+        key = (item['record_id'], item['role'], item['kind'], item['call_id'], block,
+               hashlib.sha256(item['text'].encode()).digest())
+        if MEDIA_PLACEHOLDER in item['text']:
+            key += (_content_key(raw),)
     if key in seen:
         return False
     seen.add(key)
