@@ -1,6 +1,17 @@
 # 文档导航
 
-本分支版本为 XMemory 1.18.0，Client Readers 0.10.0。
+## 想看这次改了什么
+
+已发布的 [v1.18.0](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.18.0) 支持单会话提取和增量采集。本分支保留这两种用法，新增 `build`，把多端历史整理成一份可查阅、可续跑的独立加工库。插件清单仍为 XMemory 1.18.0、Client Readers 0.10.0。
+
+| 你想知道 | 从这里读 |
+|---|---|
+| 旧 P1/P2 和新 P1/P2/P3 各负责什么 | [新旧流程图与分工对照](pipeline-design.md#旧流程和新流程怎样分工) |
+| 一句“先别发”怎样改变旧结论，如何找回原话 | [从原生摘要到当前知识](pipeline-design.md#一次更正会改哪些文件) |
+| 怎样预览、只采集、指定模型、恢复中断 | [批量加工指南](../plugins/xmemory/skills/xmemory/references/build.md) |
+| 如何复测，早期草稿和修订版差在哪 | [四端样本与问题](../evals/three-stage/README.md) · [跨轮验证结果](validation.md#三道流水线的跨轮验证) |
+
+## 安装、日常使用与开发
 
 - [安装与首次使用](../plugins/xmemory/docs/install.md)
 - [使用指南](../plugins/xmemory/docs/usage.md)
@@ -8,9 +19,7 @@
 - [更正、恢复与遗忘](../plugins/xmemory/skills/xmemory/references/maintenance.md)
 - [原生记忆抽取与防回流](../plugins/xmemory/skills/xmemory/references/initialization.md)
 - [比较两次来源清单](../plugins/xmemory/skills/xmemory/references/changes.md)
-- [用三道流水线生成分层记忆库](../plugins/xmemory/skills/xmemory/references/build.md)
-- [三道流水线的设计说明](pipeline-design.md)
-- [四端样本、短更正与新会话召回评测](../evals/three-stage/README.md)
+- [正式库和独立加工库的分工](../plugins/xmemory/docs/design.md)
 - [独立提取和增量采集](../plugins/xmemory/skills/xmemory/references/collection.md)
 - [换机和合并](../plugins/xmemory/docs/usage.md#换机和合并)
 - [两份 XMemory 的合并评测](../evals/portable/README.md)

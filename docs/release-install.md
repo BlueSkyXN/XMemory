@@ -14,6 +14,8 @@ XMemory 1.18.0 包含三个记忆技能，随附 Client Readers 0.10.0。单独�
 
 要预览独立提取或增量采集，在 XMemory 的 `skills/` 目录运行 `python3 -B xmemory/scripts/xmemory.py p1 --help` 或 `python3 -B xmemory/scripts/xmemory.py collect --help`。用法见 `xmemory/references/collection.md`。完整市场包按相对位置找到配套读取器；独立安装可用 `--reader` 指向对应的 `read-<client>/scripts/read.py`。可移动的 `xmem` 目录由源码中的 `tools/build_standalone.py` 单独构建。
 
+需要批量生成独立加工库时，在同一目录运行 `python3 -B xmemory/scripts/xmemory.py build --help`。已发布的 v1.18.0 不包含这个命令。提供 `build` 的包内有 `xmemory/references/build.md`，说明怎样限定范围、预览费用相关的调用量和恢复中断。该命令自动发现读取器，不接受 `--reader`。独立安装时把选定的 `read-*` 目录与 `xmemory/` 放在同一技能目录下。默认只预览，`--run` 会写独立目录，未加 `--no-model` 时可能向模型发送材料并计费。
+
 原有默认范围的增量清单可以继续比较。需要核对 Codex 整合记忆时，为 `changes --client codex --kind overview` 单独建立基线。只有明确选择屏幕活动摘要时才使用 `--kind activity`。检查共享库时，`read --section "主题" --find "关键词" --include-notes` 可定位直接关联的笔记。
 
 换机时，若目标为空，可以复制整份 `~/.agents/memory/`。两边都有记忆时，把另一份库放在单独目录，告诉 Agent “只比较两份 XMemory 的差异”或“把指定项目的新决定合入当前库”。客户端数据库、会话和采集清单留在各自设备上。

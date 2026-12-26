@@ -1,6 +1,27 @@
 # XMemory
 
-XMemory 是由 Agent 执行的跨客户端长期记忆扩展层。优先从选定的原生记忆中抽取决定、依据和例外，换一个客户端也能直接接续。可通过 Client Readers 对照 SQLite 和文件，按同一线程合并 Codex V1、V2 的材料，保留各版独有的条件。也支持指定的会话、文件和明确反馈。本分支版本为 **1.18.0**；下载见 [Releases](https://github.com/BlueSkyXN/XMemory/releases)，验证范围见 [验证记录](docs/validation.md)。
+XMemory 把分散在不同客户端的决定、理由、更正和例外整理成 Markdown。换到另一个客户端后，先查当前做法，需要核对时再沿笔记找到原话。
+
+**日常使用**由三个 Skill 维护正式库。**批量整理历史**可以用 `build` 先生成一份独立加工库，检查结果后再指定要合入正式库的主题。
+
+```mermaid
+flowchart LR
+    A["P1 · 核对来源<br/>原话与出处"] --> B["P2 · 归纳主题<br/>写主题笔记"]
+    B --> C["P3 · 更新项目<br/>当前做法与导航"]
+    C -.->|另行确认| D["Agent 复核<br/>合入正式库"]
+    classDef evidence fill:#e7f0ff,stroke:#4776b9,color:#112e53
+    classDef topic fill:#f2ebff,stroke:#9166c3,color:#3e265f
+    classDef current fill:#dcf4ed,stroke:#31846c,color:#103d34
+    class A evidence
+    class B topic
+    class C current
+```
+
+[三道加工图解与新旧对照](docs/pipeline-design.md) · [使用指南](plugins/xmemory/docs/usage.md) · [运行与恢复](plugins/xmemory/skills/xmemory/references/build.md) · [验证记录](docs/validation.md#三道流水线的跨轮验证)
+
+本分支的清单版本仍为 1.18.0。已发布的 [v1.18.0](https://github.com/BlueSkyXN/XMemory/releases/tag/v1.18.0) 没有 `build`。从仓库根运行 `python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py --help`，可以查看手头这份源码支持的命令。
+
+## 日常维护正式记忆
 
 正式记忆固定在用户 home 下的 `~/.agents/memory/`。内容全部是 Markdown，基本使用不要求 Python、数据库或后台服务。
 
@@ -69,22 +90,18 @@ dist/xmem-cli/xmem collect --client codex --client claude --dry-run
 
 ## 用三道流水线批量加工
 
-积累了大量历史会话时，用 `build` 从 Codex、Claude Code、ZCode 和 Antigravity CLI 的对话与原生记忆生成一套分层记忆库。只用标准库，默认写到独立目录，正式库不受影响。
+1.18.0 已能用 `p1` 和 `collect` 提取候选，后续由一个 Agent 跨会话整理、判断新旧并写入正式库。新增的 `build` 把主题归纳和当前知识更新分开保存，长会话与未完成的主题可以续跑。它从 Codex、Claude Code、ZCode 和 Antigravity CLI 取材，默认输出到 `~/.local/share/xmemory/library/`。
 
-| 道 | 做什么 | 落库位置 |
-|---|---|---|
-| P1 | 采集、清洗、去重。短会话直接交给 P2，长会话可分段提取和续跑 | `sources/` |
-| P2 | 分开引用原生摘要和对话原件，按项目和主题归纳决定、更正与依据 | `notes/` |
-| P3 | 对照已有章节更新当前知识，保留人工内容，刷新总摘要和索引 | `MEMORY.md`、`memory_summary.md` |
+例如，旧摘要记录了“允许自动投递”，用户后来只补了一句“先别发”。P1 保留短更正，P2 把它和同一线程的旧摘要分别列为依据，P3 把原许可移入历史。下次查到的是“暂停发送，生成安排照旧”。具体哪些文件会变，见[更正示例](docs/pipeline-design.md#一次更正会改哪些文件)。
 
 ```bash
 xm=plugins/xmemory/skills/xmemory/scripts/xmemory.py
-python3 -B "$xm" build --project cedar --since 2026-12-01                   # 只读预览
-python3 -B "$xm" build --project cedar --since 2026-12-01 --no-model --run  # 只采集
-python3 -B "$xm" build --project cedar --since 2026-12-01 --run             # 用选定模型加工
+lib="$HOME/.local/share/xmemory/maple-review"
+python3 -B "$xm" build --library "$lib" --project Maple --since 2026-12-01
+python3 -B "$xm" build --library "$lib" --project Maple --since 2026-12-01 --no-model --run
 ```
 
-默认预览不写库。只需要对话时加 `--sessions-only`，排除原生记忆和已有摘要缓存。用模型运行前先确认材料范围和渠道，选中的内容可能发往外部并产生费用。模型可以是兼容接口或 `agy`、`claude` 的非交互模式。遇到调用上限可按原参数续跑。详见[运行与恢复](plugins/xmemory/skills/xmemory/references/build.md)、[分层设计](docs/pipeline-design.md)和[跨轮评测](evals/three-stage/README.md)。
+第一条只预览，第二条只把材料写到独立库的 `sources/`。只要对话时两条都加 `--sessions-only`。确认可发送的材料、模型渠道和费用后，去掉第二条中的 `--no-model` 再运行，生成 `notes/`、`MEMORY.md` 和 `memory_summary.md`。也可以先用[四端虚构样本](evals/three-stage/README.md)离线试跑。
 
 ## CLI 和 Skill 怎么配合
 
@@ -116,11 +133,11 @@ python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py status
 python3 -B plugins/xmemory/skills/xmemory/scripts/xmemory.py status --portable --summary
 ```
 
-固定根中的旧试验内容不自动迁移或覆盖；使用 1.8 前先明确既有文件的处置。多客户端顺序共用同一目录，本版不协调并发写入。
+若正式根已有旧试验内容，先确定保留位置和处置方式，XMemory 不自动迁移或覆盖。多个客户端共用正式库时，请按顺序写入。
 
 ## 开发
 
-[开发指南](docs/development.md) · [使用指南](plugins/xmemory/docs/usage.md) · [1.9 来源读取方案](docs/v1.9/README.md) · [历史文档导航](docs/README.md)
+[开发指南](docs/development.md) · [使用指南](plugins/xmemory/docs/usage.md) · [1.9 来源读取方案](docs/v1.9/README.md) · [文档导航](docs/README.md)
 
 开发工具使用 Python 3.11+，客户端运行的可选脚本兼容 Python 3.9+。
 
