@@ -8,12 +8,13 @@ import unittest
 from unittest import mock
 
 from tests import test_build as fixture
+from tests.test_build_distill import NoteBuildFixture
 from tests.test_xmemory_status import status
 
 Model = fixture.Model
 
 
-class KnowledgeTests(fixture.BuildFixture):
+class KnowledgeTests(NoteBuildFixture):
 
     def test_conflicting_permission_inside_a_single_claim_is_not_published(self):
         self.claude('a', ['之前允许投递日报，现在暂停发送。', '明白。'])
@@ -85,6 +86,269 @@ class KnowledgeTests(fixture.BuildFixture):
         self.assertIn('日报暂停。', final)
         self.assertNotRegex(final, '可自动投递|免审直发|照常投递|待处理')
 
+    def test_summary_cannot_reinstate_the_permission_just_retired(self):
+        self.permission_then_hold()
+        Model.override['summary'] = dict(overview='允许自动投递日报。')
+        failed = self.build(code=3)
+        self.assertEqual(failed['errors'], {'invalid_answer': 1})
+        self.assertEqual(failed['next_stage'], 'p3')
+        self.assertNotIn('允许自动投递日报', self.read('MEMORY.md').partition('### 已失效')[0])
+        self.assertNotIn('允许自动投递日报', self.read('memory_summary.md'))
+        self.assertIn('摘要待更新', self.read('memory_summary.md'))
+        Model.override['summary'] = dict(overview='项目进展。', focus=[
+            dict(text='允许自动投递日报。', projects=['P1'])])
+        self.assertEqual(self.build('--stage', 'p3', code=3)['calls'], {'p3': 2})
+        Model.override['summary'] = dict(overview='之前允许自动投递日报，现在暂停投递。')
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_separate_still_allowed_line_cannot_override_a_pause(self):
+        self.claude('a', ['暂停自动发送日报。', '收到。'])
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- 原许可仍然有效。 [N1]')
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- 不能推断原许可仍然有效。 [N1]')
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+
+    def test_unaffected_cannot_reinstate_a_named_permission_for_the_paused_report(self):
+        self.claude('a', ['允许发送日报和周报。', '好。', '暂停自动发送日报。', '收到。'])
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送日报。 [s1]\n- 周报的发送许可仍然有效。 [s1]')
+        self.build('--stage', 'p1', '--stage', 'p2')
+        for grant in ('日报的发送许可仍然有效', '日报发送许可仍然有效', '日报的投递授权依然有效',
+                      '日报的原许可仍然有效', '日报原有的发送许可仍然有效'):
+            with self.subTest(grant=grant):
+                Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- %s。 [N1]' % grant,
+                                                 unaffected=[dict(old=grant, reason='声称是另一项。')])
+                result = self.build('--stage', 'p3', code=3)
+                self.assertEqual(result['errors'], {'invalid_answer': 1})
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- 周报的发送许可仍然有效。 [N1]\n'
+                                         '- 不能推断日报的发送许可仍然有效。 [N1]',
+                                         unaffected=[dict(old='周报的发送许可仍然有效', reason='暂停的是日报。')])
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+        self.assertIn('周报的发送许可仍然有效', self.read())
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_original_permission_stays_with_its_report_when_rechecking_a_chapter(self):
+        self.claude('a', ['允许发送日报和周报。', '好。', '暂停自动发送日报。', '收到。'])
+        body = ('- 日报暂停发送。 [N1]\n- 周报的原许可仍然有效。 [N1]\n'
+                '- 不能推断日报的原许可仍然有效。 [N1]')
+        Model.override['distill'] = dict(title='投递', body=body.replace('[N1]', '[s1]'))
+        Model.override['compose'] = dict(body=body, unaffected=[dict(old='周报的原许可仍然有效', reason='只暂停日报。')])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+        original = self.read()
+        for claim in ('日报的原许可仍然有效', '日报原有的发送许可仍然有效'):
+            with self.subTest(claim=claim):
+                old = original.replace('周报的原许可仍然有效', claim)
+                self.write('MEMORY.md', old)
+                preview = self.build(run=False)
+                self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 1))
+                self.assertEqual(self.read(), old)
+
+    def test_reopen_a_cached_named_permission_conflict_without_rewriting_the_note(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]')
+        self.build()
+        note = self.library / self.note('cedar')[0]
+        original = note.stat().st_mtime_ns, note.read_bytes()
+        old = self.read().replace('- 日报暂停发送。 [N1]', '- 日报暂停发送。 [N1]\n'
+                                  '- 日报发送许可仍然有效。 [N1]\n手工备注：月末等确认。')
+        self.write('MEMORY.md', old)
+        Model.calls.clear()
+        preview = self.build(run=False)
+        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 1))
+        self.assertEqual(self.read(), old)
+        Model.override['compose']['body'] += '\n### 已失效\n- 2026-12-01：日报发送许可仍然有效 → 日报暂停发送 [N1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['compose', 'summary'])
+        self.assertEqual((note.stat().st_mtime_ns, note.read_bytes()), original)
+        self.assertIn('手工备注：月末等确认。', self.read())
+        self.assertNotIn('日报发送许可仍然有效', self.read().partition('### 已失效')[0])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_cached_conflicting_chapter_reopens_just_its_evidence_and_requires_retirement(self):
+        self.claude('a', ['允许自动发送日报。', '好。', '先别发。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 日报暂停发送。 [s1]')
+        Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]')
+        Model.override['summary'] = dict(overview='日报暂停发送。')
+        self.build()
+        # 复原 1.19.0 可能保存的冲突章节、生成行归属和匹配的摘要指纹。
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from knowledge import sections, summary_tokens
+            from library import Library, digest
+        prior = '- 日报暂停发送。 [N1]'
+        chapter = self.read().replace(prior, prior + '\n- 原许可仍然有效。 [N1]\n人工批注：月末仍需等确认。')
+        self.write('MEMORY.md', chapter)
+        entry = 'memory_summary.md'
+        self.write(entry, self.read(entry).replace('日报暂停发送。', '原许可仍然有效。'))
+        library = Library(self.library)
+        current, _ = sections(library)
+        library.overview['projects'] = summary_tokens(library, current, ['cedar'], {'cedar': '2026-12-01'})
+        lines = library.overview['lines']
+        lines[digest(['', '原许可仍然有效。'])] = lines.pop(digest(['', '日报暂停发送。']))
+        library.save()
+        Model.calls.clear()
+        before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.library.rglob('*') if p.is_file()}
+        preview = self.build(run=False)
+        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 1))
+        self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in before})
+        Model.override['compose']['unaffected'] = [dict(old='原许可仍然有效。', reason='保持原许可。')]
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        self.assertEqual(self.read(), chapter)
+        self.assertIn('待处理', self.read(entry))
+        self.assertNotIn('原许可仍然有效', self.read(entry))
+        Model.override['compose'] = dict(body=prior + '\n### 已失效\n- 2026-12-01：原许可仍然有效 → 日报暂停发送 [N1]')
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['compose', 'compose', 'compose', 'summary'])
+        self.assertIn('人工批注：月末仍需等确认', self.read())
+        self.assertNotIn('原许可仍然有效', self.read().partition('### 已失效')[0])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_known_project_prefix_does_not_hide_a_retired_permission(self):
+        self.permission_then_hold()
+        Model.override['summary'] = dict(overview='cedar：允许自动投递日报。')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview='项目摘要。', focus=[
+            dict(text='Cedar: 允许自动投递日报。', projects=['P1'])])
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        Model.override['summary']['focus'][0]['text'] = 'P1 cedar：允许自动投递日报。'
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        self.assertNotIn('允许自动投递日报', self.read('memory_summary.md'))
+        Model.override['summary'] = dict(overview='cedar：此前允许自动投递日报，现在暂停。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_the_hold_in_the_note_cannot_be_reassigned_in_the_chapter(self):
+        self.claude('a', ['允许自动发送日报和周报。', '好。', '暂停自动发送日报。', '收到。'])
+        Model.override['distill'] = dict(title='投递', body='- 暂停发送日报。 [s1]\n- 允许自动发送周报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停发送周报。 [N1]\n- 允许自动发送日报。 [N1]',
+                                         unaffected=[dict(old='允许自动发送日报。', reason='暂停的是周报。')])
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        for claim in ('暂停发送周报', '周报暂停发送'):
+            with self.subTest(claim=claim):
+                Model.override['compose'] = dict(body='- %s。 [N1]' % claim)
+                self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        Model.override['compose'] = dict(body='- 日报允许自动发送。 [N1]',
+                                         unaffected=[dict(old='日报允许自动发送。', reason='暂停的是周报。')])
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        Model.override['compose'] = dict(body='- 暂停发送日报。 [N1]\n- 允许自动发送周报。 [N1]',
+                                         unaffected=[dict(old='允许自动发送周报。', reason='暂停的是日报。')])
+        self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_overlapping_names_are_independent_in_either_source_order(self):
+        self.claude('a', ['周报和双周报是两份独立的报告。允许自动发送周报。', '好。'])
+        self.claude('b', ['暂停自动发送双周报。', '收到。'], start=60)
+        for order in (['s1', 's2'], ['s2', 's1']):
+            with self.subTest(order=order):
+                self.library = self.dir / order[0]
+                Model.override['group'] = dict(topics=[dict(title='投递', members=order)])
+                Model.override['distill'] = dict(title='投递', body='- 允许自动发送周报。 [%s]\n'
+                                                 '- 暂停自动发送双周报。 [%s]' % tuple(order))
+                Model.override['compose'] = dict(body='- 允许自动发送周报。 [N1]\n- 双周报暂停发送。 [N1]',
+                                                 unaffected=[dict(old='允许自动发送周报。', reason='只暂停了双周报。')])
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertIn('允许自动发送周报。', self.read())
+                self.assertIn('双周报暂停发送。', self.read())
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_one_note_cannot_move_a_hold_or_restoration_to_an_overlapping_name(self):
+        self.claude('a', ['暂停自动发送双周报。', '好。'])
+        Model.override['distill'] = dict(title='投递', body='- 双周报暂停发送。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        self.claude('b', ['现在恢复自动发送双周报。', '好。'], start=60)
+        Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送双周报。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送双周报。 [S1]')
+        Model.override['compose'] = dict(body='- 周报已恢复自动发送。 [N1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 双周报已恢复自动发送。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_rephrasing_a_restoration_as_permission_cannot_change_its_target(self):
+        self.claude('a', ['暂停自动发送周报。', '好。', '现在恢复自动发送周报。', '明白。'])
+        for wording in ('已恢复', '允许'):
+            with self.subTest(wording=wording):
+                self.library = self.dir / wording
+                Model.override['distill'] = dict(title='投递', body='- %s自动发送周报。 [s1]\n'
+                                                 '### 经过\n- 暂停自动发送周报。 [s1]' % wording)
+                self.build('--stage', 'p1', '--stage', 'p2')
+                for claim in ('已恢复自动发送双周报', '允许自动发送双周报'):
+                    Model.override['compose'] = dict(body='- %s。 [N1]' % claim)
+                    self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+                    self.assertFalse((self.library / 'MEMORY.md').exists())
+                Model.override['compose'] = dict(body='- 允许自动发送周报。 [N1]')
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_cached_restoration_must_still_match_the_note(self):
+        self.claude('a', ['暂停自动发送周报。', '好。', '现在恢复自动发送周报。', '明白。'])
+        Model.override['distill'] = dict(title='投递', body='- 周报已恢复自动发送。 [s1]\n'
+                                         '### 经过\n- 暂停自动发送周报。 [s1]')
+        Model.override['compose'] = dict(body='- 已恢复自动发送周报。 [N1]')
+        self.build()
+        note = self.library / self.note('cedar')[0]
+        original = note.read_bytes(), note.stat().st_mtime_ns
+        old = self.read().replace('已恢复自动发送周报。 [N1]', '已恢复自动发送双周报。 [N1]\n人工批注：保留底稿。')
+        self.write('MEMORY.md', old)
+        Model.calls.clear()
+        preview = self.build(run=False)
+        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 1))
+        self.assertEqual(self.read(), old)
+        self.assertFalse(Model.calls)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['compose']['body'] += '\n### 已失效\n- 2026-12-01：已恢复自动发送双周报 → 已恢复自动发送周报 [N1]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual((note.read_bytes(), note.stat().st_mtime_ns), original)
+        self.assertIn('人工批注：保留底稿。', self.read())
+        self.assertNotIn('已恢复自动发送双周报', self.read().partition('### 已失效')[0])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_only_the_owned_stale_summary_is_reopened_after_an_upgrade(self):
+        self.permission_then_hold()
+        self.build()
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from library import digest
+        entry = 'memory_summary.md'
+        previous, stale = '日报暂停。', '允许自动投递日报。'
+        # 模拟旧版的单项目生成行。人工补记保留，不参与归属和自动更替。
+        data = self.manifest()
+        lines = data['overview']['lines']
+        lines[digest(['', stale])] = lines.pop(digest(['', previous]))
+        self.write('sources/manifest.json', json.dumps(data))
+        old = self.read(entry).replace(previous, stale) + '\n人工记录：发件时间待核实。\n'
+        self.write(entry, old)
+        Model.calls.clear()
+        preview = self.build('--stage', 'p3', run=False)
+        self.assertEqual((preview['next_stage'], preview['forecast']['p3_projects']), ('p3', 1))
+        self.assertEqual(self.read(entry), old)
+        Model.override['summary'] = dict(overview=stale)
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        self.assertNotIn(stale, self.read(entry))
+        self.assertIn('待处理', self.read(entry))
+        Model.override['summary'] = dict(overview=previous)
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertEqual(self.stages(), ['summary'] * 3)
+        self.assertIn('人工记录：发件时间待核实。', self.read(entry))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_summary_can_name_the_same_permission_after_an_explicit_reinstatement(self):
+        self.permission_then_hold()
+        self.build()
+        self.claude('c', ['现在恢复，允许自动投递日报。', '好的。'], start=120)
+        Model.override['compose'] = dict(body='- 允许自动投递日报。 [N1]\n### 已失效\n'
+                                        '- 2026-12-03：暂停投递日报 → 允许自动投递日报 [N1]')
+        Model.override['summary'] = dict(overview='允许自动投递日报。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertIn('允许自动投递日报。', self.read('memory_summary.md'))
+        self.assertEqual(self.build()['calls'], {})
+
     def test_scope_blocks_a_new_note_without_repeating_the_old_claim(self):
         self.permission_then_hold()
         old = self.read()
@@ -128,8 +392,11 @@ class KnowledgeTests(fixture.BuildFixture):
 
     def test_first_composition_must_resolve_conflicting_permission_and_hold(self):
         self.claude('a', ['允许自动投递日报。', '好。', '暂停投递日报。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停投递日报。 [s1]\n### 经过\n- 此前允许自动投递。 [s1]')
         Model.override['compose'] = dict(body='- 允许自动投递日报。 [N1]\n- 暂停投递日报。 [N1]')
-        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        result = self.build(code=3)
+        self.assertEqual(result['errors'], {'invalid_answer': 1})
+        self.assertEqual(result['retries'], {'p3': 1})
         self.assertFalse((self.library / 'MEMORY.md').exists())
 
     def test_first_composition_cannot_publish_only_the_permission_from_history(self):

@@ -93,6 +93,7 @@ class ExtractTests(fixture.BuildFixture):
         fixture.Model.override['extract'] = dict(sessions=[dict(id='s1', title='日报', events=[
             dict(type='decision', text='用户确认发送。', refs=['m1']),
             dict(type='correction', text='用户暂停发送，次日改为只生成。', refs=['m3', 'm5'], timestamp='1999-12-31')])])
+        fixture.Model.override['distill'] = dict(title='日报', body='- 暂停发送，次日改为只生成。 [s1]')
         self.build('--stage', 'p1', '--stage', 'p2')
         prompts = {stage: text for stage, text, _ in fixture.Model.calls}
         for ref, stamp in [('m1', '2026-12-01T09:00:00Z'), ('m3', '2026-12-01T09:02:00Z'), ('m5', '2026-12-02T09:04:00Z')]:
