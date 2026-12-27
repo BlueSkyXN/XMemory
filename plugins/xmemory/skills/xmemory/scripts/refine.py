@@ -569,7 +569,8 @@ def materials(library, projects):
     result = defaultdict(list)
     display = {key: state['name'] for key, state in library.projects.items()}
     reviewed = {}
-    previous_holds = defaultdict(dict)
+    rechecks = {}
+    candidates = {}
 
     def already_recorded(project, key, checks):
         # 旧版完成记录没有当前校验版本，按项目核对是否已经写明撤回。
@@ -612,22 +613,32 @@ def materials(library, projects):
         # 分组和草稿仍按实际输入续跑，完成记录另标校验版本。只回查旧版已完成的材料。
         token = digest(['withdrawal-v6', plan_token]) if checks else original
         saved = library.packs.get(key)
-        if saved == token:
-            if not checks:
-                return
-        elif saved and (saved in (original, plan_token)
-                        or checks and any(saved == digest(['withdrawal-v%d' % version, plan_token]) for version in (2, 3, 4, 5))
-                        or legacy and saved == digest([header, *legacy()])):
-            if not checks or already_recorded(project, key, checks):
-                return
+        # 旧笔记即使没有暂停，也可能声称恢复了某项投递。先按本轮允许的引用核对，
+        # 只将无依据的声明交回原主题，不改变普通材料的复用指纹。
+        if project not in rechecks:
+            rechecks[project] = list(restoration_rechecks(library, project))
+            candidates[project] = {m: None for _, cited, affected, _ in rechecks[project] for m in (*cited, *affected)}
+        needed = set()
+        if candidates[project]:
+            markers = {source_id(key), *checks}
+            if dialogue:
+                markers.add(source_id(dialogue['key']))
+            needed = markers & candidates[project].keys()
+        reusable = saved == token
+        if not reusable and saved and (saved in (original, plan_token)
+                                       or checks and any(saved == digest(['withdrawal-v%d' % version, plan_token]) for version in (2, 3, 4, 5))
+                                       or legacy and saved == digest([header, *legacy()])):
+            reusable = not checks or already_recorded(project, key, checks)
+        if reusable and not needed:
+            return
         item = dict(key=key, token=token, date=str(entry.get('started') or entry.get('updated') or ''),
                     entry=entry, text=text, kind=kind, dialogue=dialogue)
         if checks:
             item['plan_token'] = plan_token
             (dialogue or item)['withdrawals'] = checks
-            if saved:
-                previous_holds[project].update(dict.fromkeys(checks, item))
-        if saved != token:
+        for marker in needed:
+            candidates[project][marker] = item
+        if not reusable:
             result[project].append(item)
 
     for name, entry in library.sessions.items():
@@ -664,38 +675,42 @@ def materials(library, projects):
                 legacy = lambda: (text, prefix + '\n'.join(message_line(row, legacy=True) for row in rows))
                 entry = dict(entry, title=talk['title'])
         add('n', name, entry, text, dialogue, legacy, rows if dialogue else ())
-    for project, holds in previous_holds.items():
-        recheck_restorations(library, project, holds, result)
+    for project, requests in rechecks.items():
+        if not requests:
+            continue
+        pending = {item['key'] for item in result.get(project, ())}
+        items = candidates[project]
+        for path, cited, affected, reason in requests:
+            # 优先使用本轮已经变化的材料。卡片未变时沿用原暂停的断点；没有暂停时，
+            # 直接用错误恢复行所引的材料复核，不制造一条暂停。
+            item = next((items[m] for m in cited if items[m] and items[m]['key'] in pending), None)
+            if not item:
+                item = next((items[m] for m in (*affected, *cited) if items[m]), None)
+            if not item:
+                continue
+            if item['key'] not in pending:
+                result[project].append(item)
+                pending.add(item['key'])
+            item.setdefault('recheck', {})[path] = reason
     for items in result.values():
         items.sort(key=lambda m: (m['date'], m['key']))
     return result
 
 
-def recheck_restorations(library, project, holds, result):
-    """另一份对话曾解除暂停。它的原话变了，即使提取卡片没变，也要重新核对原笔记。"""
-    pending = {source_id((item.get('dialogue') or item)['key']): item for item in result.get(project, ())}
+def restoration_rechecks(library, project):
+    """按来源标记需要修订的生成笔记。先检查范围，不能从被排除的原件补证。"""
     state = library.projects.get(project.casefold(), {})
     for path, saved in state.get('notes', {}).items():
         text = library.text(path)
-        if not HOLD.search(text) or digest(text) != saved:
+        if ('恢复' not in text and not HOLD.search(text)) or digest(text) != saved:
             continue
         body, sources = split_note(text)
         if not any(permission_clauses(body)) or not library.note_allowed(path, project, text):
             continue
         review = withdrawal_refs(library, text)
-        # 同一笔记可能还保留着另一份报告的暂停；它不能证明被修订的恢复仍然成立。
-        affected = review.unresolved or (review.confirmed if review.unsupported else {})
-        original = next((holds[key] for key in affected if key in holds), None)
-        if original is None:
-            continue
-        # 优先用已在本轮的修订材料。卡片相同时，从原暂停接续，恢复原话由旧笔记的引用补回。
-        cited = (sources[ref][0] for ref in review.unsupported or sources)
-        item = next((pending[marker] for marker in cited if marker in pending), original)
-        marker = source_id((item.get('dialogue') or item)['key'])
-        if marker not in pending:
-            pending[marker] = item
-            result[project].append(item)
-        item.setdefault('recheck', {})[path] = digest(review.reminders())
+        if review.unsupported or review.unresolved:
+            cited = [sources[ref][0] for ref in review.unsupported or sources]
+            yield path, cited, tuple(review.unresolved or review.confirmed), digest(review.reminders())
 
 
 def pending_material(library, item):
@@ -1179,7 +1194,7 @@ def distill(library, calls, options, report, projects):
         project, items, old, topic, required = job
         original = unchanged_note(library, topic['note'], old) if topic['note'] else ''
         # 保留尚未解除的暂停。历史暂停所依赖的恢复失去依据后，也要重新核对。
-        previous = withdrawal_refs(library, original) if original and HOLD.search(original) else None
+        previous = withdrawal_refs(library, original) if original else None
         verified = {**previous.confirmed, **previous.unresolved} if previous else {}
         inherited = {key: evidence for key, evidence in verified.items() if evidence}
         reminders = pending_quotes(library, items, topic, inherited)
@@ -1199,10 +1214,12 @@ def distill(library, calls, options, report, projects):
             # 此时还有本段原话可供重试。含遗漏的草稿一旦前移断点，续跑只能看到后面的材料。
             final = note or topic.get('draft')
             confirmed, claims = {}, set()
-            if not final and previous and (previous.unresolved or previous.unsupported):
+            if not final and previous and previous.unsupported:
+                raise Failure('invalid_answer', '旧笔记的恢复声明缺少依据，请按本轮原话修订，不能跳过')
+            if not final and previous and previous.unresolved:
                 raise missing_withdrawal()
-            # 有据可查的恢复仍可保留，已经解除的暂停无需写回当前部分。
-            if final and (seen or verified):
+            # 恢复声明本身需要依据，即使本轮没有选中暂停记录。没有暂停时不要求补写历史。
+            if final:
                 review = withdrawal_refs(library, final['text'], seen - required)
                 if review.unsupported:
                     raise Failure('invalid_answer', '请在每条投递恢复说明中引用用户明确恢复同一事项的对话编号')

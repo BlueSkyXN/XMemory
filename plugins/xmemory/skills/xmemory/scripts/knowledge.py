@@ -104,12 +104,14 @@ def restored_names(text):
     return restoration_claims((stated_target(part), part) for part in permission_clauses(text))
 
 
-def joint_conflicts(body, library, paths):
-    """合引不推断各自的归属，但恢复范围不能超出这一行所引笔记的并集。"""
+def restoration_conflicts(body, library, paths):
+    """逐行核对点名的恢复。合引取本行笔记的并集，没有许可依据也不能新增恢复。"""
     permitted = {}
     for line in body.partition(ARCHIVE)[0].splitlines():
+        if '恢复' not in line:
+            continue
         refs = note_refs(line)
-        if len(refs) < 2 or not refs <= paths.keys():
+        if not refs or not refs <= paths.keys():
             continue
         names = restored_names(claim(line))
         if not names:
@@ -118,7 +120,7 @@ def joint_conflicts(body, library, paths):
             note = current_note(split_note(library.text(paths[ref]))[0])
             permitted[ref] = delivery_targets(note)[1]
         known = set().union(*(permitted[ref] for ref in refs))
-        if known and names - known:
+        if names - known:
             yield from sorted(refs)
 
 
@@ -314,7 +316,7 @@ def prepare(library, options, report, *, preview, upstream=None):
                         if ((ref in conflicts and any(held_clauses(note)))
                                 or (ref in cited and changed_target(cited[ref], delivery_targets(note)))):
                             recheck.append(path)
-            recheck.extend(paths[ref] for ref in joint_conflicts(old, library, paths))
+            recheck.extend(paths[ref] for ref in restoration_conflicts(old, library, paths))
         except Failure as exc:
             record_failure(report, 'p3', exc)
             dates.pop(key, None)
@@ -442,7 +444,7 @@ def compose(library, calls, options, report, *, upstream=None):
         def validate(got):
             updated = update_body(body, got.get('body'), set(notes), periods, report)
             check_permissions(body, updated, notes, got.get('unaffected'))
-            if any(joint_conflicts(updated, library, eligible[key])):
+            if any(restoration_conflicts(updated, library, eligible[key])):
                 raise Failure('invalid_answer', '恢复的投递对象超出本行所引笔记的许可范围')
             return updated, group, safe(got.get('hook'), 80).replace('\n', ' '), words(got.get('keywords'))
         return calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
@@ -577,7 +579,7 @@ def summary_conflicts(text, refs, checks, titles):
             if DELIVERY_QUESTION.search(sentence):
                 continue
             claims = set(asserted_permissions(sentence))
-            if paused & claims or (permitted and claims and restored_names(sentence) - permitted):
+            if paused & claims or (claims and (permitted or not shared) and restored_names(sentence) - permitted):
                 yield ref
                 break
 
@@ -589,7 +591,7 @@ def summary_state(library, checks, titles):
         return {}, {}
     saved = saved_overview(library, entry)
     stale = defaultdict(set)
-    if any(revoked or paused or permitted for _, revoked, paused, permitted in checks.values()):
+    if '恢复' in entry or any(revoked or paused for _, revoked, paused, _ in checks.values()):
         heading = ''
         for line in entry.splitlines():
             if line.startswith('## '):

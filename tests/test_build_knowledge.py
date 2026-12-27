@@ -508,6 +508,22 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def test_no_pause_or_grant_does_not_let_a_later_stage_invent_a_restoration(self):
+        self.claude('a', ['附件改为两页。', '收到。'], start=60)
+        args = ('--since', '2026-12-02')
+        fact, invented = '附件改为两页。', '已恢复自动发送月报。'
+        Model.override['distill'] = dict(title='附件', body='- %s [s1]' % fact)
+        Model.override['compose'] = dict(body='- %s [N1]' % invented)
+        self.assertEqual(self.build(*args, code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- %s [N1]' % fact)
+        Model.override['summary'] = dict(overview=invented)
+        self.assertEqual(self.build(*args, code=3)['next_stage'], 'p3')
+        self.assertIn(fact, self.read())
+        Model.override['summary'] = dict(overview=fact)
+        self.assertEqual(self.build(*args)['calls'], {'p3': 1})
+        self.assertEqual(self.build(*args)['calls'], {})
+
     def test_summary_cannot_extend_a_named_restoration_beyond_the_chapter(self):
         self.claude('a', ['暂停自动发送月报。', '好。', '现在恢复自动发送月报。', '收到。'])
         active = '已恢复自动发送月报。'

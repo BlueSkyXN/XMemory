@@ -593,6 +593,100 @@ class DistillTests(NoteBuildFixture):
         self.build('--stage', 'p1', '--stage', 'p2')
         self.assertEqual(self.build('--stage', 'p2')['calls'], {})
 
+    def test_restore_only_window_checks_each_claim_without_importing_the_pause(self):
+        self.claude('old', ['暂停自动发送月报。窗口外的说明。现在恢复自动发送之前月报。', '好。'])
+        args = ('--since', '2026-12-02')
+        for name in ('之前月报', '《青栎之前》'):
+            with self.subTest(name=name):
+                self.library = self.dir / name
+                Model.calls.clear()
+                self.claude('new', ['“月报”和“%s”是两份报告。现在明确恢复自动发送月报。' % name, '好。'], start=60)
+                current, extra = '已恢复自动发送月报。', '已恢复自动发送%s。' % name
+                Model.override['distill'] = dict(title='投递', body='- %s%s [s1]' % (current, extra))
+                result = self.build(*args, code=3)
+                self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+                self.assertFalse(self.manifest()['packs'])
+                self.assertFalse(list(self.library.rglob('*.md')))
+                self.assertEqual(self.build(*args, run=False)['next_stage'], 'p2')
+                Model.override['distill']['body'] = '- %s [s1]' % current
+                Model.override['compose'] = dict(body='- %s [N1]' % current)
+                Model.override['summary'] = dict(overview=current)
+                self.assertEqual(self.build(*args)['coverage'], 'complete')
+                self.assertEqual(self.build(*args)['calls'], {})
+                self.assertFalse((self.library / 'sources/sessions/claude/old.jsonl').exists())
+                for _, user, _ in Model.calls:
+                    self.assertNotIn('窗口外的说明', user)
+                for path in self.library.rglob('*.md'):
+                    text = path.read_text(encoding='utf-8')
+                    self.assertNotIn(extra, text)
+                    self.assertNotIn('暂停', text)
+
+    def test_a_named_restoration_needs_a_user_decision_even_without_a_prior_hold(self):
+        current = '已恢复自动发送月报。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s1]' % current)
+        for question in ('现在恢复自动发送月报吗？', '附件改为两页。', '恢复自动发送月报须等确认。'):
+            with self.subTest(question=question):
+                self.claude('a', [question, '现在恢复自动发送月报。'])
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.claude('a', ['现在恢复自动发送月报。现在明确恢复自动发送《青栎之前》。', '收到。'])
+        both = current + '已恢复自动发送《青栎之前》。'
+        Model.override['distill']['body'] = '- %s [s1]' % both
+        Model.override['compose'] = dict(body='- %s [N1]' % both)
+        Model.override['summary'] = dict(overview=both)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_restore_cannot_borrow_an_earlier_decision_from_the_same_library(self):
+        self.claude('old', ['现在明确恢复自动发送月报。窗口外标记。', '好。'])
+        self.claude('new', ['附件改为两页。', '收到。'], start=60)
+        self.build('--no-model')
+        old = self.library / 'sources/sessions/claude/old.jsonl'
+        before = old.read_bytes(), old.stat().st_mtime_ns
+        Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送月报。 [s1]')
+        args = ('--since', '2026-12-02', '--stage', 'p2')
+        self.assertEqual(self.build(*args, code=3)['next_stage'], 'p2')
+        self.assertEqual(self.build(*args, run=False)['next_stage'], 'p2')
+        self.assertTrue(all('窗口外标记' not in prompt for _, prompt, _ in Model.calls))
+        self.assertEqual((old.read_bytes(), old.stat().st_mtime_ns), before)
+
+    def test_restore_only_cache_rechecks_the_generated_note_not_every_source(self):
+        self.claude('a', ['现在恢复自动发送月报。', '收到。'], start=60)
+        self.claude('b', ['附件按部门排序。', '好。'], start=65)
+        args = ('--since', '2026-12-02')
+        current, extra = '已恢复自动发送月报。', '已恢复自动发送之前月报。'
+        Model.override['group'] = dict(topics=[dict(title='投递', members=['s1']), dict(title='附件', members=['s2'])])
+        Model.override['distill'] = lambda user: dict(title='投递', body='- %s [s1]' % current) if '月报' in user else dict(
+            title='附件', body='- 附件按部门排序。 [s1]')
+        self.build(*args, '--stage', 'p1', '--stage', 'p2', '--workers', 1)
+        self.assertEqual(self.build(*args, '--stage', 'p2')['calls'], {})
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+        data = self.manifest()
+        notes = data['projects']['cedar']['notes']
+        path, other = sorted(notes, key=lambda p: '附件' in p)
+        note, stable = self.library / path, self.library / other
+        stale = note.read_text(encoding='utf-8').replace(current, current + extra)
+        note.write_text(stale, encoding='utf-8')
+        notes[path] = digest(stale)
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+        before = stable.read_bytes(), stable.stat().st_mtime_ns
+        Model.calls.clear()
+        self.assertEqual(self.build(*args, run=False)['next_stage'], 'p2')
+        self.assertFalse(Model.calls)
+        self.assertEqual(note.read_text(encoding='utf-8'), stale)
+        Model.override['group'] = dict(topics=[dict(title='投递', note='k1', members=['s1'])])
+        Model.override['distill'] = dict(skip='没有新材料')
+        self.assertEqual(self.build(*args, '--stage', 'p2', code=3)['next_stage'], 'p2')
+        self.assertEqual(note.read_text(encoding='utf-8'), stale)
+        Model.calls.clear()
+        Model.override['distill'] = dict(title='投递', body='- %s [s1]' % current)
+        self.assertEqual(self.build(*args, '--stage', 'p2')['next_stage'], 'p3')
+        self.assertEqual(self.stages(), ['distill'])
+        self.assertNotIn('附件按部门排序', Model.calls[-1][1])
+        self.assertNotIn(extra, note.read_text(encoding='utf-8'))
+        self.assertEqual((stable.read_bytes(), stable.stat().st_mtime_ns), before)
+        self.assertEqual(self.build(*args, '--stage', 'p2')['calls'], {})
+
     def test_time_words_in_a_name_do_not_hide_an_unsupported_restoration(self):
         for name in ('之前月报', '此前月报', '《青栎之前》', '青栎之前'):
             with self.subTest(name=name):
