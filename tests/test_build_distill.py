@@ -593,6 +593,89 @@ class DistillTests(NoteBuildFixture):
         self.build('--stage', 'p1', '--stage', 'p2')
         self.assertEqual(self.build('--stage', 'p2')['calls'], {})
 
+    def test_time_words_in_a_name_do_not_hide_an_unsupported_restoration(self):
+        for name in ('之前月报', '此前月报', '《青栎之前》', '青栎之前'):
+            with self.subTest(name=name):
+                self.library = self.dir / name
+                self.claude('a', ['文件名“月报”和“%s”是两份独立的报告。暂停自动发送月报。' % name, '好。',
+                                  '现在明确恢复自动发送月报。', '收到。'])
+                valid = '已恢复自动发送月报。'
+                extra = '已恢复自动发送%s。' % name
+                history = '\n### 经过\n- 月报此前暂停发送。 [s1]'
+                for text in (valid + extra, name + '已恢复自动发送。' + valid):
+                    Model.override['distill'] = dict(title='投递', body='- %s [s1]' % text + history)
+                    result = self.build(code=3)
+                    self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+                    self.assertFalse((self.library / 'MEMORY.md').exists())
+                Model.override['distill']['body'] = '- %s [s1]' % valid + history
+                Model.override['compose'] = dict(body='- %s [N1]' % valid)
+                Model.override['summary'] = dict(overview=valid)
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_literal_report_names_can_be_restored_with_their_own_evidence(self):
+        for name in ('之前月报', '此前月报', '《青栎之前》', '青栎之前'):
+            with self.subTest(name=name):
+                self.library = self.dir / name
+                self.claude('a', ['暂停自动发送%s。' % name, '好。'])
+                self.claude('b', ['现在明确恢复自动发送%s。' % name, '收到。'], start=60)
+                claim = '已恢复自动发送%s。' % name
+                history = '\n### 经过\n- 暂停自动发送%s。 [s1]' % name
+                Model.override['distill'] = dict(title='投递', body='- %s [s1]\n- 另见回复。 [s2]' % claim + history)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                Model.override['distill']['body'] = '- %s [s2]' % claim + history
+                Model.override['compose'] = dict(body='- %s [N1]' % claim)
+                Model.override['summary'] = dict(overview=claim)
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertIn(claim, (self.library / 'memory_summary.md').read_text(encoding='utf-8'))
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_cached_restore_with_an_extra_title_reopens_only_the_bad_note(self):
+        self.claude('a', ['暂停自动发送月报。', '好。', '现在明确恢复自动发送月报。', '收到。'])
+        current, extra = '已恢复自动发送月报。', '已恢复自动发送之前月报。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s1]\n### 经过\n- 月报此前暂停发送。 [s1]' % current)
+        self.build('--stage', 'p1', '--stage', 'p2')
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+        data = self.manifest()
+        notes = data['projects']['cedar']['notes']
+        path, = notes
+        note = self.library / path
+        stale = note.read_text(encoding='utf-8').replace(current, current + extra)
+        note.write_text(stale, encoding='utf-8')
+        notes[path] = digest(stale)
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+        self.assertEqual(self.build(run=False)['next_stage'], 'p2')
+        self.assertEqual(note.read_text(encoding='utf-8'), stale)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertNotIn(extra, note.read_text(encoding='utf-8'))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_name_clarifies_the_object_but_does_not_grant_permission(self):
+        for name in ('之前月报', '《青栎以后》', '之前需求月报'):
+            with self.subTest(name=name):
+                self.library = self.dir / name
+                self.claude('a', ['“月报”和“%s”是不同报告。暂停自动发送月报。' % name, '好。'])
+                both = '已恢复自动发送月报。已恢复自动发送%s。' % name
+                Model.override['distill'] = dict(title='投递', body='- %s [s2]\n### 经过\n- 月报此前暂停发送。 [s1]' % both)
+                Model.override['compose'] = dict(body='- %s [N1]' % both)
+                Model.override['summary'] = dict(overview=both)
+                for suffix in ('', '恢复自动发送%s之前须等确认。' % name, '现在恢复自动发送%s吗？' % name):
+                    self.claude('b', ['现在恢复自动发送月报。' + suffix, '好。'], start=60)
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.claude('b', ['现在恢复自动发送月报。现在恢复自动发送%s。' % name, '好。'], start=60)
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_an_explicit_title_in_history_wins_over_a_possible_time_word(self):
+        for name in ('之前月报', '此前月报', '月报之前'):
+            with self.subTest(name=name):
+                self.claude('a', ['文件名“月报”和“%s”是两份独立的报告。暂停自动发送月报。' % name,
+                                  '好。', '现在恢复自动发送月报。', '收到。'])
+                Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送月报。 [s1]\n'
+                                                 '### 经过\n- %s暂停发送。 [s1]' % name)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+
     def test_one_matching_restoration_cannot_back_a_second_object_on_the_same_line(self):
         self.claude('a', ['暂停自动发送周报。', '好。', '现在恢复自动发送周报。', '收到。'])
         Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送周报。已恢复自动发送双周报。 [s1]\n'

@@ -7,7 +7,8 @@ from library import digest
 from model import MARK
 from refine import (DELIVERY_QUESTION, HOLD, REF, SAFE, STATE_RULE, asserted_permissions, check_current_state,
                     conflicting_refs, day, grants_permission, held_clauses, markdown, note_refs, parallel,
-                    permission_clauses, record_failure, resolve, safe, split_note, stated_target, valid_day, words)
+                    permission_clauses, record_failure, resolve, restoration_claims, safe, split_note, stated_target,
+                    valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -97,6 +98,28 @@ def cited_targets(body):
 def changed_target(stated, source):
     # 只有笔记和章节都对同一种动作点名了对象，才能判定写错。
     return any(known and names - known for names, known in zip(stated, source))
+
+
+def restored_names(text):
+    return restoration_claims((stated_target(part), part) for part in permission_clauses(text))
+
+
+def joint_conflicts(body, library, paths):
+    """合引不推断各自的归属，但恢复范围不能超出这一行所引笔记的并集。"""
+    permitted = {}
+    for line in body.partition(ARCHIVE)[0].splitlines():
+        refs = note_refs(line)
+        if len(refs) < 2 or not refs <= paths.keys():
+            continue
+        names = restored_names(claim(line))
+        if not names:
+            continue
+        for ref in refs - permitted.keys():
+            note = current_note(split_note(library.text(paths[ref]))[0])
+            permitted[ref] = delivery_targets(note)[1]
+        known = set().union(*(permitted[ref] for ref in refs))
+        if known and names - known:
+            yield from sorted(refs)
 
 
 def check_permissions(before, updated, notes, unaffected):
@@ -291,6 +314,7 @@ def prepare(library, options, report, *, preview, upstream=None):
                         if ((ref in conflicts and any(held_clauses(note)))
                                 or (ref in cited and changed_target(cited[ref], delivery_targets(note)))):
                             recheck.append(path)
+            recheck.extend(paths[ref] for ref in joint_conflicts(old, library, paths))
         except Failure as exc:
             record_failure(report, 'p3', exc)
             dates.pop(key, None)
@@ -418,6 +442,8 @@ def compose(library, calls, options, report, *, upstream=None):
         def validate(got):
             updated = update_body(body, got.get('body'), set(notes), periods, report)
             check_permissions(body, updated, notes, got.get('unaffected'))
+            if any(joint_conflicts(updated, library, eligible[key])):
+                raise Failure('invalid_answer', '恢复的投递对象超出本行所引笔记的许可范围')
             return updated, group, safe(got.get('hook'), 80).replace('\n', ' '), words(got.get('keywords'))
         return calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
 
@@ -510,7 +536,8 @@ def summary_restrictions(body):
             old = match[1].rstrip('。；;')
             if grants_permission(old) and old not in current:
                 revoked.add(old)
-    return revoked, paused
+    permitted = delivery_targets('\n'.join(current))[1]
+    return revoked, paused, permitted
 
 
 def summary_checks(current, eligible):
@@ -533,19 +560,24 @@ def summary_conflicts(text, refs, checks, titles):
                 name = re.sub(r'^p\d+\s+', '', name)
             labelled[name].append(clause.strip())
     for ref in owners & checks.keys():
-        title, revoked, paused = checks[ref]
+        title, revoked, paused, permitted = checks[ref]
         if shared:
-            # 合写时只认当前明确暂停的对象。历史里的许可原句可能在更晚的恢复后重新适用。
+            # 合写时只核对归属明确的当前对象。历史里的许可原句可能在更晚的恢复后重新适用。
             name = title.strip().casefold()
-            if titles[name] != 1 or not paused:
+            if titles[name] != 1 or not (paused or permitted):
                 continue
             sentences = labelled.get(name, ())
         else:
             prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
             sentences = (prefix.sub('', part.strip()) for part in re.split(r'[。；;！!\n]', text))
         for sentence in sentences:
-            if (not shared and sentence in revoked) or (paused and not DELIVERY_QUESTION.search(sentence)
-                                                       and paused.intersection(asserted_permissions(sentence))):
+            if not shared and sentence in revoked:
+                yield ref
+                break
+            if DELIVERY_QUESTION.search(sentence):
+                continue
+            claims = set(asserted_permissions(sentence))
+            if paused & claims or (permitted and claims and restored_names(sentence) - permitted):
                 yield ref
                 break
 
@@ -557,7 +589,7 @@ def summary_state(library, checks, titles):
         return {}, {}
     saved = saved_overview(library, entry)
     stale = defaultdict(set)
-    if any(revoked or paused for _, revoked, paused in checks.values()):
+    if any(revoked or paused or permitted for _, revoked, paused, permitted in checks.values()):
         heading = ''
         for line in entry.splitlines():
             if line.startswith('## '):
@@ -585,7 +617,7 @@ def checked_summary(got, checks, titles, include_intro):
         check_current_state(text)
         if isinstance(refs, list) and refs and all(isinstance(r, str) and r in checks for r in refs):
             if any(summary_conflicts(text, refs, checks, titles)):
-                raise Failure('invalid_answer', '摘要与已暂停的投递许可冲突，请按本项目的当前条目重写')
+                raise Failure('invalid_answer', '摘要中的投递状态或恢复对象与本项目当前条目不符，请核对后重写')
 
     intro = safe(got.get('overview'), 400)
     if not intro and not any(isinstance(got.get(name), list) and got[name] for name in ('focus', 'habits')):

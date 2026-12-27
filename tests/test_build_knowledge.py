@@ -489,6 +489,57 @@ class KnowledgeTests(NoteBuildFixture):
                 self.assertEqual(self.build()['coverage'], 'complete')
                 self.assertEqual(self.build()['calls'], {})
 
+    def test_joint_citation_only_supports_the_restored_reports_in_those_notes(self):
+        for sid, name, start in [('a', '月报', 0), ('b', '《青栎之前》', 60)]:
+            self.claude(sid, ['暂停自动发送%s。' % name, '好。', '现在恢复自动发送%s。' % name, '好。'], start=start)
+        Model.override['group'] = dict(topics=[dict(title='投递', members=[s]) for s in ('s1', 's2')])
+
+        def distill(user):
+            name = '《青栎之前》' if '《青栎之前》' in user else '月报'
+            return dict(title=name, body='- 已恢复自动发送%s。 [s1]\n### 经过\n- 暂停自动发送%s。 [s1]' % (name, name))
+
+        Model.override['distill'] = distill
+        current = '已恢复自动发送月报。已恢复自动发送《青栎之前》。'
+        Model.override['compose'] = dict(body='- %s已恢复自动发送之前月报。 [N1][N2]' % current)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- %s [N2][N1]' % current)
+        Model.override['summary'] = dict(overview=current)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_summary_cannot_extend_a_named_restoration_beyond_the_chapter(self):
+        self.claude('a', ['暂停自动发送月报。', '好。', '现在恢复自动发送月报。', '收到。'])
+        active = '已恢复自动发送月报。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s1]\n### 经过\n- 暂停自动发送月报。 [s1]' % active)
+        Model.override['compose'] = dict(body='- %s [N1]' % active)
+        for extra in ('已恢复自动发送之前月报。', '此前月报已恢复自动发送。', '已恢复自动发送《青栎之前》。'):
+            for summary in (dict(overview=active + extra), dict(focus=[dict(text='Cedar：' + extra, projects=['P1'])])):
+                Model.override['summary'] = summary
+                result = self.build(code=3)
+                self.assertEqual((result['next_stage'], result['errors']), ('p3', {'invalid_answer': 1}))
+                self.assertIn(active, self.read())
+        Model.override['summary'] = dict(overview=active)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+        # 旧版可能已经保存了这条概览。只重写归属可核实的生成行。
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from library import digest
+        data = self.manifest()
+        lines = data['overview']['lines']
+        stale = active + '已恢复自动发送之前月报。'
+        lines[digest(['', stale])] = lines.pop(digest(['', active]))
+        self.write('sources/manifest.json', json.dumps(data))
+        old = self.read('memory_summary.md').replace(active, stale) + '\n人工记录：月初复核。\n'
+        self.write('memory_summary.md', old)
+        self.assertEqual(self.build(run=False)['next_stage'], 'p3')
+        self.assertEqual(self.read('memory_summary.md'), old)
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertNotIn(stale, self.read('memory_summary.md'))
+        self.assertIn('人工记录：月初复核。', self.read('memory_summary.md'))
+        self.assertEqual(self.build()['calls'], {})
+
     def test_cached_restoration_must_still_match_the_note(self):
         self.claude('a', ['暂停自动发送周报。', '好。', '现在恢复自动发送周报。', '明白。'])
         Model.override['distill'] = dict(title='投递', body='- 周报已恢复自动发送。 [s1]\n'

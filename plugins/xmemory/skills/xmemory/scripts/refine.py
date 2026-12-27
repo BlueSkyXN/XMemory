@@ -41,6 +41,9 @@ WITHDRAWAL = re.compile(
     r'(?:(?:自动)?(?:发送|投递|外发)[^。！？\n]{0,30})?(?:授权|许可|权限)(?=[，,。！!；;\s]|$))')
 RESTORE = re.compile(r'(?:我|请|明确|已经?|现在|确认|即日起|[，,\s])*(恢复(?:[，,]允许)?(?:自动)?'
                      + DELIVERY + r'([^，,。！!？?；;\s]{0,30}))[。！!]*')
+REPORT_TITLE = re.compile(r'《[^《》\n]+》|“[^“”\n]+”')
+RESTORE_CONDITION = re.compile(r'须|需|条件|要等|有待')
+TIME_WORD = re.compile(r'之前|以后')
 DELIVERY_QUESTION = re.compile(r'[?？]|(?:吗|么|呢)[。！!]*$')
 
 EXTRACT = MARK + ''' 你负责记忆流水线的第一道：单会话信息提取。只回答“这次会话发生了什么”，不评价长期价值。
@@ -515,18 +518,19 @@ class DeliveryStatement(NamedTuple):
 
 
 def restoration_target(sentence):
+    """解析恢复声明的完整宾语。声明是否有依据，另按该行引用的用户指示核对。"""
     match = RESTORE.fullmatch(sentence.rstrip('；;'))
-    if match and not re.search(r'须|需|条件|要等|有待|之前|以后', match[2]):
-        return match[2]
-    return None
+    return match[2] if match else None
 
 
-def delivery_evidence(rows):
+def delivery_evidence(rows, names=None):
     """按投递对象取用户最近一次直接暂停和明确恢复。追问、转贴和助手回答不覆盖决定。"""
     holds, restores, prior = {}, {}, ''
     for row in rows:
         if row['role'] != 'user' or extract_parts.quoted(row):
             continue
+        if names is not None:
+            names.update(title[1:-1] for title in REPORT_TITLE.findall(row['text']))
         # 逐句判断提问与指令，保留命中原句在消息内的位置，供同一时间的先后核对和断点续跑。
         for part in re.finditer(r'[^\s。！？!?；;][^。！？!?；;\n]*[。！？!?；;]?', row['text']):
             sentence = part[0].strip()
@@ -919,7 +923,7 @@ def stated_target(part):
         # 宾语前置或省略“发送”时，以既有动作词为界，不能在整句里查找名称子串。
         action = HOLD.search(text) or (target == '' and PERMISSION.search(text))
         if action:
-            first = re.fullmatch(r'(\w{2,30}?)(?:已经?)?', text[:action.start()])
+            first = re.fullmatch(r'(\w{2,30}?|' + REPORT_TITLE.pattern + r')(?:已经?)?', text[:action.start()])
             if first and first[1] not in ('之前', '此前'):
                 return first[1]
     return target
@@ -931,6 +935,23 @@ def permission_clauses(text):
         part = part.strip(' -*')
         if (re.search(DELIVERY, part) or STILL_ALLOWED.search(part)) and grants_permission(part):
             yield part
+
+
+def restoration_claims(grants):
+    """同一句中各项恢复都需有据，不能用第一个匹配的对象代替整句。"""
+    names = set()
+    for name, part in grants:
+        if not name:
+            continue
+        action = part.removeprefix(name)
+        if restoration_target(action) is None:
+            continue
+        # “恢复发送月报须等确认”仅陈述条件。已声称恢复的条目不能因为名称中
+        # 恰好有“需”等字就跳过证据校验。
+        if action.startswith('恢复') and RESTORE_CONDITION.search(name) and not REPORT_TITLE.fullmatch(name):
+            continue
+        names.add(name)
+    return names
 
 
 def asserted_permissions(sentence):
@@ -993,9 +1014,32 @@ def withdrawal_refs(library, text, shared=()):
     body, sources = split_note(text)
     confirmed, historical, restored, claims = {}, {}, [], set()
     evidence, unsupported, permissions = {}, {}, set()
+    titles, known = set(), None
 
     def citations(part):
         return {ref: sources[ref][0] for ref in re.findall(r'\[(S\d+)\]', part) if ref in sources}
+
+    def inspect(marker):
+        if marker not in evidence:
+            entry = library.source(marker)
+            rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
+            evidence[marker] = delivery_evidence(rows, titles)
+        return evidence[marker]
+
+    def named_targets():
+        nonlocal known
+        if known is None:
+            known = {h.scope for src in citations(body).values() for h in inspect(src)[0].values() if h.scope}
+            known.update(titles)
+        return known
+
+    def explicit_target(name):
+        # 引号内的标题或原话中点名的暂停对象只能消除名称歧义。
+        # 恢复指示本身仍须来自本行的引用，不能把“须等确认”等条件当成许可。
+        conditional = RESTORE_CONDITION.search(name)
+        if REPORT_TITLE.fullmatch(name) or not (conditional or TIME_WORD.search(name)):
+            return True
+        return name in named_targets() and (not conditional or name in titles)
 
     history = False
     for line in body.splitlines():
@@ -1009,31 +1053,29 @@ def withdrawal_refs(library, text, shared=()):
         if not paused and not grants:
             continue
         # 带编号的条目只看本行。无编号的开头结论可以概括笔记所引对话，但不能据此核销暂停。
-        unmatched = {name for name, part in grants if name and restoration_target(part.removeprefix(name)) is not None}
+        unmatched = restoration_claims(grants)
         if not refs and not unmatched:
             continue
         targets = {name for name, part in grants if re.search(DELIVERY, part)}
         if refs:
             permissions.update(targets)
         cited = refs or citations(body)
-        for marker in cited.values():
-            if marker not in evidence:
-                entry = library.source(marker)
-                rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
-                evidence[marker] = delivery_evidence(rows)
         if history:
             # “周报此前暂停发送”可指周报。优先保留原话中的完整名称，时间词只在
             # 前置主语能唯一对应本行所引暂停时才可省去，不改变后面的恢复依据核对。
-            scopes = {hold.scope for marker in refs.values() for hold in evidence[marker][0].values() if hold.scope}
+            scopes = {hold.scope for marker in refs.values() for hold in inspect(marker)[0].values() if hold.scope}
             for part in held_clauses(line):
                 subject = re.fullmatch(r'(\w+)暂停(?:自动)?发送', REF.sub('', part).strip(' -*'))
                 if subject and subject[1] not in scopes:
                     names = {name for name in scopes for when in ('此前', '之前')
                              if subject[1] in (when + name, name + when)}
-                    if len(names) == 1:
+                    if len(names) == 1 and subject[1] not in named_targets():
                         paused.update(names)
-        for marker in cited.values():
-            holds, restores = evidence[marker]
+        instructions = {}
+        for ref, marker in cited.items():
+            holds, candidates = inspect(marker)
+            restores = {name: item for name, item in candidates.items() if explicit_target(name)}
+            instructions[ref] = restores.values()
             unmatched.difference_update(restores)
             if not refs:
                 continue
@@ -1049,8 +1091,7 @@ def withdrawal_refs(library, text, shared=()):
                         confirmed[key] = marker, statement.quote()
             restored.extend(restores[target] for target in targets if target in restores)
         if unmatched:
-            for ref, marker in cited.items():
-                unsupported[ref] = evidence[marker][1].values()
+            unsupported.update(instructions)
     unresolved = {}
     for key, (marker, hold) in historical.items():
         if any(r.later_than(hold) and (not hold.scope or hold.scope == r.scope) for r in restored):
