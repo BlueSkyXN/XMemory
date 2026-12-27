@@ -12,7 +12,8 @@ from collection import CITATION, instant, same_message
 from extraction import FOLLOW_UP, QUOTED, mixed_history
 from library import GENERAL, digest, project_name
 from model import MARK
-from sources import Failure, check_session, dialogue, documents, file_text, inventory, read, warning_codes
+from sources import (Failure, check_session, dialogue, documents, file_text, inventory, queued_prompt_ref, read,
+                     session_reader_revision, warning_codes)
 
 # 宿主写进用户消息的内容，不是用户说的话。
 INJECTED = re.compile(
@@ -551,6 +552,7 @@ def sessions(client, args, library, report, preview):
     changes.scope(task)
     task.since, task.until = args.since, args.until
     current, meta, children, links = _session_inventory(task, args, library, report)
+    reader = session_reader_revision(task)
     bounds = _bounds(args)
     workspaces = {path: _workspace(path) for path in {p for row in meta.values() for p in row['directories']}}
     roots = {}
@@ -576,7 +578,8 @@ def sessions(client, args, library, report, preview):
                     report['skipped']['window_conflict'] += 1
                     _block(library, 's', name)
                     continue
-            elif not old.get('window') or old['window'] == bounds:
+            elif (not old.get('window') or old['window'] == bounds) and (
+                    not reader or old.get('reader_revision') == reader):
                 report['unchanged'] += 1
                 old['subagents'] = children[sid]
                 continue
@@ -625,6 +628,8 @@ def sessions(client, args, library, report, preview):
         entry = dict(stamp=todo[sid][1], window=bounds if dropped else None, subagents=children[sid],
                      time_unknown=any(not e.get('timestamp') for e in selected), gaps=sorted(gaps),
                      segments=info['segments'], parent=next(iter(parents)) if len(parents) == 1 else None)
+        if reader:
+            entry['reader_revision'] = reader
         kept, removed = turns(selected)
         dropped.update(removed)
         if dropped['outside_window'] or dropped['time_unknown']:
@@ -679,6 +684,18 @@ def sessions(client, args, library, report, preview):
 
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
     sid = meta['session_id']
+    old = library.sessions.get(client + ':' + sid, {})
+    previous = None
+    if (entry.get('reader_revision') and old.get('reader_revision') != entry['reader_revision']
+            and old.get('stamp') == entry['stamp'] and old.get('window') == entry['window']
+            and old.get('file') and library.file(old['file']).is_file()):
+        # 原件和范围没变，换回不能识别插话的读取器时，不用残缺结果覆盖已有依据。
+        previous = library.rows(old['file'])
+        required = {ref for row in previous if (ref := queued_prompt_ref(row))}
+        if required and not required.issubset(map(queued_prompt_ref, kept)):
+            report['errors']['reader_incompatible'] += 1
+            _block(library, 's', client + ':' + sid)
+            return
     stamps = [r['timestamp'] for r in kept if r.get('timestamp')]
     fallback = meta.get('created_at') or meta.get('updated_at')
     entry.update(client=client, session_id=sid, project=project_name(meta.get('project')), directory=meta.get('project'),
@@ -707,7 +724,7 @@ def _store(client, library, report, preview, meta, entry, kept, pipeline):
         entry['digest'] = digest([entry['title'], entry['gaps'], rows])
         if preview:
             entry['rows'] = rows
-        else:
+        elif previous != rows or old.get('file') != entry['file']:
             library.write_rows(entry['file'], rows)
     library.keep(library.sessions, client + ':' + sid, entry)
 

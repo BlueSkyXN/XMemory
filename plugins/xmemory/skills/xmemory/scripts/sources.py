@@ -49,6 +49,31 @@ def reader_script(client, explicit=None):
     raise Failure('reader_unavailable', f'请安装 Client Readers {READER_VERSION}，独立安装时将 {name}/ 与 xmemory/ 放在同一技能目录下')
 
 
+def session_reader_revision(args):
+    """独立技能可以原位换版。Claude 插话的可见性取决于实际运行的读取器，不能只看原件时间。"""
+    if args.client != 'claude' or args.input or args.source == 'sqlite':
+        return None
+    try:
+        script = reader_script(args.client, args.reader).resolve()
+        runtime = script.parent / 'client_readers'
+        # 两版 read.py 启动脚本相同。每个采集范围只核对一次，不把安装路径写入进度。
+        revision = hashlib.sha256()
+        for path in (script, runtime / 'sessions.py', runtime / 'clients/claude.py'):
+            if path.is_file():
+                revision.update(hashlib.sha256(path.read_bytes()).digest())
+        return revision.hexdigest()
+    except OSError:
+        raise Failure('reader_unavailable', UPGRADE) from None
+
+
+def queued_prompt_ref(row):
+    """读取器输出中的 record_ref 在标准化会话里保存为 source_ref。"""
+    ref = row.get('record_ref') or row.get('source_ref') or ''
+    if row.get('role') == 'user' and '/attachment:queued_command/prompt/' in ref:
+        return ref
+    return None
+
+
 def read(args, *command):
     return _request(args, command, pages=False)[0]
 

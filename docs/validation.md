@@ -35,7 +35,11 @@
 
 跨项目摘要对照让两个项目对同名周报分别暂停和放行，交换项目和分句顺序，分别检查概览与合写的近期重点。修正前，12 组把暂停写成恢复的错答都能保存并复用。修正后，12 组都停在 P3，6 组正确对照都能完成。另用旧版生成 16 份库，4 份冲突在一次错误重试后都只需再生成一次摘要，其他 12 份直接复用。另测了中途只跑 P1 或 P2、缩小项目范围、保留另一项目的独立重点和人工备注。
 
-回归用例见[主题归纳与断点](../tests/test_build_distill.py)和[章节与入口](../tests/test_build_knowledge.py)。在仓库根目录运行 `python3 -B -m unittest tests.test_build_distill tests.test_build_knowledge -v`。
+读取器升级另做同一原件对照。独立技能目录先放 Client Readers 0.10.0，用户允许发日报后，在助手回复前或回复后插话“先别发”。原先换成 0.11.0 仍会沿用旧许可。现在预览能指出 P2，离线采集能补回插话，继续沿用旧许可的回答会被退回。改正后重跑零调用。首次接续时，正确旧库也可能只更新私有清单中的读取器指纹。另测了原先跳过的会话、普通消息副本、独立同文消息、任务通知、换回旧读取器和中断重试。
+
+从 1.18.0 的 `collect` 进度接续，补提一次漏掉的插话后，正常重复运行和 `--recheck` 都不重复提取。样本使用文件清单，其 `file_metadata_partial` 警告仍在，整体报告保留 `incomplete_inventory`，单条补提成功不能证明全部会话均已覆盖。
+
+回归用例见[增量采集与读取器升级](../tests/test_collection.py)、[主题归纳与断点](../tests/test_build_distill.py)和[章节与入口](../tests/test_build_knowledge.py)。在仓库根目录运行 `python3 -B -m unittest tests.test_collection tests.test_build_distill tests.test_build_knowledge -v`。
 
 ## 1.19.0 发布前验证
 

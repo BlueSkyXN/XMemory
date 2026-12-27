@@ -10,7 +10,7 @@ import changes
 import extraction
 import overview
 from progress import Progress, directory, write
-from sources import Failure, dialogue, open_session_batch, warning_codes
+from sources import Failure, dialogue, open_session_batch, queued_prompt_ref, session_reader_revision, warning_codes
 
 CITATION = re.compile(r'<oai-mem-citation>.*?</oai-mem-citation>', re.S)
 
@@ -172,23 +172,34 @@ def read_rows(job, key, copies, with_state):
     return merged
 
 
-def work_batches(events, seen, budget, prompt):
+def work_batches(events, seen, budget, prompt, *, claude=False):
     """逐片比对。对已采集过的前文只提供有限上下文，不赋予可引用的编号。"""
     previous = []
     # 前文编辑可能改变整份文件的行号和字节位置。优先使用原生标识或发言时刻。
     occurrences = Counter()
+    ordinary = {}
     for event in events:
         anchor = event.get('record_id') or event.get('message_id') or event.get('timestamp') or event['record_ref']
         base = changes.digest([anchor, event['role'], event.get('call_id')])
         occurrences[base] += 1
         event['_slot'] = (base, occurrences[base])
+        # 旧读取器只看见普通消息，新版可能先返回其插话副本。message_id 是原消息的 source_uuid。
+        if claude and queued_prompt_ref(event) and event.get('message_id') and event['message_id'] != anchor:
+            source = changes.digest([event['message_id'], event['role'], event.get('call_id')])
+            ordinary[event['_slot']] = (source, occurrences[base])
     for group in extraction.packets(events, budget, prompt):
         batch, tokens, prefix = [], {}, []
         for msg, loc in group:
-            slot = changes.digest([loc.pop('_slot'), loc['text_offset']])
+            identity = loc.pop('_slot')
+            slot = changes.digest([identity, loc['text_offset']])
             token = changes.digest([msg['role'], msg['text'], loc.get('timestamp'), loc.get('receipt'),
                                     loc.get('phase'), loc.get('with_tool_call'), loc.get('tool_link_unknown')])
-            if seen.get(slot) == token:
+            saved = seen.get(slot)
+            alias = ordinary.get(identity)
+            # 普通记录仍在时，读取器认定它们是两条独立输入，不能共用一份进度。
+            if saved is None and alias and alias[0] not in occurrences:
+                saved = seen.get(changes.digest([alias, loc['text_offset']]))
+            if saved == token:
                 if not batch:
                     prefix.append((msg, loc))
             else:
@@ -213,7 +224,7 @@ def session(job, key, copies, progress, result, options):
     pending = progress.data['pending'].get(key)
     if pending and not job.retry_failed:
         raise Failure('retry_confirmation', '有中断或失败的调用，请核对后用 --retry-failed')
-    stamp = changes.digest(copies)
+    stamp = changes.digest([job.reader_revision, copies] if job.reader_revision else copies)
     if (not pending and not job.recheck and not job.input and not any(period)
             and progress.data['done'].get(key) == stamp and all(r['digest'] for r in copies)):
         return
@@ -232,7 +243,7 @@ def session(job, key, copies, progress, result, options):
     if any(extraction.mixed_history(row['text']) for row in chosen):
         raise Failure('mixed_context', '转贴的宿主上下文需要复核')
     seen = progress.data['fragments'].get(key, {})
-    for batch, tokens, carry in work_batches(chosen, seen, budget, prompt):
+    for batch, tokens, carry in work_batches(chosen, seen, budget, prompt, claude=job.client == 'claude' and not job.input):
         messages = [m for m, loc in batch]
         basis = changes.digest([progress.scope, key, tokens, prompt, messages, carry])[:16]
         payload = extraction.encode(extraction.request(basis, messages, carry, prompt))
@@ -311,6 +322,7 @@ def run(args):
                 try:
                     progress = Progress(root, scope, args.dry_run, job.kind == 'sessions')
                     if job.kind == 'sessions':
+                        job.reader_revision = session_reader_revision(job)
                         job.reader_batch = open_session_batch(job)
                     if job.kind in overview.ROLES:
                         job.maintenance_thread.extend(progress.data.get('maintenance', []))
