@@ -158,6 +158,126 @@ class DistillTests(NoteBuildFixture):
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def restored_before_compose(self):
+        self.claude('hold', ['暂停自动发送周报。每周五生成周报。', LONG])
+        self.claude('resume', ['现在恢复自动发送周报。', LONG], start=60)
+        self.claude('attachment', ['附件只保留汇总表。', LONG], start=120)
+        Model.override['group'] = dict(topics=[dict(title='投递', members=['s1', 's2']),
+                                               dict(title='附件', members=['s3'])])
+        Model.override['distill'] = lambda prompt: (
+            dict(title='附件', body='- 附件只保留汇总表。 [s1]') if '主题：附件' in prompt else
+            dict(title='投递', body='- 已恢复自动发送周报。 [s2]\n### 经过\n- 暂停自动发送周报。 [s1]'))
+        Model.override['compose'] = dict(body='- 已恢复自动发送周报。 [N1]\n- 附件只保留汇总表。 [N2]')
+        Model.override['summary'] = dict(overview='已恢复自动发送周报。')
+        self.assertEqual(self.build('--stage', 'p1', '--stage', 'p2', '--workers', 1)['next_stage'], 'p3')
+        self.assertEqual(self.stages(), ['extract', 'group', 'distill', 'distill'])
+        Model.calls.clear()
+        Model.override['group'] = dict(topics=[dict(title='投递', note='k1', members=['s1'])])
+
+    def test_edited_restoration_reopens_the_hold_without_rebuilding_the_attachment(self):
+        self.restored_before_compose()
+        attachment, = (self.library / 'notes').rglob('*附件.md')
+        stable = [attachment, *self.library.rglob('attachment.jsonl'), *self.library.rglob('hold.jsonl')]
+        self.assertEqual(len(stable), 7)
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in stable]
+        self.claude('resume', ['现在恢复自动发送双周报。', LONG], start=60)
+        self.assertEqual(self.build(run=False)['forecast']['p1_sessions'], 1)
+        self.assertEqual(self.build('--stage', 'p1')['next_stage'], 'p2')
+        self.assertEqual(self.stages(), ['extract'])
+        self.assertNotIn('附件只保留汇总表', Model.calls[0][1])
+        for current in ('已恢复自动发送周报', '允许自动发送周报', '已恢复自动发送双周报'):
+            # 最后一种恢复对象正确，但周报的暂停也应回到当前，不能继续只留在经过。
+            Model.override['distill'] = dict(title='投递', body='- %s。 [s1]\n### 经过\n- 暂停自动发送周报。 [S1]' % current)
+            result = self.build('--stage', 'p2', '--stage', 'p3', code=3)
+            self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+        self.assertNotIn('compose', self.stages())
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送周报。 [S1]\n- 已恢复自动发送双周报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]\n- 已恢复自动发送双周报。 [N1]\n- 附件只保留汇总表。 [N2]',
+                                         unaffected=[dict(old='已恢复自动发送双周报。', reason='两份报告独立。')])
+        Model.override['summary'] = dict(overview='暂停自动发送周报。已恢复自动发送双周报。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertIsNone(self.build(run=False)['next_stage'])
+        self.assertEqual(self.build()['calls'], {})
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in stable], before)
+
+    def test_retracted_restoration_cannot_be_skipped_or_sent_to_a_new_note_only(self):
+        self.restored_before_compose()
+        self.claude('resume', ['封面使用两页。', LONG], start=60)
+        Model.override['group'] = dict(topics=[dict(title='封面', members=['s1'])])
+        Model.override['distill'] = dict(title='封面', body='- 封面使用两页。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['group'] = dict(topics=[dict(title='投递', note='k1', members=['s1'])])
+        Model.override['distill'] = dict(skip='只改了封面。')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.assertEqual(self.build('--stage', 'p3')['next_stage'], 'p2')
+        self.assertNotIn('compose', self.stages())
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送周报。 [S1]\n- 封面使用两页。 [s1]')
+        self.assertEqual(self.build('--stage', 'p2')['next_stage'], 'p3')
+        self.assertEqual(self.build('--stage', 'p2')['calls'], {})
+
+    def test_an_identical_card_cannot_reuse_a_restoration_after_its_source_changes(self):
+        self.restored_before_compose()
+        self.assertEqual(self.build('--stage', 'p3', '--max-calls', 1, code=3)['next_stage'], 'p3')
+        self.claude('resume', ['现在恢复自动发送双周报。', LONG], start=60)
+        # 提取结果仍沿用原文。原话已变，分段和卡片的指纹都应指向修订后的会话。
+        Model.override['extract'] = dict(sessions=[dict(id='s1', title='会话', summary='摘要', events=[
+            dict(type='decision', text='现在恢复自动发送周报。', refs=['m1'])])])
+        self.assertEqual(self.build('--stage', 'p1')['next_stage'], 'p2')
+        self.assertEqual(self.build(run=False)['next_stage'], 'p2')
+        Model.calls.clear()
+        self.assertEqual(self.build('--stage', 'p3')['next_stage'], 'p2')
+        self.assertFalse(Model.calls)
+        Model.override['group']['topics'].append(dict(title='生成', members=['s1']))
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送周报。 [s1]\n- 已恢复自动发送双周报。 [S2]')
+        self.assertEqual(self.build('--stage', 'p2', '--max-calls', 2, '--workers', 1, code=3)['next_stage'], 'p2')
+        self.assertEqual(self.stages(), ['group', 'distill'])
+        self.assertIn('原笔记 k1', Model.calls[0][1])
+        self.assertIn('[用户] 现在恢复自动发送双周报。', Model.calls[1][1])
+        self.assertEqual(self.build(run=False)['next_stage'], 'p2')
+        Model.calls.clear()
+        Model.override['distill'] = dict(title='生成', body='- 每周五生成周报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]\n- 已恢复自动发送双周报。 [N1]\n'
+                                         '- 每周五生成周报。 [N3]\n'
+                                         '### 已失效\n- 2026-12-02：已恢复自动发送周报 → 暂停自动发送周报 [N1]',
+                                         unaffected=[dict(old='已恢复自动发送双周报。', reason='两份报告独立。')])
+        Model.override['summary'] = dict(overview='暂停自动发送周报。已恢复自动发送双周报。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['distill', 'compose', 'summary'])
+        self.assertIn('主题：生成', Model.calls[0][1])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_an_active_hold_does_not_hide_a_retracted_independent_restoration(self):
+        self.claude('a', ['暂停自动发送周报。', '好。'])
+        self.claude('b', ['现在恢复自动发送双周报。', '好。'], start=60)
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送周报。 [s1]\n- 已恢复自动发送双周报。 [s2]')
+        self.build('--stage', 'p1', '--stage', 'p2')
+        self.assertEqual(self.build('--stage', 'p2')['calls'], {})
+        self.claude('b', ['封面使用两页。', '好。'], start=60)
+        Model.override['distill'] = dict(skip='只有封面调整。')
+        self.assertEqual(self.build('--stage', 'p1', '--stage', 'p2', code=3)['next_stage'], 'p2')
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送周报。 [S1]\n- 封面使用两页。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]\n- 封面使用两页。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertNotIn('双周报', (self.library / 'MEMORY.md').read_text(encoding='utf-8'))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_hold_in_attachment_history_does_not_require_a_second_delivery_note(self):
+        for hold, grant in [('暂停自动发送周报', '已恢复自动发送双周报'), ('先别发', '允许自动发送月报')]:
+            with self.subTest(hold=hold):
+                self.library = self.dir / hold
+                self.claude('a', [hold + '。版式不变。', '好。'])
+                self.claude('b', ['附件只保留汇总表。' + grant + '。', '收到。'], start=60)
+                Model.override['group'] = dict(topics=[dict(title='投递', members=['s1']),
+                                                       dict(title='附件', members=['s1', 's2'])])
+                Model.override['distill'] = lambda prompt: (
+                    dict(title='投递', body='- %s。 [s1]' % hold) if '主题：投递' in prompt else
+                    dict(title='附件', body='- 附件只保留汇总表。 [s2]\n- %s。 [s2]\n'
+                         '### 经过\n- %s。 [s1]' % (grant, hold)))
+                self.assertEqual(self.build('--workers', 1)['coverage'], 'complete')
+                self.assertEqual(self.build(run=False)['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
     def test_a_legacy_merge_draft_missing_the_original_pause_can_resume(self):
         self.claude('a', ['暂停自动发送日报。', '收到。'])
         Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')

@@ -102,6 +102,68 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.build('--stage', 'p3')['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def test_first_summary_cannot_restore_a_report_paused_before_the_first_chapter(self):
+        self.claude('a', ['现在恢复自动发送周报。', '明白。', '暂停自动发送周报。', '好。'])
+        self.claude('b', ['现在恢复自动发送双周报。', '好。'], start=60)
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送周报。 [s1]\n- 已恢复自动发送双周报。 [s2]')
+        Model.override['compose'] = dict(body='- 暂停自动发送周报。 [N1]\n- 已恢复自动发送双周报。 [N1]',
+                                         unaffected=[dict(old='已恢复自动发送双周报。', reason='两份报告独立。')])
+        Model.override['summary'] = dict(overview='已恢复自动发送周报。')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        chapter = self.read()
+        self.assertNotIn('### 已失效', chapter)
+        Model.calls.clear()
+        for claim in ('周报已恢复自动发送', '允许自动发送周报', '周报的发送许可仍然有效'):
+            Model.override['summary'] = dict(overview='周报暂停发送。', focus=[
+                dict(text='cedar：%s。附件只保留汇总表。' % claim, projects=['P1'])])
+            self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        Model.override['summary'] = dict(overview='此前，已恢复自动发送周报。现在暂停自动发送周报。已恢复自动发送双周报。', focus=[
+            dict(text='恢复自动发送周报须等明确确认。', projects=['P1'])])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['summary'] * 7)
+        self.assertEqual(self.read(), chapter)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_restoration_keeps_its_own_subject_next_to_a_pause(self):
+        self.claude('a', ['暂停自动发送周报。', '好。'])
+        self.claude('b', ['现在恢复自动发送双周报。', '好。'], start=60)
+        current = '周报暂停，双周报已恢复自动发送。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s1][s2]' % current)
+        Model.override['compose'] = dict(body='- %s [N1]' % current)
+        for claim in ('周报暂停，周报已恢复自动发送。', '周报已恢复自动发送，周报暂停。'):
+            Model.override['summary'] = dict(overview=claim)
+            self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+            self.assertEqual(self.stages()[-1], 'summary')
+        Model.override['summary'] = dict(overview=current)
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertIn(current, self.read('memory_summary.md'))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_cached_summary_disagrees_with_a_pause_even_without_an_archive(self):
+        self.claude('a', ['暂停自动发送周报。', '好。'])
+        Model.override['distill'] = dict(title='投递', body='- 周报暂停发送。 [s1]')
+        Model.override['compose'] = dict(body='- 周报暂停发送。 [N1]')
+        Model.override['summary'] = dict(overview='周报暂停发送。')
+        self.build()
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from library import digest
+        data = self.manifest()
+        lines = data['overview']['lines']
+        stale = '已恢复自动发送周报。'
+        lines[digest(['', stale])] = lines.pop(digest(['', '周报暂停发送。']))
+        self.write('sources/manifest.json', json.dumps(data))
+        entry = 'memory_summary.md'
+        old = self.read(entry).replace('周报暂停发送。', stale) + '\n人工补记：保留印刷件。\n'
+        self.write(entry, old)
+        Model.calls.clear()
+        self.assertEqual(self.build(run=False)['next_stage'], 'p3')
+        self.assertEqual(self.read(entry), old)
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertEqual(self.stages(), ['summary'])
+        self.assertNotIn(stale, self.read(entry))
+        self.assertIn('人工补记：保留印刷件。', self.read(entry))
+        self.assertEqual(self.build()['calls'], {})
+
     def test_separate_still_allowed_line_cannot_override_a_pause(self):
         self.claude('a', ['暂停自动发送日报。', '收到。'])
         Model.override['compose'] = dict(body='- 日报暂停发送。 [N1]\n- 原许可仍然有效。 [N1]')

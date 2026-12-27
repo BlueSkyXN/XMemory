@@ -4,9 +4,9 @@ import re
 
 from library import digest
 from model import MARK
-from refine import (HOLD, REF, SAFE, STATE_RULE, check_current_state, conflicting_refs, day, grants_permission,
-                    held_clauses, markdown, note_refs, parallel, permission_clauses, record_failure, resolve,
-                    safe, split_note, stated_target, valid_day, words)
+from refine import (DELIVERY_QUESTION, HOLD, REF, SAFE, STATE_RULE, asserted_permissions, check_current_state,
+                    conflicting_refs, day, grants_permission, held_clauses, markdown, note_refs, parallel,
+                    permission_clauses, record_failure, resolve, safe, split_note, stated_target, valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -484,13 +484,12 @@ def habit_supported(library, text, keys, current, eligible, *, recheck=None):
     return True
 
 
-def retired_permissions(body):
-    """匹配明确归档为暂停且未再次生效的许可原句，不从别的项目推断。"""
+def summary_restrictions(body):
+    """首次写章节可能只有当前暂停，尚无旧许可可归档。两类依据都只取本项目。"""
     active, _, archive = body.partition(ARCHIVE)
-    if not archive:
-        return set()
     current = {part.strip() for line in active.splitlines() if note_refs(line)
                for part in re.split(r'[。；;]', claim(line))}
+    paused = {stated_target(part) for sentence in current for part in held_clauses(sentence)} - {'', None}
     revoked = set()
     for line in archive.splitlines():
         match = re.fullmatch(r'\d{4}-\d\d-\d\d[：:]\s*(.+?)\s*→\s*(.+)', claim(line))
@@ -498,24 +497,31 @@ def retired_permissions(body):
             old = match[1].rstrip('。；;')
             if grants_permission(old) and old not in current:
                 revoked.add(old)
-    return revoked
+    return revoked, paused
 
 
-def repeats_retired(text, title, forbidden):
+def summary_conflict(text, title, restrictions):
     # 摘要提示要求写项目名。仅移除本条依据对应的标题，不略过其他项目或“此前”等限定。
+    revoked, paused = restrictions
     prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
-    return any(prefix.sub('', part.strip()) in forbidden for part in re.split(r'[。；;！!\n]', text))
+    for part in re.split(r'[。；;！!\n]', text):
+        sentence = prefix.sub('', part.strip())
+        if sentence in revoked:
+            return True
+        if paused and not DELIVERY_QUESTION.search(sentence) and paused.intersection(asserted_permissions(sentence)):
+            return True
+    return False
 
 
 def summary_state(library, current, eligible):
-    """旧版入口也可能照抄已归档的许可。仅核对能按内容指纹和单项目归属认出的生成行。"""
+    """旧入口可能仍写着已暂停的许可。仅核对能按内容指纹和单项目归属认出的生成行。"""
     entry = library.text('memory_summary.md')
     if not entry:
         return {}, {}
     saved = saved_overview(library, entry)
-    retired = {key: retired_permissions(current[key][1]) for key in eligible if key in current}
+    restrictions = {key: summary_restrictions(current[key][1]) for key in eligible if key in current}
     stale = {}
-    if any(retired.values()):
+    if any(revoked or paused for revoked, paused in restrictions.values()):
         heading = ''
         for line in entry.splitlines():
             if line.startswith('## '):
@@ -523,24 +529,24 @@ def summary_state(library, current, eligible):
             if heading not in ('', '## 近期重点'):
                 continue
             owners = saved.get('lines', {}).get(digest([heading, line]), [])
-            if len(owners) == 1 and owners[0] in retired:
+            if len(owners) == 1 and owners[0] in restrictions:
                 text = line[2:].rpartition('（[')[0] if heading else line
-                if repeats_retired(text, current[owners[0]][0], retired[owners[0]]):
+                if summary_conflict(text, current[owners[0]][0], restrictions[owners[0]]):
                     stale[owners[0]] = '摘要中有已暂停的许可，请先查主记忆。'
     return saved.get('projects', {}), stale
 
 
-def checked_summary(got, retired, include_intro):
+def checked_summary(got, restrictions, include_intro):
     def check(text, refs):
         check_current_state(text)
         if isinstance(refs, list) and refs and isinstance(refs[0], str) and all(r == refs[0] for r in refs):
-            if refs[0] in retired and repeats_retired(text, *retired[refs[0]]):
-                raise Failure('invalid_answer', '摘要重复了已暂停的许可原句，请按本项目的当前条目重写')
+            if refs[0] in restrictions and summary_conflict(text, *restrictions[refs[0]]):
+                raise Failure('invalid_answer', '摘要与已暂停的投递许可冲突，请按本项目的当前条目重写')
 
     intro = safe(got.get('overview'), 400)
     if not intro and not any(isinstance(got.get(name), list) and got[name] for name in ('focus', 'habits')):
         raise Failure('invalid_answer', '摘要没有返回可用内容')
-    check(intro, list(retired) if include_intro else [])
+    check(intro, list(restrictions) if include_intro else [])
     if isinstance(got.get('focus'), list):
         for item in got['focus'][:8]:
             if isinstance(item, dict):
@@ -575,9 +581,9 @@ def overview(library, calls, options, current, eligible, dates, report):
             remaining -= size
         if not blocks:
             raise Failure('input_too_large', '单个章节超出摘要请求上限，请提高 --budget 或分拆章节')
-        retired = {ref: (current[key][0], retired_permissions(current[key][1])) for ref, key in labels.items()}
+        restrictions = {ref: (current[key][0], summary_restrictions(current[key][1])) for ref, key in labels.items()}
         complete = len(labels) == len(current)
-        got = calls.ask('p3', SUMMARY, ''.join(blocks), lambda value: checked_summary(value, retired, complete))
+        got = calls.ask('p3', SUMMARY, ''.join(blocks), lambda value: checked_summary(value, restrictions, complete))
         lines = defaultdict(list)
         if complete:
             intro = safe(got.get('overview'), 400).replace('\n', ' ')
