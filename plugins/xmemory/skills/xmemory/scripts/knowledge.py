@@ -564,9 +564,9 @@ def summary_conflicts(text, refs, checks, titles):
     for ref in owners & checks.keys():
         title, revoked, paused, permitted = checks[ref]
         if shared:
-            # 合写时只核对归属明确的当前对象。历史里的许可原句可能在更晚的恢复后重新适用。
+            # 合写时只按完整且唯一的标题归属。归属明确后，许可集合为空也要核对恢复声明。
             name = title.strip().casefold()
-            if titles[name] != 1 or not (paused or permitted):
+            if titles[name] != 1:
                 continue
             sentences = labelled.get(name, ())
         else:
@@ -579,7 +579,7 @@ def summary_conflicts(text, refs, checks, titles):
             if DELIVERY_QUESTION.search(sentence):
                 continue
             claims = set(asserted_permissions(sentence))
-            if paused & claims or (claims and (permitted or not shared) and restored_names(sentence) - permitted):
+            if paused & claims or (claims and restored_names(sentence) - permitted):
                 yield ref
                 break
 

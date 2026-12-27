@@ -41,7 +41,8 @@ WITHDRAWAL = re.compile(
     r'(?:(?:自动)?(?:发送|投递|外发)[^。！？\n]{0,30})?(?:授权|许可|权限)(?=[，,。！!；;\s]|$))')
 RESTORE = re.compile(r'(?:我|请|明确|已经?|现在|确认|即日起|[，,\s])*(恢复(?:[，,]允许)?(?:自动)?'
                      + DELIVERY + r'([^，,。！!？?；;\s]{0,30}))[。！!]*')
-REPORT_TITLE = re.compile(r'《[^《》\n]+》|“[^“”\n]+”')
+REPORT_TITLE = re.compile(r"""《[^《》\n]+》|“[^“”\n]+”|‘[^‘’\n]+’|「[^「」\n]+」|『[^『』\n]+』|"[^"\n]+"|'[^'\n]+'""")
+TITLE_FIELD = re.compile(r'[\w-]{0,30}(?:名|名称|全称|标题)\s*(?:是|为|[:：=])\s*([^\s，,。！？!?；;]{1,30})')
 RESTORE_CONDITION = re.compile(r'须|需|条件|要等|有待')
 TIME_WORD = re.compile(r'之前|以后')
 DELIVERY_QUESTION = re.compile(r'[?？]|(?:吗|么|呢)[。！!]*$')
@@ -517,6 +518,18 @@ class DeliveryStatement(NamedTuple):
         return first is not None and last is not None and first < last
 
 
+def report_name(text):
+    """只去掉包住整个名称的一对引号，保留名称内的时间词。"""
+    return text[1:-1] if REPORT_TITLE.fullmatch(text) else text
+
+
+def subject_length(text, name):
+    subject = REPORT_TITLE.match(text)
+    if subject and report_name(subject[0]) == name:
+        return subject.end()
+    return len(name) if text.startswith(name) else 0
+
+
 def restoration_target(sentence):
     """解析恢复声明的完整宾语。声明是否有依据，另按该行引用的用户指示核对。"""
     match = RESTORE.fullmatch(sentence.rstrip('；;'))
@@ -536,6 +549,11 @@ def delivery_evidence(rows, names=None):
             sentence = part[0].strip()
             if DELIVERY_QUESTION.search(sentence):
                 continue
+            # 名称字段与实际指示分开取证。字段本身不能提供恢复许可。
+            if names is not None:
+                field = TITLE_FIELD.fullmatch(sentence.rstrip('。！!；;'))
+                if field:
+                    names.add(report_name(field[1]))
             if WITHDRAWAL.match(sentence):
                 target = delivery_target(sentence) or ''
                 clause = re.split(r'(?<=[，,])', sentence, maxsplit=1)[0]
@@ -543,6 +561,7 @@ def delivery_evidence(rows, names=None):
                 continue
             target = restoration_target(sentence)
             if target is not None:
+                target = report_name(target)
                 restores[target] = DeliveryStatement(row, part.start(), sentence, target)
             if grants_permission(sentence):
                 prior = delivery_target(sentence) or prior
@@ -909,7 +928,7 @@ def withdrawals(items, topic, cursor=None):
 def delivery_target(text):
     action = re.search(DELIVERY + r'([^。！!？?，,；;\s\[]*)', text)
     if action:
-        return re.sub(r'的?(?:授权|许可|权限)$', '', action[1])
+        return report_name(re.sub(r'的?(?:授权|许可|权限)$', '', action[1]))
     return None
 
 
@@ -929,10 +948,10 @@ def stated_target(part):
         name = re.sub(r'的?(?:自动)?(?:发送|投递|外发)$', '', text[:still.start()].strip()).removesuffix('的')
         # “日报的原许可”和“日报原有的发送许可”都指日报。单独结尾的“原”可能属于名称。
         name = re.sub(r'(?:的原|的?原有)$', '', name)
-        return '' if name in ('原', '原有', '之前', '此前') else name
-    last = re.fullmatch(r'(\w*?)(?:自动)?' + DELIVERY + r'(?:已经?)?(?:暂停|暂缓)', text)
+        return '' if name in ('原', '原有', '之前', '此前') else report_name(name)
+    last = re.fullmatch(r'(\w*?|' + REPORT_TITLE.pattern + r')(?:自动)?' + DELIVERY + r'(?:已经?)?(?:暂停|暂缓)', text)
     if last:
-        return last[1].removesuffix('的')
+        return report_name(last[1].removesuffix('的'))
     target = delivery_target(text)
     if not target:
         # 宾语前置或省略“发送”时，以既有动作词为界，不能在整句里查找名称子串。
@@ -940,7 +959,7 @@ def stated_target(part):
         if action:
             first = re.fullmatch(r'(\w{2,30}?|' + REPORT_TITLE.pattern + r')(?:已经?)?', text[:action.start()])
             if first and first[1] not in ('之前', '此前'):
-                return first[1]
+                return report_name(first[1])
     return target
 
 
@@ -958,12 +977,13 @@ def restoration_claims(grants):
     for name, part in grants:
         if not name:
             continue
-        action = part.removeprefix(name)
-        if restoration_target(action) is None:
+        action = part[subject_length(part, name):]
+        target = restoration_target(action)
+        if target is None:
             continue
         # “恢复发送月报须等确认”仅陈述条件。已声称恢复的条目不能因为名称中
         # 恰好有“需”等字就跳过证据校验。
-        if action.startswith('恢复') and RESTORE_CONDITION.search(name) and not REPORT_TITLE.fullmatch(name):
+        if action.startswith('恢复') and RESTORE_CONDITION.search(target) and not REPORT_TITLE.fullmatch(target):
             continue
         names.add(name)
     return names
@@ -981,7 +1001,7 @@ def asserted_permissions(sentence):
         if holds:
             sentence = '，'.join(p for p in re.split(r'[，,]', sentence) if p not in holds).strip()
         target = stated_target(sentence)
-        if target and (PERMISSION.match(sentence) or sentence.startswith(target)):
+        if target and (PERMISSION.match(sentence) or subject_length(sentence, target)):
             yield target
 
 

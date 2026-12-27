@@ -593,6 +593,51 @@ class DistillTests(NoteBuildFixture):
         self.build('--stage', 'p1', '--stage', 'p2')
         self.assertEqual(self.build('--stage', 'p2')['calls'], {})
 
+    def test_full_name_in_the_window_disambiguates_the_restored_report(self):
+        args = ('--since', '2026-12-02')
+        for i, (declaration, name) in enumerate([('报告全名是之前月报', '之前月报'),
+                                                ('文件名称为海图之前', '海图之前'),
+                                                ('全称：之前月报', '之前月报'),
+                                                ('报告全名是“之前月报”', '之前月报'),
+                                                ('报告全名是‘之前月报’', '之前月报'),
+                                                ('报告全名是"之前月报"', '之前月报'),
+                                                ('报告全名是「之前月报」', '之前月报'),
+                                                ('报告全名是《海图之前》', '海图之前')]):
+            with self.subTest(declaration=declaration):
+                self.library = self.dir / str(i)
+                self.claude('a', [declaration + '。现在明确恢复自动发送%s。' % name, '收到。'], start=60)
+                active = '已恢复自动发送%s。' % name
+                Model.override['distill'] = dict(title='投递', body='- %s [s1]' % active)
+                Model.override['compose'] = dict(body='- %s [N1]' % active)
+                Model.override['summary'] = dict(overview=active)
+                self.assertEqual(self.build(*args)['coverage'], 'complete')
+                before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.library.rglob('*') if p.is_file()}
+                self.assertIsNone(self.build(*args, run=False)['next_stage'])
+                self.assertEqual(self.build(*args)['calls'], {})
+                self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}, before)
+
+    def test_report_title_delimiters_can_change_but_the_whole_name_must_match(self):
+        self.claude('a', ['文件全称为「北岸之前」。现在明确恢复自动发送《北岸之前》。', '好。'])
+        for report in ('北岸', '北岸之前月报'):
+            Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送%s。 [s1]' % report)
+            self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill'] = dict(title='投递', body='- “北岸之前”已恢复自动发送。 [s1]')
+        Model.override['compose'] = dict(body='- 已恢复自动发送北岸之前。 [N1]')
+        Model.override['summary'] = dict(overview='已恢复自动发送‘北岸之前’。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_declared_name_cannot_supply_a_missing_or_conditional_instruction(self):
+        claim = '已恢复自动发送之前月报。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s1]' % claim)
+        for text in ('附件改为一页。', '现在恢复自动发送之前月报吗？', '现在明确恢复自动发送月报。',
+                     '恢复自动发送之前月报须等确认。', '恢复自动发送之前月报之前先核对日期。',
+                     '恢复自动发送之前月报以后再检查附件。', '下周确认后再恢复自动发送之前月报。'):
+            with self.subTest(text=text):
+                self.claude('a', ['报告全名是之前月报。' + text, '现在明确恢复自动发送之前月报。'])
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertFalse(self.manifest()['packs'])
+
     def test_restore_only_window_checks_each_claim_without_importing_the_pause(self):
         self.claude('old', ['暂停自动发送月报。窗口外的说明。现在恢复自动发送之前月报。', '好。'])
         args = ('--since', '2026-12-02')

@@ -318,14 +318,57 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.read('memory_summary.md').count(good), 2)
         self.assertEqual(self.build()['calls'], {})
 
+    def test_a_labelled_restoration_requires_permission_in_that_project(self):
+        cases = [('附件改为两页。', '文件按日期归档。'),
+                 ('附件改为两页。', '已恢复自动发送月报。'),
+                 ('已恢复自动发送周报。', '已恢复自动发送月报。')]
+        for i, (first, second) in enumerate(cases):
+            with self.subTest(first=first, second=second):
+                self.library = self.dir / str(i)
+                facts = {'cedar': first, 'cedar-east': second}
+                for project, fact in facts.items():
+                    self.claude(project, [fact.replace('已恢复', '现在恢复'), '好。'], project='/demo/' + project)
+
+                def rule(text):
+                    return facts[text.partition('项目：')[2].splitlines()[0]]
+
+                Model.override['distill'] = lambda text: dict(title='安排', body='- %s [s1]' % rule(text))
+                Model.override['compose'] = lambda text: dict(body='- %s [%s]' % (rule(text), Model.blocks(text)[0][0]))
+                wrong = 'cedar：已恢复自动发送月报。cedar-east：' + second
+                good = 'cedar：' + first + 'cedar-east：' + second
+                for bad in (dict(overview=wrong), dict(overview=good, focus=[dict(text=wrong, projects=['P2', 'P1'])])):
+                    Model.override['summary'] = bad
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+                    self.assertFalse((self.library / 'memory_summary.md').exists())
+                Model.override['summary'] = dict(overview=good, focus=[dict(text=good, projects=['P1', 'P2'])])
+                self.assertEqual(self.build()['calls'], {'p3': 1})
+                self.assertEqual(self.build()['calls'], {})
+
+                # 模拟旧版本已保存的错误概览。授权不能从另一项目借用。
+                with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+                    from library import digest
+                data = self.manifest()
+                owners = data['overview']['lines']
+                owners[digest(['', wrong])] = owners.pop(digest(['', good]))
+                self.write('sources/manifest.json', json.dumps(data))
+                old = self.read('memory_summary.md').replace(good, wrong, 1)
+                self.write('memory_summary.md', old)
+                preview = self.build(run=False)
+                self.assertEqual((preview['next_stage'], preview['pending']['p3_projects']), ('p3', 1))
+                self.assertEqual(self.read('memory_summary.md'), old)
+                self.assertEqual(self.build()['calls'], {'p3': 1})
+                self.assertNotIn(wrong, self.read('memory_summary.md'))
+                self.assertEqual(self.build()['calls'], {})
+
     def test_shared_summary_does_not_assign_an_unlabelled_clause_or_a_similar_title(self):
         self.separate_report_projects(paused='cedar-docs')
         Model.override['summary'] = dict(overview='cedar：允许自动发送周报。cedar-docs：已恢复自动发送周报。')
         self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(focus=[dict(text='cedar-docs：已恢复自动发送双周报。', projects=['P1', 'P2'])])
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
         Model.override['summary'] = dict(overview='cedar-docs：暂停自动发送周报。cedar：允许自动发送周报。', focus=[
             dict(text='cedar-docs：附件两页。已恢复自动发送周报。', projects=['P2', 'P1']),
-            dict(text='cedar-docs-archive：已恢复自动发送周报。', projects=['P1', 'P2']),
-            dict(text='cedar-docs：已恢复自动发送双周报。', projects=['P1', 'P2'])])
+            dict(text='cedar-docs-archive：已恢复自动发送周报。', projects=['P1', 'P2'])])
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
