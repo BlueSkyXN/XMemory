@@ -1021,6 +1021,18 @@ def withdrawal_refs(library, text, shared=()):
                 entry = library.source(marker)
                 rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
                 evidence[marker] = delivery_evidence(rows)
+        if history:
+            # “周报此前暂停发送”可指周报。优先保留原话中的完整名称，时间词只在
+            # 前置主语能唯一对应本行所引暂停时才可省去，不改变后面的恢复依据核对。
+            scopes = {hold.scope for marker in refs.values() for hold in evidence[marker][0].values() if hold.scope}
+            for part in held_clauses(line):
+                subject = re.fullmatch(r'(\w+)暂停(?:自动)?发送', REF.sub('', part).strip(' -*'))
+                if subject and subject[1] not in scopes:
+                    names = {name for name in scopes for when in ('此前', '之前')
+                             if subject[1] in (when + name, name + when)}
+                    if len(names) == 1:
+                        paused.update(names)
+        for marker in cited.values():
             holds, restores = evidence[marker]
             unmatched.difference_update(restores)
             if not refs:

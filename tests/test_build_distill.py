@@ -330,6 +330,40 @@ class DistillTests(NoteBuildFixture):
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def test_past_time_words_do_not_change_the_report_named_in_history(self):
+        self.claude('a', ['允许自动发送周报。', '好。', '先别发。现在明确恢复自动发送周报。', '收到。'])
+        Model.override['compose'] = dict(body='- 已恢复自动发送周报。 [N1]')
+        for i, history in enumerate(('周报此前暂停发送', '之前周报暂停自动发送', '周报之前暂停发送')):
+            with self.subTest(history=history):
+                self.library = self.dir / str(i)
+                Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送周报。 [s1]\n'
+                                                 '### 经过\n- %s。 [s1]' % history)
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_history_time_words_cannot_authorize_or_rename_a_report(self):
+        for later, history in [('先别发。', '周报此前暂停发送'),
+                               ('现在恢复自动发送周报。先别发。', '周报此前暂停发送'),
+                               ('先别发。现在恢复自动发送双周报。', '周报此前暂停发送'),
+                               ('先别发。现在恢复自动发送周报。', '双周报此前暂停发送'),
+                               ('先别发。现在恢复自动发送周报。', '暂停发送此前周报')]:
+            with self.subTest(later=later, history=history):
+                self.claude('a', ['允许自动发送周报。', '好。', later, '收到。'])
+                Model.override['distill'] = dict(title='投递', body='- 已恢复自动发送周报。 [s1]\n'
+                                                 '### 经过\n- %s。 [s1]' % history)
+                result = self.build(code=3)
+                self.assertEqual((result['next_stage'], result['errors']), ('p2', {'invalid_answer': 1}))
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+
+    def test_one_history_clause_cannot_cover_two_explicitly_named_reports(self):
+        self.claude('a', ['暂停自动发送周报。暂停自动发送此前周报。', '好。',
+                          '现在恢复自动发送周报。现在恢复自动发送此前周报。', '收到。'])
+        current = '- 已恢复自动发送周报。已恢复自动发送此前周报。 [s1]\n'
+        Model.override['distill'] = dict(title='投递', body=current + '### 经过\n- 此前周报暂停发送。 [s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill'] = dict(title='投递', body=current + '### 经过\n- 周报此前暂停发送。暂停发送此前周报。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+
     def test_a_later_hold_is_checked_and_replayed_at_its_actual_message_offset(self):
         self.claude('a', ['附件换成表格。\n暂停自动发送日报。仍按原版式。', '明白。'])
         self.build('--no-model')
