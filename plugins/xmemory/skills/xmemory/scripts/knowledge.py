@@ -1,6 +1,7 @@
 """P3 按项目核对笔记、补充有效知识、处理更正并维护入口。"""
-from collections import defaultdict
+from collections import Counter, defaultdict
 import re
+from typing import NamedTuple
 
 from library import digest
 from model import MARK
@@ -34,6 +35,7 @@ SUMMARY = MARK + ''' 你负责给记忆库的总摘要补充导航。输入是�
 SECTION = re.compile(r'^<!-- project:([^\n]+?) -->\n## ([^\n]+)\n(.*?)(?=^<!-- project:|^ {0,3}#{1,2}(?:[ \t]|$)|\Z)', re.S | re.M)
 DEFINITION = re.compile(r'^\[(N\d+)\]: (\S+)\n?', re.M)
 ARCHIVE = '### 已失效'
+SUMMARY_WARNING = '摘要中有已暂停的许可，请先查主记忆。'
 
 
 def note_date(text):
@@ -346,7 +348,7 @@ def saved_overview(library, entry):
 def pending(library, options, report):
     """只读计算各项目待更新的章节、摘要与依据缺口。"""
     current, eligible, dates, _, todo, blocked = prepare(library, options, report, preview=True)
-    known, stale = summary_state(library, current, eligible)
+    known, stale = summary_state(library, *summary_checks(current, eligible))
     blocked.update(stale)
     tokens = summary_tokens(library, current, eligible, dates)
     fresh = {key: len(paths) for key, paths, _ in todo}
@@ -356,6 +358,17 @@ def pending(library, options, report):
 
 def pending_line(key, title, message):
     return '- [%s](MEMORY.md#%s) 的%s<!-- xmemory:p3:%s -->' % (title, anchor(title), message, digest(key))
+
+
+class PendingNotice(NamedTuple):
+    message: str
+    owners: list
+
+
+def pending_row(key, title, reason):
+    if isinstance(reason, PendingNotice):
+        return pending_line(key, title, reason.message), reason.owners
+    return pending_line(key, title, reason), [key]
 
 
 def mark_pending(library, upstream):
@@ -369,8 +382,8 @@ def mark_pending(library, upstream):
     previous = library.overview.get('lines', {})
     blocked = {}
     for key in sorted(upstream.keys() & current.keys()):
-        line = pending_line(key, current[key][0], upstream[key])
-        if line not in present or previous.get(digest(['## 待处理', line])) != [key]:
+        line, owners = pending_row(key, current[key][0], upstream[key])
+        if line not in present or previous.get(digest(['## 待处理', line])) != owners:
             blocked[key] = upstream[key]
     if blocked:
         for key in blocked:
@@ -500,53 +513,84 @@ def summary_restrictions(body):
     return revoked, paused
 
 
-def summary_conflict(text, title, restrictions):
-    # 摘要提示要求写项目名。仅移除本条依据对应的标题，不略过其他项目或“此前”等限定。
-    revoked, paused = restrictions
-    prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
-    for part in re.split(r'[。；;！!\n]', text):
-        sentence = prefix.sub('', part.strip())
-        if sentence in revoked:
-            return True
-        if paused and not DELIVERY_QUESTION.search(sentence) and paused.intersection(asserted_permissions(sentence)):
-            return True
-    return False
+def summary_checks(current, eligible):
+    """标题可手工修改。按全部章节判断是否重名，只核对本轮可用的项目。"""
+    counts = Counter(title.strip().casefold() for title, _ in current.values())
+    checks = {key: (title, *summary_restrictions(body)) for key, (title, body) in current.items() if key in eligible}
+    return checks, counts
 
 
-def summary_state(library, current, eligible):
-    """旧入口可能仍写着已暂停的许可。仅核对能按内容指纹和单项目归属认出的生成行。"""
+def summary_conflicts(text, refs, checks, titles):
+    """只返回与自身章节冲突的项目，不把合写一行的其他项目也判为暂停。"""
+    owners = set(refs)
+    shared = len(owners) > 1
+    labelled = defaultdict(list)
+    if shared:
+        # 先取冒号前的完整标题，再切出对应分句。标题本身也可能含逗号或以 P1 开头。
+        for title, clause in re.findall(r'(?:^|[。；;！!\n，,])\s*([^：:。；;！!\n]+)[：:]([^。；;！!\n，,]+)', text):
+            name = title.strip().casefold()
+            if name not in titles:
+                name = re.sub(r'^p\d+\s+', '', name)
+            labelled[name].append(clause.strip())
+    for ref in owners & checks.keys():
+        title, revoked, paused = checks[ref]
+        if shared:
+            # 合写时只认当前明确暂停的对象。历史里的许可原句可能在更晚的恢复后重新适用。
+            name = title.strip().casefold()
+            if titles[name] != 1 or not paused:
+                continue
+            sentences = labelled.get(name, ())
+        else:
+            prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
+            sentences = (prefix.sub('', part.strip()) for part in re.split(r'[。；;！!\n]', text))
+        for sentence in sentences:
+            if (not shared and sentence in revoked) or (paused and not DELIVERY_QUESTION.search(sentence)
+                                                       and paused.intersection(asserted_permissions(sentence))):
+                yield ref
+                break
+
+
+def summary_state(library, checks, titles):
+    """旧入口可能仍写着已暂停的许可。只核对内容指纹和项目归属仍可确认的生成行。"""
     entry = library.text('memory_summary.md')
     if not entry:
         return {}, {}
     saved = saved_overview(library, entry)
-    restrictions = {key: summary_restrictions(current[key][1]) for key in eligible if key in current}
-    stale = {}
-    if any(revoked or paused for revoked, paused in restrictions.values()):
+    stale = defaultdict(set)
+    if any(revoked or paused for _, revoked, paused in checks.values()):
         heading = ''
         for line in entry.splitlines():
             if line.startswith('## '):
                 heading = line
-            if heading not in ('', '## 近期重点'):
+            if heading not in ('', '## 近期重点', '## 待处理'):
                 continue
             owners = saved.get('lines', {}).get(digest([heading, line]), [])
-            if len(owners) == 1 and owners[0] in restrictions:
-                text = line[2:].rpartition('（[')[0] if heading else line
-                if summary_conflict(text, current[owners[0]][0], restrictions[owners[0]]):
-                    stale[owners[0]] = '摘要中有已暂停的许可，请先查主记忆。'
-    return saved.get('projects', {}), stale
+            if not owners:
+                continue
+            if heading == '## 待处理':
+                # 待处理行的首项是需更正的项目，其余是重写合并摘要时需要的共同依据。
+                key = owners[0]
+                if len(owners) > 1 and key in checks and line == pending_line(key, checks[key][0], SUMMARY_WARNING):
+                    stale[key].update(owners)
+                continue
+            text = line[2:].rpartition('（[')[0] if heading else line
+            for key in summary_conflicts(text, owners, checks, titles):
+                stale[key].update(owners)
+    return saved.get('projects', {}), {k: PendingNotice(SUMMARY_WARNING, [k, *sorted(v - {k})])
+                                      for k, v in stale.items()}
 
 
-def checked_summary(got, restrictions, include_intro):
+def checked_summary(got, checks, titles, include_intro):
     def check(text, refs):
         check_current_state(text)
-        if isinstance(refs, list) and refs and isinstance(refs[0], str) and all(r == refs[0] for r in refs):
-            if refs[0] in restrictions and summary_conflict(text, *restrictions[refs[0]]):
+        if isinstance(refs, list) and refs and all(isinstance(r, str) and r in checks for r in refs):
+            if any(summary_conflicts(text, refs, checks, titles)):
                 raise Failure('invalid_answer', '摘要与已暂停的投递许可冲突，请按本项目的当前条目重写')
 
     intro = safe(got.get('overview'), 400)
     if not intro and not any(isinstance(got.get(name), list) and got[name] for name in ('focus', 'habits')):
         raise Failure('invalid_answer', '摘要没有返回可用内容')
-    check(intro, list(restrictions) if include_intro else [])
+    check(intro, list(checks) if include_intro else [])
     if isinstance(got.get('focus'), list):
         for item in got['focus'][:8]:
             if isinstance(item, dict):
@@ -555,7 +599,8 @@ def checked_summary(got, restrictions, include_intro):
 
 
 def overview(library, calls, options, current, eligible, dates, report):
-    known, stale = summary_state(library, current, eligible)
+    checks, titles = summary_checks(current, eligible)
+    known, stale = summary_state(library, checks, titles)
     if not known:
         library.overview.setdefault('projects', {}).clear()
     if stale:
@@ -563,13 +608,15 @@ def overview(library, calls, options, current, eligible, dates, report):
     tokens = summary_tokens(library, current, eligible, dates)
     pending = sorted((k for k in tokens if k in stale or known.get(k) != tokens[k]),
                      key=lambda k: (dates.get(k, ''), k), reverse=True)
-    titles = digest({key: title for key, (title, _) in current.items()})
-    if not pending and tokens and library.overview.get('titles') != titles:
+    title_digest = digest({key: title for key, (title, _) in current.items()})
+    if not pending and tokens and library.overview.get('titles') != title_digest:
         write_summary(library, current, defaultdict(list), set(), dates, eligible, completed={})
         library.save()
     while pending:
         labels, blocks, remaining = {}, [], options.budget
-        for key in pending:
+        # 只补入合写行中本轮可见的项目作上下文，不重置它们自己的进度和独立重点。
+        context = {k for owner in pending if owner in stale for k in stale[owner].owners if k in tokens} - set(pending)
+        for key in pending + sorted(context):
             label = 'P%d' % (len(labels) + 1)
             title, body = current[key]
             block = '===== %s | %s | 最近 %s\n%s\n\n' % (label, title, dates.get(key) or '未知', REF.sub('', body.partition(ARCHIVE)[0]))
@@ -581,9 +628,10 @@ def overview(library, calls, options, current, eligible, dates, report):
             remaining -= size
         if not blocks:
             raise Failure('input_too_large', '单个章节超出摘要请求上限，请提高 --budget 或分拆章节')
-        restrictions = {ref: (current[key][0], summary_restrictions(current[key][1])) for ref, key in labels.items()}
+        batch = {ref: checks[key] for ref, key in labels.items()}
+        refreshed = set(pending[:len(labels)])
         complete = len(labels) == len(current)
-        got = calls.ask('p3', SUMMARY, ''.join(blocks), lambda value: checked_summary(value, restrictions, complete))
+        got = calls.ask('p3', SUMMARY, ''.join(blocks), lambda value: checked_summary(value, batch, titles, complete))
         lines = defaultdict(list)
         if complete:
             intro = safe(got.get('overview'), 400).replace('\n', ' ')
@@ -597,8 +645,10 @@ def overview(library, calls, options, current, eligible, dates, report):
                     report['dropped'] += 1
                     continue
                 keys = list(dict.fromkeys(labels[p] for p in refs))
+                if not refreshed.intersection(keys):
+                    continue
                 text = safe(item.get('text'), 200).replace('\n', ' ')
-                if name == 'focus':
+                if name == 'focus' and re.split(r'[：:]', text, 1)[0].strip().casefold() not in titles:
                     for ref in refs:
                         title = current[labels[ref]][0]
                         text = re.sub(r'^' + re.escape(ref) + r'\s+(?=' + re.escape(title) + ')', '', text)
@@ -607,8 +657,8 @@ def overview(library, calls, options, current, eligible, dates, report):
                     continue
                 links = '、'.join('[%s](MEMORY.md#%s)' % (current[k][0], anchor(current[k][0])) for k in keys)
                 lines[heading].append(('- %s（%s）' % (text, links), keys))
-        write_summary(library, current, lines, set(labels.values()), dates, eligible,
-                      completed={key: tokens[key] for key in labels.values()})
+        write_summary(library, current, lines, refreshed, dates, eligible,
+                      completed={key: tokens[key] for key in refreshed})
         library.save()
         pending = pending[len(labels):]
 
@@ -630,9 +680,8 @@ def write_summary(library, current, lines, refreshed, dates, eligible, *, pendin
         next_overview['projects'] = {**library.overview.get('projects', {}), **completed}
         next_overview['titles'] = digest({key: title for key, (title, _) in current.items()})
     if pending:
-        for key, message in pending.items():
-            line = pending_line(key, current[key][0], message)
-            lines['## 待处理'].append((line, [key]))
+        for key, reason in pending.items():
+            lines['## 待处理'].append(pending_row(key, current[key][0], reason))
     indexed = set(pending) if pending else {k for k in current if k not in library.projects or
                                            (k in dates and (not refreshed or k in refreshed))}
     for key in sorted(indexed, key=lambda k: (dates.get(k, ''), k), reverse=True):
@@ -663,7 +712,8 @@ def write_summary(library, current, lines, refreshed, dates, eligible, *, pendin
                 continue
             if heading == '## 索引' and owners and (indexed.intersection(owners) or current.keys().isdisjoint(owners)):
                 continue
-            if heading != '## 索引' and refreshed.intersection(owners):
+            affected = owners[:1] if heading == '## 待处理' else owners
+            if heading != '## 索引' and refreshed.intersection(affected):
                 # 任何一个项目变化，旧综合结论都需失效。已核实的通用要求只复核本轮改动的依据。
                 text = line[2:].rpartition('（[')[0]
                 if heading != '## 通用协作习惯' or not text:

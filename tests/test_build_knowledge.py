@@ -282,6 +282,146 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.build()['coverage'], 'complete')
         self.assertEqual(self.build()['calls'], {})
 
+    def separate_report_projects(self, paused='cedar'):
+        rules = {name: ('暂停' if name == paused else '允许') + '自动发送周报。'
+                 for name in ('cedar', 'cedar-docs')}
+        for i, (name, rule) in enumerate(rules.items()):
+            self.claude('talk%d' % i, [rule, '好。'], project='/demo/' + name, start=60 * i)
+
+        def rule(text):
+            return rules[text.partition('项目：')[2].splitlines()[0]]
+
+        Model.override['distill'] = lambda text: dict(title='周报', body='- %s [s1]' % rule(text))
+        Model.override['compose'] = lambda text: dict(body='- %s [%s]' % (rule(text), Model.blocks(text)[0][0]))
+
+    def test_shared_summary_checks_each_explicit_project_against_its_own_chapter(self):
+        self.separate_report_projects()
+        allowed = 'cedar-docs：允许自动发送周报。'
+        wrong = 'cedar：已恢复自动发送周报。'
+        Model.override['summary'] = dict(overview=allowed + wrong)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        chapter = self.read()
+        self.assertIn('暂停自动发送周报', chapter)
+        self.assertIn('允许自动发送周报', chapter)
+        Model.calls.clear()
+        Model.override['summary'] = dict(overview='分别执行。', focus=[
+            dict(text='Cedar: 允许自动发送周报；' + allowed, projects=['P2', 'P1'])])
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        Model.override['summary'] = dict(overview='P2 ' + wrong + 'P1 ' + allowed)
+        self.assertEqual(self.build('--stage', 'p3', code=3)['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'memory_summary.md').exists())
+        good = 'cedar：暂停自动发送周报。' + allowed
+        Model.override['summary'] = dict(overview=good, focus=[dict(text=good, projects=['P1', 'P2'])])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['summary'] * 5)
+        self.assertEqual(self.read(), chapter)
+        self.assertEqual(self.read('memory_summary.md').count(good), 2)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_shared_summary_does_not_assign_an_unlabelled_clause_or_a_similar_title(self):
+        self.separate_report_projects(paused='cedar-docs')
+        Model.override['summary'] = dict(overview='cedar：允许自动发送周报。cedar-docs：已恢复自动发送周报。')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview='cedar-docs：暂停自动发送周报。cedar：允许自动发送周报。', focus=[
+            dict(text='cedar-docs：附件两页。已恢复自动发送周报。', projects=['P2', 'P1']),
+            dict(text='cedar-docs-archive：已恢复自动发送周报。', projects=['P1', 'P2']),
+            dict(text='cedar-docs：已恢复自动发送双周报。', projects=['P1', 'P2'])])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_duplicate_project_titles_are_not_evidence_of_shared_summary_ownership(self):
+        self.separate_report_projects()
+        self.build('--max-calls', 4, '--workers', 1, code=3)
+        original = self.read().replace('## cedar-docs\n', '## Cedar\n')
+        self.write('MEMORY.md', original)
+        Model.override['summary'] = dict(overview='cedar：允许自动发送周报。', focus=[
+            dict(text='Cedar：已恢复自动发送周报。', projects=['P1', 'P2'])])
+        Model.calls.clear()
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['summary'])
+        self.assertEqual(self.read(), original)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_shared_summary_can_report_a_later_reinstatement_in_different_words(self):
+        self.permission_then_hold()
+        self.build()
+        self.claude('c', ['现在恢复自动投递日报。', '好。'], start=120)
+        self.claude('d', ['允许自动投递日报。', '好。'], project=fixture.BIRCH, start=180)
+        Model.override['distill'] = lambda text: (
+            dict(title='投递', body='- 已恢复自动投递日报。 [s1]\n### 经过\n- 暂停投递日报。 [S2]\n'
+                 '- 允许自动投递日报。 [S1]') if text.startswith('项目：cedar\n') else
+            dict(title='日报', body='- 允许自动投递日报。 [s1]'))
+        Model.override['compose'] = lambda text: (
+            dict(body='- 已恢复自动投递日报。 [N1]\n### 已失效\n- 2026-12-03：暂停投递日报 → 已恢复自动投递日报 [N1]')
+            if text.startswith('项目：cedar\n') else dict(body='- 允许自动投递日报。 [N2]'))
+        text = 'cedar：允许自动投递日报。birch：允许自动投递日报。'
+        Model.override['summary'] = dict(overview=text, focus=[dict(text=text, projects=['P1', 'P2'])])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertIn('已恢复自动投递日报。 [N1]', self.read())
+        self.assertEqual(self.read('memory_summary.md').count(text), 2)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_shared_summary_does_not_truncate_a_longer_project_title(self):
+        self.separate_report_projects()
+        for index, title in enumerate(('P1 cedar', 'P2 cedar', '副本，cedar')):
+            with self.subTest(title=title):
+                self.library = self.dir / str(index)
+                self.build('--max-calls', 4, '--workers', 1, code=3)
+                self.write('MEMORY.md', self.read().replace('## cedar-docs\n', '## %s\n' % title))
+                text = '%s：允许自动发送周报。cedar：暂停自动发送周报。' % title
+                Model.override['summary'] = dict(overview=text, focus=[dict(text=text, projects=['P1', 'P2'])])
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.read('memory_summary.md').count(text), 2)
+                self.assertEqual(self.build('--project', 'cedar', run=False)['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_reopen_only_the_generated_shared_summary_and_resume_after_interruption(self):
+        self.separate_report_projects()
+        correct = 'cedar：暂停自动发送周报。cedar-docs：允许自动发送周报。'
+        wrong = correct.replace('暂停', '已恢复')
+        separate = 'cedar-docs：允许自动发送周报。附件用表格。'
+        Model.override['summary'] = dict(overview=correct, focus=[dict(text=correct, projects=['P2', 'P1']),
+                                                                 dict(text=separate, projects=['P1'])])
+        self.build()
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from library import digest
+        entry = 'memory_summary.md'
+        data = self.manifest()
+        ownership = data['overview']['lines']
+        for line in self.read(entry).splitlines():
+            if correct in line:
+                heading = '## 近期重点' if line.startswith('- ') else ''
+                ownership[digest([heading, line.replace(correct, wrong)])] = ownership.pop(digest([heading, line]))
+        self.write('sources/manifest.json', json.dumps(data))
+        manual = '人工备注：' + wrong
+        old = self.read(entry).replace(correct, wrong) + '\n' + manual + '\n'
+        self.write(entry, old)
+        chapter = self.read()
+        Model.calls.clear()
+        preview = self.build(run=False)
+        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 0))
+        self.assertEqual(preview['pending']['p3_projects'], 1)
+        self.assertEqual(self.read(entry), old)
+        self.assertFalse(Model.calls)
+        self.assertEqual(self.build('--project', 'cedar-docs')['calls'], {})
+        self.assertEqual(self.read(entry), old)
+        self.assertEqual(self.build('--stage', 'p2')['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview=wrong)
+        self.assertEqual(self.build('--stage', 'p3', '--max-calls', 1, code=3)['next_stage'], 'p3')
+        self.assertIn('待处理', self.read(entry))
+        self.assertEqual(self.read(entry).count(wrong), 1)
+        self.assertIn(separate, self.read(entry))
+        self.assertNotIn('[cedar-docs]', self.read(entry).partition('## 待处理')[2])
+        self.assertEqual(self.build('--stage', 'p1')['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview=correct, focus=[dict(text=correct, projects=['P2', 'P1'])])
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertEqual(self.stages(), ['summary', 'summary'])
+        self.assertEqual(self.read(), chapter)
+        self.assertIn(manual, self.read(entry))
+        self.assertEqual(self.read(entry).count(correct), 2)
+        self.assertIn(separate, self.read(entry))
+        self.assertEqual(self.build()['calls'], {})
+
     def test_the_hold_in_the_note_cannot_be_reassigned_in_the_chapter(self):
         self.claude('a', ['允许自动发送日报和周报。', '好。', '暂停自动发送日报。', '收到。'])
         Model.override['distill'] = dict(title='投递', body='- 暂停发送日报。 [s1]\n- 允许自动发送周报。 [s1]')
