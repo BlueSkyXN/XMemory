@@ -39,6 +39,10 @@
 
 从 1.18.0 的 `collect` 进度接续，补提一次漏掉的插话后，正常重复运行和 `--recheck` 都不重复提取。样本使用文件清单，其 `file_metadata_partial` 警告仍在，整体报告保留 `incomplete_inventory`，单条补提成功不能证明全部会话均已覆盖。
 
+反向换版也用原件不变的样本复核。用户先允许发送日报，09:04 插话暂停，09:10 补充封面要求。两次均截止到 09:08。旧读取器漏掉两条插话时，曾因没有可裁掉的消息而把窗口内的暂停也丢掉。修订后，P1 按请求的起止时间核对旧材料，保留暂停并提示检查读取器。另测了放宽和收窄范围、没有窗口外插话、用户实际更正原件等对照。
+
+同一条指令分别以插话和普通消息保存时，交换两份记录的顺序，并在 Client Readers 0.10.0 和 0.11.0 之间往返。已核实对应关系的副本只产生一条候选。两条独立输入即使同文同时，也保留各自的出处。调用失败后换版仍需确认重试，实际修改指令后只提取变化的片段。
+
 回归用例见[增量采集与读取器升级](../tests/test_collection.py)、[主题归纳与断点](../tests/test_build_distill.py)和[章节与入口](../tests/test_build_knowledge.py)。在仓库根目录运行 `python3 -B -m unittest tests.test_collection tests.test_build_distill tests.test_build_knowledge -v`。
 
 ## 1.19.0 发布前验证

@@ -687,9 +687,9 @@ def _store(client, library, report, preview, meta, entry, kept, pipeline):
     old = library.sessions.get(client + ':' + sid, {})
     previous = None
     if (entry.get('reader_revision') and old.get('reader_revision') != entry['reader_revision']
-            and old.get('stamp') == entry['stamp'] and old.get('window') == entry['window']
-            and old.get('file') and library.file(old['file']).is_file()):
-        # 原件和范围没变，换回不能识别插话的读取器时，不用残缺结果覆盖已有依据。
+            and old.get('stamp') == entry['stamp'] and old.get('file') and library.file(old['file']).is_file()):
+        # sessions 已用请求边界确认旧材料全部在范围内。window 只记录实际裁剪，
+        # 旧读取器漏掉窗口外的插话也会让它变空，不能据此放弃核对窗口内的依据。
         previous = library.rows(old['file'])
         required = {ref for row in previous if (ref := queued_prompt_ref(row))}
         if required and not required.issubset(map(queued_prompt_ref, kept)):
