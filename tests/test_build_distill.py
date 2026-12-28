@@ -613,6 +613,58 @@ class DistillTests(NoteBuildFixture):
         self.assertEqual(note.read_text(encoding='utf-8'), correct)
         self.assertEqual(self.build()['calls'], {})
 
+    def test_declared_title_has_priority_over_question_words(self):
+        for i, title in enumerate(('是否达标日报', '能否按时交付周报')):
+            for j, quoted in enumerate((title, '《%s》' % title)):
+                with self.subTest(name=quoted):
+                    self.library = self.dir / str(i) / str(j)
+                    field = '报告全名是%s。' % quoted
+                    self.claude('a', [field + '允许自动发送%s。暂停自动发送%s。' % (title, title), '好。'])
+                    Model.override['distill'] = dict(title='投递', body='- 允许自动发送%s。 [s1]' % title)
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                    Model.override['distill']['body'] = '- 暂停自动发送%s。 [s1]\n- 已恢复自动发送%s。 [s1]' % (quoted, title)
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                    self.claude('a', [field + '现在明确恢复自动发送%s。' % title, '好。'])
+                    Model.override['distill']['body'] = '- 已恢复自动发送%s。 [s1]' % quoted
+                    Model.override['compose'] = dict(body='- 已恢复自动发送%s。 [N1]' % title)
+                    Model.override['summary'] = dict(overview='已恢复自动发送%s。' % title)
+                    self.assertEqual(self.build()['coverage'], 'complete')
+                    self.assertEqual(self.build()['calls'], {})
+
+    def test_expansion_needs_a_user_change_after_the_limit(self):
+        limit = '暂停发送日报。恢复发送后，收件范围仅限编审组。'
+        change = '收件范围扩大到运营组。'
+        current = '- 暂停发送日报。 [s1]\n- 恢复后，%s [s1]' % change
+        Model.override['distill'] = dict(title='日报', body=current)
+        for i, text in enumerate((limit, change + limit, limit + change + '收件范围改为审核组。', limit + '收件范围扩大到运营组吗？',
+                                   limit + '如果收件范围扩大到运营组，须另外确认。')):
+            with self.subTest(text=text):
+                self.library = self.dir / str(i)
+                self.claude('a', [text, change])
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.claude('a', [limit + '现在明确将' + change, '好。'])
+        Model.override['compose'] = dict(body=current.replace('[s1]', '[N1]'))
+        Model.override['summary'] = dict(overview='暂停发送日报。恢复后，' + change)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_recipient_change_needs_its_own_citation_and_must_still_apply(self):
+        limit, change = '收件范围仅限编审组。', '收件范围扩大到运营组。'
+        self.claude('a', ['暂停发送日报。' + limit, '好。'])
+        self.claude('b', ['附件换为表格。', change], start=60)
+        body = '- 暂停发送日报。 [s1]\n- 恢复后，%s [s2]' % change
+        Model.override['distill'] = dict(title='投递', body=body)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.claude('b', ['现在明确将' + change, '好。'], start=60)
+        Model.override['compose'] = dict(body='- 暂停发送日报。 [N1]\n- 恢复后，%s [N1]' % change)
+        Model.override['summary'] = dict(overview='暂停发送日报。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+        self.library = self.dir / 'retracted'
+        self.claude('c', [limit, '收到。'], start=120)
+        Model.override['distill']['body'] = body + '\n### 经过\n- 复核收件人。 [s3]'
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+
     def test_a_delivery_status_or_condition_is_not_a_new_decision(self):
         self.claude('a', ['暂停发送是否已落实尚未确认。暂停发送不影响生成。恢复发送后，收件范围另行核对。', '好。'])
         Model.override['distill'] = dict(title='核对', body='- 仍需确认执行状态。 [s1]')

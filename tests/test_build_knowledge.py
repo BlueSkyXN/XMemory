@@ -150,6 +150,53 @@ class KnowledgeTests(NoteBuildFixture):
                 else:
                     self.assertEqual(self.build(code=3)['next_stage'], 'p3')
 
+    def test_a_delivery_comment_cannot_hide_a_restoration_in_the_next_clause(self):
+        self.claude('a', ['暂停自动发送日报。生成照旧。', '收到。'])
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送日报。 [N1]')
+        for sep in ('，', ',', '。', '；', ';'):
+            for clause in ('已恢复自动发送日报。', '日报已恢复自动发送。', '现已恢复自动发送日报。'):
+                with self.subTest(sep=sep, clause=clause):
+                    text = '暂停发送不影响生成' + sep + clause
+                    Model.override['summary'] = dict(focus=[dict(text=text, projects=['P1'])])
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview='暂停发送是否落实尚未确认，已恢复自动发送日报。')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview='此前，已恢复自动发送日报。暂停发送不影响生成，日报仍暂停自动发送。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_report_beginning_with_a_question_word_cannot_be_restored_in_p3(self):
+        self.claude('a', ['报告全名是《能否交付周报》。暂停自动发送《能否交付周报》。', '好。'])
+        hold = '暂停自动发送《能否交付周报》。'
+        extra = '已恢复自动发送能否交付周报。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s1]' % hold)
+        Model.override['compose'] = dict(body='- %s [N1]\n- %s [N1]' % (hold, extra))
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['compose'] = dict(body='- %s [N1]' % hold)
+        Model.override['summary'] = dict(overview=extra)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview=hold)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_recovery_conditions_must_not_widen_an_explicit_recipient_limit(self):
+        hold, limit = '暂停自动发送日报。', '收件范围仅限编审组。'
+        self.claude('a', [hold + '恢复发送后，' + limit, '好。'])
+        Model.override['distill'] = dict(title='日报', body='- %s [s1]\n- %s [s1]' % (hold, limit))
+        for prefix in ('恢复发送后，', '恢复后，', ''):
+            with self.subTest(prefix=prefix):
+                wrong = prefix + '收件范围扩大到全员。'
+                Model.override['compose'] = dict(body='- %s [N1]\n- %s [N1]' % (hold, wrong))
+                self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- %s [N1]\n- 恢复发送后，%s [N1]' % (hold, limit))
+        Model.override['summary'] = dict(overview='恢复后，收件范围扩大到全员。')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        Model.override['summary'] = dict(overview=hold + '恢复后，' + limit)
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertEqual(self.build()['calls'], {})
+
     def test_delivery_comments_do_not_change_the_report_or_grant_permission(self):
         self.claude('a', ['暂停自动发送日报。', '好。'])
         Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')

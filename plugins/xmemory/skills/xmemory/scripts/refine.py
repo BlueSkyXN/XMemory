@@ -46,8 +46,13 @@ TITLE_FIELD = re.compile(r'[\w-]{0,30}(?:名|名称|全称|标题)\s*(?:是|为|
 RESTORE_CONDITION = re.compile(r'须|需|条件|要等|有待')
 TIME_WORD = re.compile(r'之前|以后')
 DELIVERY_QUESTION = re.compile(r'[?？]|(?:吗|么|呢)[。！!]*$')
-# 动作后面直接接疑问、影响说明或时间从句时，后文不是投递对象。带引号的名称照常取全名。
-DELIVERY_MODIFIER = re.compile(r'是否|能否|(?:并)?不(?:影响|等于|代表|意味着)|(?:前|后|之前|之后|时)(?=[。！!？?，,；;\s\[]|$)')
+# 疑问词也可能是标题开头。生成条目须有问句或执行状态的依据，不能只按前两个字略过对象。
+DELIVERY_MODIFIER = re.compile(r'(?:是否|能否)(?:已经?(?:落实|执行|生效)|[^。；;，,\n]*?(?:待|未)(?:确认|核实|核对))(?=[。！!？?，,；;\s\[]|$)|'
+                               r'(?:并)?不(?:影响|等于|代表|意味着)|(?:前|后|之前|之后|时)(?=[。！!？?，,；;\s\[]|$)')
+PAST_LABELS = ('此前', '之前', '历史', '当时')
+RECIPIENT = re.compile(r'(?:^|[。！!；;\n])\s*(?:[-*] )?(?:恢复(?:自动)?(?:发送|投递)?后[，,]\s*)?'
+                       r'(?:现在|明确|请|将|把)*收件范围(仅限|扩大到|扩大至|改为|调整为)'
+                       r'([^\s，,。！？!?；;\[\]]+)(?=\s*(?:[。！!；;]|$))', re.M)
 
 EXTRACT = MARK + ''' 你负责记忆流水线的第一道：单会话信息提取。只回答“这次会话发生了什么”，不评价长期价值。
 ''' + SAFE + '''
@@ -547,21 +552,26 @@ def delivery_comment(text):
 def delivery_evidence(rows, names=None):
     """按投递对象取用户最近一次直接暂停和明确恢复。追问、转贴和助手回答不覆盖决定。"""
     holds, restores, prior = {}, {}, ''
+    if names is None:
+        names = set()
     for row in rows:
         if row['role'] != 'user' or extract_parts.quoted(row):
             continue
-        if names is not None:
-            names.update(title[1:-1] for title in REPORT_TITLE.findall(row['text']))
+        names.update(title[1:-1] for title in REPORT_TITLE.findall(row['text']))
         # 逐句判断提问与指令，保留命中原句在消息内的位置，供同一时间的先后核对和断点续跑。
         for part in re.finditer(r'[^\s。！？!?；;][^。！？!?；;\n]*[。！？!?；;]?', row['text']):
             sentence = part[0].strip()
-            if DELIVERY_QUESTION.search(sentence) or delivery_comment(sentence):
+            if DELIVERY_QUESTION.search(sentence):
                 continue
             # 名称字段与实际指示分开取证。字段本身不能提供恢复许可。
-            if names is not None:
-                field = TITLE_FIELD.fullmatch(sentence.rstrip('。！!；;'))
-                if field:
-                    names.add(report_name(field[1]))
+            field = TITLE_FIELD.fullmatch(sentence.rstrip('。！!；;'))
+            if field:
+                names.add(report_name(field[1]))
+                continue
+            # 原话中的疑问词可能是标题的一部分。没有名称依据时，不能据此推断用户作了决定。
+            if delivery_comment(sentence) or re.search(DELIVERY + r'(?:是否|能否)', sentence):
+                if delivery_target(sentence) not in names:
+                    continue
             if WITHDRAWAL.match(sentence):
                 target = delivery_target(sentence) or ''
                 clause = re.split(r'(?<=[，,])', sentence, maxsplit=1)[0]
@@ -731,10 +741,10 @@ def restoration_rechecks(library, project):
     state = library.projects.get(project.casefold(), {})
     for path, saved in state.get('notes', {}).items():
         text = library.text(path)
-        if ('恢复' not in text and not HOLD.search(text)) or digest(text) != saved:
+        if ('恢复' not in text and '收件范围' not in text and not HOLD.search(text)) or digest(text) != saved:
             continue
         body, sources = split_note(text)
-        if not any(permission_clauses(body)) or not library.note_allowed(path, project, text):
+        if not (any(permission_clauses(body)) or recipient_changes(body)) or not library.note_allowed(path, project, text):
             continue
         review = withdrawal_refs(library, text)
         if review.unsupported or review.unresolved:
@@ -983,7 +993,7 @@ def restoration_clause(part):
     start, label = 0, ''
     for match in re.finditer(REPORT_TITLE.pattern + r'|[：:]|' + RESTORE_ACTION, part):
         if match[0].startswith('恢复'):
-            if label in ('此前', '之前', '历史', '当时'):
+            if label in PAST_LABELS:
                 return ''
             return part[start:].lstrip()
         if match[0] in ('：', ':'):
@@ -994,12 +1004,17 @@ def restoration_clause(part):
 
 def permission_clauses(text):
     """仅取写明投递许可的分句，别把同行另一事项的名称当作授权对象。"""
-    for part in re.split(r'[。！!；;，,\n]|(?<=[？?])', REF.sub('', text)):
-        part = restoration_clause(part.strip(' -*'))
-        if DELIVERY_QUESTION.search(part):
-            continue
-        if (re.search(DELIVERY, part) or STILL_ALLOWED.search(part)) and grants_permission(part):
-            yield part
+    for sentence in re.split(r'[。！!；;\n]|(?<=[？?])', REF.sub('', text)):
+        previous = ''
+        # “恢复，允许投递”是一个动作，保留它前面的限定语。
+        for clause in re.split(r'(?<!恢复)[，,]|[，,](?!允许)', sentence):
+            raw = clause.strip(' -*')
+            historical, previous = previous in PAST_LABELS, raw
+            if historical or DELIVERY_QUESTION.search(raw):
+                continue
+            part = re.sub(r'^现(?=已恢复)', '', restoration_clause(raw))
+            if (re.search(DELIVERY, part) or STILL_ALLOWED.search(part)) and grants_permission(part):
+                yield part
 
 
 def restoration_claims(grants):
@@ -1021,21 +1036,10 @@ def restoration_claims(grants):
 
 
 def asserted_permissions(sentence):
-    """对“仍有效”逐分句核对。普通许可取完整陈述，不能把日期或恢复条件后的半句当作独立许可。"""
-    if DELIVERY_QUESTION.search(sentence):
-        return
-    sentence = restoration_clause(sentence)
-    if STILL_ALLOWED.search(sentence):
-        for part in re.split(r'[，,]', sentence):
-            if STILL_ALLOWED.search(part) and grants_permission(part):
-                yield stated_target(part)
-    elif grants_permission(sentence):
-        # “周报暂停，双周报已恢复自动发送”中，暂停分句不能提供恢复对象。保留日期和条件等限定。
-        holds = {part for part in held_clauses(sentence) if not grants_permission(part)}
-        if holds:
-            sentence = '，'.join(p for p in re.split(r'[，,]', sentence) if p not in holds).strip()
-        target = stated_target(sentence)
-        if target and (PERMISSION.match(sentence) or subject_length(sentence, target)):
+    """执行说明只限定本分句，不能遮住相邻分句里独立的许可或恢复。"""
+    for part in permission_clauses(sentence):
+        target = stated_target(part)
+        if STILL_ALLOWED.search(part) or (target and (PERMISSION.match(part) or subject_length(part, target))):
             yield target
 
 
@@ -1066,6 +1070,23 @@ def conflicting_refs(body, *, topic=False):
     return conflicts
 
 
+def recipient_terms(text):
+    return {(m[1], m[2]) for m in RECIPIENT.finditer(REF.sub('', text)) if not DELIVERY_QUESTION.search(m[2])}
+
+
+def recipient_changes(text):
+    """只核对独立写明的范围变更，条件从句不改变收件人。"""
+    return {name for verb, name in recipient_terms(text) if verb != '仅限'}
+
+
+def recipient_evidence(rows):
+    for row in rows:
+        if row['role'] == 'user' and not extract_parts.quoted(row):
+            for m in RECIPIENT.finditer(row['text']):
+                if not DELIVERY_QUESTION.search(m[2]):
+                    yield m[1], DeliveryStatement(row, m.start(), m[0].lstrip('。；;！! \n'), m[2])
+
+
 class WithdrawalReview(NamedTuple):
     confirmed: dict
     claims: set
@@ -1085,6 +1106,7 @@ def withdrawal_refs(library, text, shared=()):
     active_holds = set()
     declarations = []
     evidence, unsupported, permissions = {}, {}, set()
+    scopes = {}
     titles, known = set(), None
 
     def citations(part):
@@ -1095,6 +1117,8 @@ def withdrawal_refs(library, text, shared=()):
             entry = library.source(marker)
             rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
             evidence[marker] = delivery_evidence(rows, titles)
+            if '收件范围' in body:
+                scopes[marker] = list(recipient_evidence(rows))
         return evidence[marker]
 
     def named_targets():
@@ -1112,6 +1136,22 @@ def withdrawal_refs(library, text, shared=()):
             return True
         return name in named_targets() and (not conditional or name in titles)
 
+    def check_recipients(changes, refs):
+        # 笔记里已有的限制不会因为另一行只引了附件就消失。变更依据仍须在本行，且晚于限制。
+        cited = citations(body)
+        for marker in cited.values():
+            inspect(marker)
+        decisions = {ref: scopes[marker] for ref, marker in cited.items() if scopes[marker]}
+        limits = [s for items in decisions.values() for verb, s in items if verb == '仅限']
+        if not limits:
+            return
+        supported = {s.scope for ref, items in decisions.items() if not refs or ref in refs
+                     for verb, s in items if verb != '仅限' and all(s.later_than(limit) for limit in limits)
+                     and not any(other.later_than(s) and other.scope != s.scope for group in decisions.values()
+                                 for _, other in group)}
+        if changes - supported:
+            unsupported.update({ref: [s for _, s in items] for ref, items in decisions.items()})
+
     history = False
     for line in body.splitlines():
         if line.strip() in ('### 经过', '### 已失效'):
@@ -1119,6 +1159,10 @@ def withdrawal_refs(library, text, shared=()):
         if line.lstrip().startswith('#'):
             continue
         refs = citations(line)
+        if not history and '收件范围' in line:
+            changes = recipient_changes(line)
+            if changes:
+                check_recipients(changes, refs)
         paused = {stated_target(part) or '' for part in held_clauses(line)}
         grants = [] if history else [(stated_target(part), part) for part in permission_clauses(line)]
         if not paused and not grants:
@@ -1285,7 +1329,7 @@ def distill(library, calls, options, report, projects):
             if final:
                 review = withdrawal_refs(library, final['text'], seen - required)
                 if review.unsupported:
-                    raise Failure('invalid_answer', '请在每条投递恢复说明中引用用户明确恢复同一事项的对话编号')
+                    raise Failure('invalid_answer', '请在每条投递恢复或收件范围变更中引用用户明确更改同一事项的对话编号，保留仍有效的限制')
                 confirmed, claims = review.confirmed, review.claims
                 if inherited.keys() - confirmed.keys():
                     raise missing_withdrawal()
