@@ -567,6 +567,64 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.build(*args)['calls'], {'p3': 1})
         self.assertEqual(self.build(*args)['calls'], {})
 
+    def test_a_label_in_a_chapter_cannot_add_a_restoration_missing_from_the_note(self):
+        self.claude('a', ['附件保留两页。', '好。'])
+        Model.override['distill'] = dict(title='附件', body='- 附件保留两页。 [s1]')
+        for claim in ('安排：已恢复自动发送日报。', '投递: 日报已恢复自动发送。'):
+            with self.subTest(claim=claim):
+                Model.override['compose'] = dict(body='- %s [N1]' % claim)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- 附件保留两页。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+
+    def test_labelled_summary_restoration_is_checked_against_the_current_chapter(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送日报。 [N1]')
+        for claim in ('西站：已恢复自动发送日报。', 'cedar：安排: 日报已恢复自动发送。', '附件呢？安排：已恢复自动发送日报。'):
+            for summary in (dict(overview=claim), dict(focus=[dict(text=claim, projects=['P1'])])):
+                with self.subTest(summary=summary):
+                    Model.override['summary'] = summary
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+                    self.assertIn('暂停自动发送日报。', self.read())
+                    self.assertFalse((self.library / 'memory_summary.md').exists())
+        Model.override['summary'] = dict(overview='西站：暂停自动发送日报。', focus=[
+            dict(text='安排：恢复自动发送日报须等确认。', projects=['P1']),
+            dict(text='询问：已恢复自动发送日报吗？', projects=['P1'])])
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_only_the_generated_labelled_focus_is_rechecked_after_upgrade(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        current = '西站：暂停自动发送日报。'
+        wrong = '西站：已恢复自动发送日报。'
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送日报。 [N1]')
+        Model.override['summary'] = dict(focus=[dict(text=current, projects=['P1'])])
+        self.build()
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from library import digest
+        entry = 'memory_summary.md'
+        line = next(line for line in self.read(entry).splitlines() if current in line)
+        old = line.replace(current, wrong)
+        data = self.manifest()
+        owners = data['overview']['lines']
+        owners[digest(['## 近期重点', old])] = owners.pop(digest(['## 近期重点', line]))
+        self.write('sources/manifest.json', json.dumps(data))
+        stale = self.read(entry).replace(line, old) + '\n人工记录：请核实。\n'
+        self.write(entry, stale)
+        stable = [self.library / path for path in (self.note('cedar')[0], 'MEMORY.md')]
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in stable]
+        self.assertEqual(self.build(run=False)['next_stage'], 'p3')
+        self.assertEqual(self.read(entry), stale)
+        self.assertEqual(self.build()['calls'], {'p3': 1})
+        self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in stable], before)
+        self.assertIn(current, self.read(entry))
+        self.assertNotIn(wrong, self.read(entry))
+        self.assertIn('人工记录：请核实。', self.read(entry))
+        self.assertEqual(self.build()['calls'], {})
+
     def test_summary_cannot_extend_a_named_restoration_beyond_the_chapter(self):
         self.claude('a', ['暂停自动发送月报。', '好。', '现在恢复自动发送月报。', '收到。'])
         active = '已恢复自动发送月报。'

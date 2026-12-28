@@ -39,8 +39,8 @@ WITHDRAWAL = re.compile(
     r'^(?:请|现在|这次|即日起|我|先)*\s*(?:(?:先别|别再|暂停|暂缓|停止|暂(?:时)?不|不要|别)(?:再|自动|对外)*'
     + DELIVERY + r'(?!按钮)|(?:撤回|撤销|收回|取消)(?:此前|之前|原来|原有|刚才|的)*'
     r'(?:(?:自动)?(?:发送|投递|外发)[^。！？\n]{0,30})?(?:授权|许可|权限)(?=[，,。！!；;\s]|$))')
-RESTORE = re.compile(r'(?:我|请|明确|已经?|现在|确认|即日起|[，,\s])*(恢复(?:[，,]允许)?(?:自动)?'
-                     + DELIVERY + r'([^，,。！!？?；;\s]{0,30}))[。！!]*')
+RESTORE_ACTION = r'恢复(?:[，,]允许)?(?:自动)?' + DELIVERY
+RESTORE = re.compile(r'(?:我|请|明确|已经?|现在|确认|即日起|[，,\s])*(' + RESTORE_ACTION + r'([^，,。！!？?；;\s]{0,30}))[。！!]*')
 REPORT_TITLE = re.compile(r"""《[^《》\n]+》|“[^“”\n]+”|‘[^‘’\n]+’|「[^「」\n]+」|『[^『』\n]+』|"[^"\n]+"|'[^'\n]+'""")
 TITLE_FIELD = re.compile(r'[\w-]{0,30}(?:名|名称|全称|标题)\s*(?:是|为|[:：=])\s*([^\s，,。！？!?；;]{1,30})')
 RESTORE_CONDITION = re.compile(r'须|需|条件|要等|有待')
@@ -963,10 +963,26 @@ def stated_target(part):
     return target
 
 
+def restoration_clause(part):
+    """只处理生成条目的标签。原话中的引述、条件不能去掉前缀后用作恢复依据。"""
+    if '恢复' not in part or not re.search(r'[：:]', part):
+        return part
+    # 标题里的冒号和恢复动词之后的宾语都属于原文。只取动作前最后一个标签。
+    start = 0
+    for match in re.finditer(REPORT_TITLE.pattern + r'|[：:]|' + RESTORE_ACTION, part):
+        if match[0].startswith('恢复'):
+            return part[start:].lstrip()
+        if match[0] in ('：', ':'):
+            start = match.end()
+    return part
+
+
 def permission_clauses(text):
     """仅取写明投递许可的分句，别把同行另一事项的名称当作授权对象。"""
-    for part in re.split(r'[。！!；;，,\n]', REF.sub('', text)):
-        part = part.strip(' -*')
+    for part in re.split(r'[。！!；;，,\n]|(?<=[？?])', REF.sub('', text)):
+        part = restoration_clause(part.strip(' -*'))
+        if DELIVERY_QUESTION.search(part):
+            continue
         if (re.search(DELIVERY, part) or STILL_ALLOWED.search(part)) and grants_permission(part):
             yield part
 
@@ -1048,6 +1064,7 @@ def withdrawal_refs(library, text, shared=()):
     """仍生效的暂停返回原话。经过中的暂停只有更晚的恢复依据才能核销，核销后无需再补原话。"""
     body, sources = split_note(text)
     confirmed, historical, restored, claims = {}, {}, [], set()
+    declarations = []
     evidence, unsupported, permissions = {}, {}, set()
     titles, known = set(), None
 
@@ -1088,8 +1105,8 @@ def withdrawal_refs(library, text, shared=()):
         if not paused and not grants:
             continue
         # 带编号的条目只看本行。无编号的开头结论可以概括笔记所引对话，但不能据此核销暂停。
-        unmatched = restoration_claims(grants)
-        if not refs and not unmatched:
+        declared = restoration_claims(grants)
+        if not refs and not declared:
             continue
         targets = {name for name, part in grants if re.search(DELIVERY, part)}
         if refs:
@@ -1111,7 +1128,6 @@ def withdrawal_refs(library, text, shared=()):
             holds, candidates = inspect(marker)
             restores = {name: item for name, item in candidates.items() if explicit_target(name)}
             instructions[ref] = restores.values()
-            unmatched.difference_update(restores)
             if not refs:
                 continue
             for target, statement in holds.items():
@@ -1125,7 +1141,13 @@ def withdrawal_refs(library, text, shared=()):
                     else:
                         confirmed[key] = marker, statement.quote()
             restored.extend(restores[target] for target in targets if target in restores)
-        if unmatched:
+        if declared:
+            declarations.append((declared, instructions))
+    # 经过常写在正文之后。读完才按行核对：其他行的有效恢复不能补足本行缺失或早于暂停的依据。
+    for declared, instructions in declarations:
+        supported = {r.scope for statements in instructions.values() for r in statements
+                     if all(r.later_than(hold) for _, hold in historical.values() if hold.scope == r.scope)}
+        if declared - supported:
             unsupported.update(instructions)
     unresolved = {}
     for key, (marker, hold) in historical.items():

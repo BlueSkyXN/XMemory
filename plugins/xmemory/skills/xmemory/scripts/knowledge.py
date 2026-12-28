@@ -7,8 +7,8 @@ from library import digest
 from model import MARK
 from refine import (DELIVERY_QUESTION, HOLD, REF, SAFE, STATE_RULE, asserted_permissions, check_current_state,
                     conflicting_refs, day, grants_permission, held_clauses, markdown, note_refs, parallel,
-                    permission_clauses, record_failure, resolve, restoration_claims, safe, split_note, stated_target,
-                    valid_day, words)
+                    permission_clauses, record_failure, resolve, restoration_claims, restoration_clause, safe,
+                    split_note, stated_target, valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -571,13 +571,14 @@ def summary_conflicts(text, refs, checks, titles):
             sentences = labelled.get(name, ())
         else:
             prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
-            sentences = (prefix.sub('', part.strip()) for part in re.split(r'[。；;！!\n]', text))
+            sentences = (prefix.sub('', part.strip()) for part in re.split(r'[。；;！!\n]|(?<=[？?])', text))
         for sentence in sentences:
             if not shared and sentence in revoked:
                 yield ref
                 break
             if DELIVERY_QUESTION.search(sentence):
                 continue
+            sentence = restoration_clause(sentence)
             claims = set(asserted_permissions(sentence))
             if paused & claims or (claims and restored_names(sentence) - permitted):
                 yield ref

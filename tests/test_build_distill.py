@@ -567,6 +567,60 @@ class DistillTests(NoteBuildFixture):
         self.assertIn('双周报已恢复自动发送。', (self.library / 'MEMORY.md').read_text(encoding='utf-8'))
         self.assertEqual(self.build()['calls'], {})
 
+    def test_a_label_cannot_use_another_lines_restoration_to_clear_a_hold(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        self.claude('b', ['现在明确恢复自动发送日报。', '好。'], start=60)
+        body = '- 已恢复自动发送日报。 [s2]\n- %s [s1]\n### 经过\n- 暂停自动发送日报。 [s1]'
+        claims = ('西站：已恢复自动发送日报。', '安排: 日报已恢复自动发送。', '日报安排：西站: 已恢复自动发送日报。',
+                  '恢复情况：已恢复自动发送日报。', '安排：恢复自动发送日报。', '附件呢？西站：已恢复自动发送日报。')
+        for index, claim in enumerate(claims):
+            with self.subTest(claim=claim):
+                self.library = self.dir / str(index)
+                Model.override['distill'] = dict(title='投递', body=body % claim)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertFalse(self.manifest()['packs'])
+        Model.override['distill'] = dict(title='投递', body='- 西站：已恢复自动发送日报。 [s1][s2]\n'
+                                                           '### 经过\n- 西站：暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 西站：已恢复自动发送日报。 [N1]')
+        Model.override['summary'] = dict(overview='西站：已恢复自动发送日报。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_an_earlier_restoration_on_its_own_line_cannot_borrow_a_later_one(self):
+        self.claude('a', ['现在恢复自动发送日报。', '好。'], start=0)
+        self.claude('b', ['暂停自动发送日报。', '好。'], start=60)
+        self.claude('c', ['现在明确恢复自动发送日报。', '好。'], start=120)
+        body = ('- 已恢复自动发送日报。 [s3]\n- 本次：已恢复自动发送日报。 %s\n'
+                '### 经过\n- 最初已恢复自动发送日报。 [s1]\n- 暂停自动发送日报。 [s2]')
+        Model.override['distill'] = dict(title='投递', body=body % '[s1]')
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill']['body'] = body % '[s1][s3]'
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_label_does_not_turn_conditions_or_questions_into_restoration_evidence(self):
+        self.claude('a', ['恢复自动发送日报须等确认。现在恢复自动发送日报吗？', '已恢复自动发送日报。'])
+        for index, sep in enumerate(('：', ': ', '，', '；', '。')):
+            with self.subTest(separator=sep):
+                self.library = self.dir / str(index)
+                Model.override['distill'] = dict(title='投递', body='- 安排%s已恢复自动发送日报。 [s1]' % sep)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill'] = dict(title='投递', body='- 安排：恢复自动发送日报须等确认。 [s1]\n'
+                                                           '- 询问：已恢复自动发送日报吗？ [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_colon_inside_the_report_title_is_part_of_its_name(self):
+        self.claude('a', ['暂停自动发送《航线：日报》。', '好。', '现在恢复自动发送《航线：日报》。', '好。'])
+        history = '\n### 经过\n- 暂停自动发送《航线：日报》。 [s1]'
+        Model.override['distill'] = dict(title='投递', body='- 本批：已恢复自动发送日报。 [s1]' + history)
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        Model.override['distill']['body'] = '- 本批：《航线：日报》已恢复自动发送。 [s1]' + history
+        Model.override['compose'] = dict(body='- 本批: 已恢复自动发送《航线：日报》。 [N1]')
+        Model.override['summary'] = dict(overview='《航线：日报》已恢复自动发送。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
     def test_independent_restoration_and_existing_permission_keep_their_own_evidence(self):
         self.claude('a', ['允许自动发送月报。暂停自动发送周报。', '好。'])
         self.claude('b', ['现在恢复自动发送双周报。', '收到。'], start=60)
