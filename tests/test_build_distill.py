@@ -613,6 +613,72 @@ class DistillTests(NoteBuildFixture):
         self.assertEqual(note.read_text(encoding='utf-8'), correct)
         self.assertEqual(self.build()['calls'], {})
 
+    def test_recipient_evidence_survives_separately_cited_historical_holds(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        self.claude('b', ['再次确认。暂停自动发送日报。', '好。'], start=60)
+        self.claude('c', ['现在恢复自动发送日报。收件范围仅限编审组。', '好。'], start=120)
+        current = '已恢复自动发送日报。收件范围仅限编审组。'
+        Model.override['distill'] = dict(title='投递', body='- %s [s3]\n### 经过\n'
+                                         '- 暂停自动发送日报。 [s1]\n- 再次确认。暂停自动发送日报。 [s2]' % current)
+        Model.override['compose'] = dict(body='- %s [N1]' % current)
+        Model.override['summary'] = dict(overview=current)
+        self.assertEqual(self.build('--max-calls', 1, code=3)['next_stage'], 'p2')
+        self.assertFalse(self.manifest()['packs'])
+        Model.calls.clear()
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['distill', 'compose', 'summary'])
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.library.rglob('*') if p.is_file()}
+        self.assertIsNone(self.build(run=False)['next_stage'])
+        self.assertEqual(self.build()['calls'], {})
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.library.rglob('*') if p.is_file()}, before)
+
+    def test_declared_names_are_independent_of_the_order_of_citations(self):
+        for title, name in (('是否达标日报', '《是否达标日报》'), ('能否按时交付周报', '能否按时交付周报')):
+            self.claude('a', ['报告全名是%s。暂停自动发送%s。' % (name, name), '好。'])
+            self.claude('b', ['现在明确恢复自动发送%s。' % title, '好。'], start=60)
+            for i, refs in enumerate(('[s1][s2]', '[s2][s1]', '[s2]')):
+                with self.subTest(title=title, refs=refs):
+                    self.library = self.dir / title / str(i)
+                    active = '已恢复自动发送《%s》。' % title
+                    Model.override['distill'] = dict(title='投递', body='- %s %s\n### 经过\n'
+                                                     '- 暂停自动发送《%s》。 [s1]' % (active, refs, title))
+                    Model.override['compose'] = dict(body='- %s [N1]' % active)
+                    Model.override['summary'] = dict(overview=active)
+                    self.assertEqual(self.build()['coverage'], 'complete')
+                    self.assertIsNone(self.build(run=False)['next_stage'])
+                    self.assertEqual(self.build()['calls'], {})
+
+    def test_title_evidence_cannot_replace_a_cited_user_decision(self):
+        name = '是否达标日报'
+        declaration = '报告全名是《%s》。' % name
+        grant = '现在明确恢复自动发送%s。' % name
+        body = '- 已恢复自动发送《%s》。 [s2]\n### 经过\n- 核对名称。 [s1]' % name
+        for i, (first, later) in enumerate([
+                (['报告全名是《%s》吗？' % name, '好。'], [grant, '好。']),
+                (['核对附件。', declaration], [grant, '好。']),
+                ([declaration, '好。'], ['核对附件。', grant]),
+                ([declaration, '好。'], [grant.rstrip('。') + '吗？', '好。']),
+                ([declaration + grant, '好。'], ['核对附件。', '好。'])]):
+            with self.subTest(i=i):
+                self.library = self.dir / str(i)
+                self.claude('a', first)
+                self.claude('b', later, start=60)
+                Model.override['distill'] = dict(title='投递', body=body)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+        self.claude('a', [declaration, '好。'])
+        self.claude('b', [grant, '好。'], start=60)
+        self.library = self.dir / 'selected'
+        Model.override['distill']['body'] = '- 已恢复自动发送《%s》。 [s1]' % name
+        self.assertEqual(self.build('--since', '2026-12-02', code=3)['next_stage'], 'p2')
+        self.library = self.dir / 'before-grant'
+        self.assertEqual(self.build('--until', '2026-12-02', code=3)['next_stage'], 'p2')
+        self.library = self.dir / 'reverse-time'
+        self.claude('a', [declaration + grant, '好。'])
+        self.claude('b', ['暂停自动发送《%s》。' % name, '好。'], start=60)
+        Model.override['distill']['body'] = ('- 已恢复自动发送《%s》。 [s2][s1]\n'
+                                             '### 经过\n- 暂停自动发送《%s》。 [s2]' % (name, name))
+        self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+
     def test_declared_title_has_priority_over_question_words(self):
         for i, title in enumerate(('是否达标日报', '能否按时交付周报')):
             for j, quoted in enumerate((title, '《%s》' % title)):

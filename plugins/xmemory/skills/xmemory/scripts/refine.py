@@ -549,40 +549,43 @@ def delivery_comment(text):
     return bool(action and DELIVERY_MODIFIER.match(text, action.end()))
 
 
-def delivery_evidence(rows, names=None):
-    """按投递对象取用户最近一次直接暂停和明确恢复。追问、转贴和助手回答不覆盖决定。"""
-    holds, restores, prior = {}, {}, ''
-    if names is None:
-        names = set()
+def delivery_statements(rows, names):
+    """先收集用户陈述中的标题，再按来源分别核对指令。保留原行和位置，供同一消息内比较先后。"""
+    statements = []
     for row in rows:
         if row['role'] != 'user' or extract_parts.quoted(row):
             continue
-        names.update(title[1:-1] for title in REPORT_TITLE.findall(row['text']))
-        # 逐句判断提问与指令，保留命中原句在消息内的位置，供同一时间的先后核对和断点续跑。
         for part in re.finditer(r'[^\s。！？!?；;][^。！？!?；;\n]*[。！？!?；;]?', row['text']):
             sentence = part[0].strip()
             if DELIVERY_QUESTION.search(sentence):
                 continue
-            # 名称字段与实际指示分开取证。字段本身不能提供恢复许可。
+            names.update(title[1:-1] for title in REPORT_TITLE.findall(sentence))
             field = TITLE_FIELD.fullmatch(sentence.rstrip('。！!；;'))
             if field:
                 names.add(report_name(field[1]))
+            elif WITHDRAWAL.match(sentence) or '恢复' in sentence or grants_permission(sentence):
+                statements.append((row, part.start(), sentence))
+    return statements
+
+
+def delivery_evidence(statements, names):
+    """标题只消除名称歧义。暂停、恢复和省略对象时的上文均来自本份对话。"""
+    holds, restores, prior = {}, {}, ''
+    for row, offset, sentence in statements:
+        if delivery_comment(sentence) or re.search(DELIVERY + r'(?:是否|能否)', sentence):
+            if delivery_target(sentence) not in names:
                 continue
-            # 原话中的疑问词可能是标题的一部分。没有名称依据时，不能据此推断用户作了决定。
-            if delivery_comment(sentence) or re.search(DELIVERY + r'(?:是否|能否)', sentence):
-                if delivery_target(sentence) not in names:
-                    continue
-            if WITHDRAWAL.match(sentence):
-                target = delivery_target(sentence) or ''
-                clause = re.split(r'(?<=[，,])', sentence, maxsplit=1)[0]
-                holds[target] = DeliveryStatement(row, part.start(), clause, target or prior)
-                continue
-            target = restoration_target(sentence)
-            if target is not None:
-                target = report_name(target)
-                restores[target] = DeliveryStatement(row, part.start(), sentence, target)
-            if grants_permission(sentence):
-                prior = delivery_target(sentence) or prior
+        if WITHDRAWAL.match(sentence):
+            target = delivery_target(sentence) or ''
+            clause = re.split(r'(?<=[，,])', sentence, maxsplit=1)[0]
+            holds[target] = DeliveryStatement(row, offset, clause, target or prior)
+            continue
+        target = restoration_target(sentence)
+        if target is not None:
+            target = report_name(target)
+            restores[target] = DeliveryStatement(row, offset, sentence, target)
+        if grants_permission(sentence):
+            prior = delivery_target(sentence) or prior
     return holds, restores
 
 
@@ -634,7 +637,9 @@ def materials(library, projects):
         header = transcript(kind, entry, [])
         original = plan_token = digest([header, text, dialogue and dialogue['text']])
         checks = {}
-        holds, _ = delivery_evidence(rows)
+        titles = set()
+        statements = delivery_statements(rows, titles)
+        holds, _ = delivery_evidence(statements, titles)
         if holds:
             marker = source_id(dialogue['key'] if dialogue else key)
             lines = []
@@ -1106,19 +1111,24 @@ def withdrawal_refs(library, text, shared=()):
     active_holds = set()
     declarations = []
     evidence, unsupported, permissions = {}, {}, set()
-    scopes = {}
+    recipients = {}
     titles, known = set(), None
 
     def citations(part):
         return {ref: sources[ref][0] for ref in re.findall(r'\[(S\d+)\]', part) if ref in sources}
 
     def inspect(marker):
-        if marker not in evidence:
-            entry = library.source(marker)
-            rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
-            evidence[marker] = delivery_evidence(rows, titles)
-            if '收件范围' in body:
-                scopes[marker] = list(recipient_evidence(rows))
+        if not evidence:
+            # 只汇集正文实际引用且本轮可读的对话。先读完名称，不能按第一行的引用顺序缓存不完整的判断。
+            statements = {}
+            for source in dict.fromkeys(citations(body).values()):
+                entry = library.source(source)
+                rows = rows_of(library, entry) if entry and 'updated' not in entry else ()
+                statements[source] = delivery_statements(rows, titles)
+                if '收件范围' in body:
+                    recipients[source] = list(recipient_evidence(rows))
+            for source, items in statements.items():
+                evidence[source] = delivery_evidence(items, titles)
         return evidence[marker]
 
     def named_targets():
@@ -1141,7 +1151,7 @@ def withdrawal_refs(library, text, shared=()):
         cited = citations(body)
         for marker in cited.values():
             inspect(marker)
-        decisions = {ref: scopes[marker] for ref, marker in cited.items() if scopes[marker]}
+        decisions = {ref: recipients[marker] for ref, marker in cited.items() if recipients[marker]}
         limits = [s for items in decisions.values() for verb, s in items if verb == '仅限']
         if not limits:
             return
@@ -1178,11 +1188,11 @@ def withdrawal_refs(library, text, shared=()):
         if history:
             # “周报此前暂停发送”可指周报。优先保留原话中的完整名称，时间词只在
             # 前置主语能唯一对应本行所引暂停时才可省去，不改变后面的恢复依据核对。
-            scopes = {hold.scope for marker in refs.values() for hold in inspect(marker)[0].values() if hold.scope}
+            held_names = {hold.scope for marker in refs.values() for hold in inspect(marker)[0].values() if hold.scope}
             for part in held_clauses(line):
                 subject = re.fullmatch(r'(\w+)暂停(?:自动)?发送', REF.sub('', part).strip(' -*'))
-                if subject and subject[1] not in scopes:
-                    names = {name for name in scopes for when in ('此前', '之前')
+                if subject and subject[1] not in held_names:
+                    names = {name for name in held_names for when in ('此前', '之前')
                              if subject[1] in (when + name, name + when)}
                     if len(names) == 1 and subject[1] not in named_targets():
                         paused.update(names)
