@@ -46,6 +46,8 @@ TITLE_FIELD = re.compile(r'[\w-]{0,30}(?:名|名称|全称|标题)\s*(?:是|为|
 RESTORE_CONDITION = re.compile(r'须|需|条件|要等|有待')
 TIME_WORD = re.compile(r'之前|以后')
 DELIVERY_QUESTION = re.compile(r'[?？]|(?:吗|么|呢)[。！!]*$')
+# 动作后面直接接疑问、影响说明或时间从句时，后文不是投递对象。带引号的名称照常取全名。
+DELIVERY_MODIFIER = re.compile(r'是否|能否|(?:并)?不(?:影响|等于|代表|意味着)|(?:前|后|之前|之后|时)(?=[。！!？?，,；;\s\[]|$)')
 
 EXTRACT = MARK + ''' 你负责记忆流水线的第一道：单会话信息提取。只回答“这次会话发生了什么”，不评价长期价值。
 ''' + SAFE + '''
@@ -536,6 +538,12 @@ def restoration_target(sentence):
     return match[2] if match else None
 
 
+def delivery_comment(text):
+    """“暂停发送是否生效”“恢复发送后”中的动作是讨论对象或条件，不能当成投递决定。"""
+    action = re.search(DELIVERY, text)
+    return bool(action and DELIVERY_MODIFIER.match(text, action.end()))
+
+
 def delivery_evidence(rows, names=None):
     """按投递对象取用户最近一次直接暂停和明确恢复。追问、转贴和助手回答不覆盖决定。"""
     holds, restores, prior = {}, {}, ''
@@ -547,7 +555,7 @@ def delivery_evidence(rows, names=None):
         # 逐句判断提问与指令，保留命中原句在消息内的位置，供同一时间的先后核对和断点续跑。
         for part in re.finditer(r'[^\s。！？!?；;][^。！？!?；;\n]*[。！？!?；;]?', row['text']):
             sentence = part[0].strip()
-            if DELIVERY_QUESTION.search(sentence):
+            if DELIVERY_QUESTION.search(sentence) or delivery_comment(sentence):
                 continue
             # 名称字段与实际指示分开取证。字段本身不能提供恢复许可。
             if names is not None:
@@ -574,6 +582,8 @@ def evidence_id(marker, target, holds):
 
 
 def grants_permission(text):
+    if delivery_comment(text):
+        return False
     still = STILL_ALLOWED.search(text)
     if still and re.search(r'不|未|无|勿|并非|禁止', text[:still.start()]):
         return False
@@ -934,7 +944,9 @@ def delivery_target(text):
 
 def held_clauses(line):
     """对象与暂停须出现在同一个分句中，避免把“日报照旧，周报暂停”串成一项。"""
-    for part in re.split(r'[。！!；;，,\n]', line):
+    for part in re.split(r'[。！!；;，,\n]|(?<=[？?])', line):
+        if DELIVERY_QUESTION.search(part) or delivery_comment(part):
+            continue
         if HOLD.search(part) and re.search(DELIVERY + r'|许可|权限|授权|(?:暂停|暂缓|撤回|撤销)(?:\s|$)', part):
             yield part
 
@@ -968,11 +980,14 @@ def restoration_clause(part):
     if '恢复' not in part or not re.search(r'[：:]', part):
         return part
     # 标题里的冒号和恢复动词之后的宾语都属于原文。只取动作前最后一个标签。
-    start = 0
+    start, label = 0, ''
     for match in re.finditer(REPORT_TITLE.pattern + r'|[：:]|' + RESTORE_ACTION, part):
         if match[0].startswith('恢复'):
+            if label in ('此前', '之前', '历史', '当时'):
+                return ''
             return part[start:].lstrip()
         if match[0] in ('：', ':'):
+            label = part[start:match.start()].strip()
             start = match.end()
     return part
 
@@ -1007,6 +1022,9 @@ def restoration_claims(grants):
 
 def asserted_permissions(sentence):
     """对“仍有效”逐分句核对。普通许可取完整陈述，不能把日期或恢复条件后的半句当作独立许可。"""
+    if DELIVERY_QUESTION.search(sentence):
+        return
+    sentence = restoration_clause(sentence)
     if STILL_ALLOWED.search(sentence):
         for part in re.split(r'[，,]', sentence):
             if STILL_ALLOWED.search(part) and grants_permission(part):
@@ -1033,7 +1051,7 @@ def conflicting_refs(body, *, topic=False):
         if not refs and not topic:
             continue
         refs = refs or {'topic'}
-        for sentence in re.split(r'[。！!；;]', REF.sub('', line)):
+        for sentence in re.split(r'[。！!；;]|(?<=[？?])', REF.sub('', line)):
             sentence = sentence.strip(' -*')
             for part in held_clauses(sentence):
                 holds[stated_target(part)].update(refs)
@@ -1064,6 +1082,7 @@ def withdrawal_refs(library, text, shared=()):
     """仍生效的暂停返回原话。经过中的暂停只有更晚的恢复依据才能核销，核销后无需再补原话。"""
     body, sources = split_note(text)
     confirmed, historical, restored, claims = {}, {}, [], set()
+    active_holds = set()
     declarations = []
     evidence, unsupported, permissions = {}, {}, set()
     titles, known = set(), None
@@ -1140,13 +1159,15 @@ def withdrawal_refs(library, text, shared=()):
                         historical[key] = marker, statement
                     else:
                         confirmed[key] = marker, statement.quote()
+                        active_holds.add(statement.scope)
             restored.extend(restores[target] for target in targets if target in restores)
         if declared:
             declarations.append((declared, instructions))
     # 经过常写在正文之后。读完才按行核对：其他行的有效恢复不能补足本行缺失或早于暂停的依据。
     for declared, instructions in declarations:
         supported = {r.scope for statements in instructions.values() for r in statements
-                     if all(r.later_than(hold) for _, hold in historical.values() if hold.scope == r.scope)}
+                     if r.scope not in active_holds
+                     and all(r.later_than(hold) for _, hold in historical.values() if hold.scope == r.scope)}
         if declared - supported:
             unsupported.update(instructions)
     unresolved = {}

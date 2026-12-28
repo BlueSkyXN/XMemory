@@ -567,6 +567,58 @@ class DistillTests(NoteBuildFixture):
         self.assertIn('双周报已恢复自动发送。', (self.library / 'MEMORY.md').read_text(encoding='utf-8'))
         self.assertEqual(self.build()['calls'], {})
 
+    def test_current_pause_cannot_coexist_with_a_labelled_old_restoration(self):
+        for i, (same, name) in enumerate([(True, '日报'), (False, '日报'), (False, '《财务：周报》')]):
+            with self.subTest(same=same, name=name):
+                self.library = self.dir / str(i)
+                resume, hold = '现在恢复自动发送%s。' % name, '暂停自动发送%s。' % name
+                self.claude('a', [resume + (hold if same else ''), '好。'])
+                if not same:
+                    self.claude('b', [hold, '好。'], start=60)
+                active = '- 本站：%s [%s]' % (hold, 's1' if same else 's2')
+                stale = '- 本站: 已恢复自动发送%s。 [s1]' % name
+                Model.override['distill'] = dict(title='投递', body=active + '\n' + stale)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p2')
+                self.assertFalse(self.manifest()['packs'])
+                Model.override['distill']['body'] = active + '\n### 经过\n' + stale
+                Model.override['compose'] = dict(body='- 本站：%s [N1]' % hold)
+                Model.override['summary'] = dict(overview=hold)
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertEqual(self.build()['calls'], {})
+
+    def test_old_note_with_two_active_states_is_rechecked_while_history_is_reused(self):
+        self.claude('a', ['现在恢复自动发送日报。暂停自动发送日报。', '好。'])
+        active = '- 本站：暂停自动发送日报。 [s1]'
+        past = '- 本站：已恢复自动发送日报。 [s1]'
+        Model.override['distill'] = dict(title='投递', body=active + '\n### 经过\n' + past)
+        Model.override['compose'] = dict(body='- 本站：暂停自动发送日报。 [N1]')
+        Model.override['summary'] = dict(overview='此前：已恢复自动发送日报。现在暂停自动发送日报。')
+        self.build()
+        self.assertEqual(self.build()['calls'], {})
+        with mock.patch.object(sys, 'path', [str(SCRIPTS), *sys.path]):
+            from library import digest
+        data = self.manifest()
+        notes = data['projects']['cedar']['notes']
+        path, = notes
+        note = self.library / path
+        correct = note.read_text(encoding='utf-8')
+        wrong = correct.replace('### 经过\n', '')
+        self.assertNotEqual(correct, wrong)
+        note.write_text(wrong, encoding='utf-8')
+        notes[path] = digest(wrong)
+        (self.library / 'sources/manifest.json').write_text(json.dumps(data), encoding='utf-8')
+        self.assertEqual(self.build(run=False)['next_stage'], 'p2')
+        self.assertEqual(note.read_text(encoding='utf-8'), wrong)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(note.read_text(encoding='utf-8'), correct)
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_a_delivery_status_or_condition_is_not_a_new_decision(self):
+        self.claude('a', ['暂停发送是否已落实尚未确认。暂停发送不影响生成。恢复发送后，收件范围另行核对。', '好。'])
+        Model.override['distill'] = dict(title='核对', body='- 仍需确认执行状态。 [s1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
     def test_a_label_cannot_use_another_lines_restoration_to_clear_a_hold(self):
         self.claude('a', ['暂停自动发送日报。', '好。'])
         self.claude('b', ['现在明确恢复自动发送日报。', '好。'], start=60)

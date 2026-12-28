@@ -124,6 +124,49 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.read(), chapter)
         self.assertEqual(self.build()['calls'], {})
 
+    def test_summary_history_needs_a_time_qualifier_or_a_later_dated_pause(self):
+        self.claude('a', ['现在恢复自动发送日报。', '好。', '暂停自动发送日报。', '收到。'])
+        Model.override['distill'] = dict(title='投递', body='- 暂停自动发送日报。 [s1]\n### 经过\n- 已恢复自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送日报。 [N1]')
+        for i, (label, later, valid) in enumerate([
+                ('此前：', '现在暂停自动发送日报。', True), ('历史: ', '当前：暂停自动发送日报。', True),
+                ('6月1日：', '6月2日：暂停自动发送日报。', True),
+                ('2026-06-01: ', '2026-06-02: 暂停自动发送日报。', True),
+                ('6月2日：', '6月1日：暂停自动发送日报。', False), ('6月2日：', '', False),
+                ('6月1日：', '6月2日：暂停自动发送周报。', False),
+                ('6月1日：', '6月2日：暂停自动发送日报吗？', False),
+                ('6月1日：', '6月2日：如果暂停自动发送日报。', False),
+                ('6月1日：', '6月1日：暂停自动发送日报。', False),
+                ('6月1日：当前：', '6月2日：暂停自动发送日报。', False),
+                ('本站：', '现在暂停自动发送日报。', False), ('当前：', '', False)]):
+            with self.subTest(label=label, later=later):
+                self.library = self.dir / str(i)
+                text = label + '已恢复自动发送日报。' + later
+                Model.override['summary'] = dict(overview=text, focus=[dict(text='cedar：' + text, projects=['P1'])])
+                if valid:
+                    self.assertEqual(self.build()['coverage'], 'complete')
+                    self.assertIn(text, self.read('memory_summary.md'))
+                    self.assertEqual(self.build()['calls'], {})
+                else:
+                    self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+
+    def test_delivery_comments_do_not_change_the_report_or_grant_permission(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')
+        active = '- 暂停自动发送日报。 [N1]\n'
+        for extra in ('暂停自动发送周报。', '暂停向工作组发送日报预览件。', '暂停自动发送《不影响生成》。',
+                      '已恢复自动发送《后》。', '已恢复自动发送后勤日报。'):
+            with self.subTest(extra=extra):
+                Model.override['compose'] = dict(body=active + '- %s [N1]' % extra)
+                self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+        comments = ['暂停发送是否已经落实尚未确认。', '暂停发送不影响生成。', '暂停发送不等于停止生成。',
+                    '暂停发送是否已生效？', '恢复发送后，收件范围和版本仍受原限制。']
+        Model.override['compose'] = dict(body=active + '\n'.join('- %s [N1]' % c for c in comments))
+        Model.override['summary'] = dict(overview='暂停自动发送日报。恢复发送后，收件范围不变。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertTrue(all(text in self.read() for text in comments))
+        self.assertEqual(self.build()['calls'], {})
+
     def test_a_restoration_keeps_its_own_subject_next_to_a_pause(self):
         self.claude('a', ['暂停自动发送周报。', '好。'])
         self.claude('b', ['现在恢复自动发送双周报。', '好。'], start=60)

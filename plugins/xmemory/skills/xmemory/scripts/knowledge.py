@@ -5,10 +5,10 @@ from typing import NamedTuple
 
 from library import digest
 from model import MARK
-from refine import (DELIVERY_QUESTION, HOLD, REF, SAFE, STATE_RULE, asserted_permissions, check_current_state,
+from refine import (DELIVERY_QUESTION, HOLD, REF, SAFE, STATE_RULE, WITHDRAWAL, asserted_permissions, check_current_state,
                     conflicting_refs, day, grants_permission, held_clauses, markdown, note_refs, parallel,
-                    permission_clauses, record_failure, resolve, restoration_claims, restoration_clause, safe,
-                    split_note, stated_target, valid_day, words)
+                    permission_clauses, record_failure, resolve, restoration_claims, restoration_clause,
+                    restoration_target, safe, split_note, stated_target, valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -133,9 +133,9 @@ def check_permissions(before, updated, notes, unaffected):
                 continue
             for part in re.split(r'[。；;]', claim(line)):
                 part = part.strip()
-                if HOLD.search(part):
+                if any(held_clauses(part)):
                     holds.add(part)
-                elif grants_permission(part):
+                elif not DELIVERY_QUESTION.search(part) and grants_permission(restoration_clause(part)):
                     permissions.add(part)
         return permissions, holds
 
@@ -151,8 +151,8 @@ def check_permissions(before, updated, notes, unaffected):
     for ref, current in notes.items():
         targets = delivery_targets(current)
         if ref in cited and changed_target(cited[ref], targets):
-            raise Failure('invalid_answer', '暂停或许可的投递对象与所引笔记不符，请按原对象重写或归档旧条目')
-        if not HOLD.search(current):
+            raise Failure('invalid_answer', '暂停或许可的投递对象与所引笔记不符。请保留原对象全名，另写收件范围、版本限制和执行状态，按需归档旧条目')
+        if not any(held_clauses(current)):
             continue
         # 已按日期和新旧依据归档的暂停允许恢复。unaffected 不能保留同一事项的旧许可。
         review |= (active & prior) if previous_holds - holds else active
@@ -549,6 +549,29 @@ def summary_checks(current, eligible):
     return checks, counts
 
 
+def summary_present(sentences, paused):
+    """日期本身不表示历史。只有后文点明同一对象更晚的暂停、且章节仍暂停时，才略过早先的恢复。"""
+    if not paused:
+        yield from sentences
+        return
+    stops = {}
+    for sentence in reversed(list(sentences)):
+        dated = re.fullmatch(r'((?:\d{4}年)?\d{1,2}月\d{1,2}日|\d{4}-\d\d-\d\d)\s*[：:]\s*([^，,]+)', sentence)
+        if dated and not DELIVERY_QUESTION.search(sentence):
+            label, text = dated.groups()
+            parts = [int(n) for n in re.findall(r'\d+', label)]
+            # 同时省略年份才比较月日，用闰年校验月份和天数。
+            stamp = '%04d-%02d-%02d' % tuple(parts if len(parts) == 3 else [2000, *parts])
+            if valid_day(stamp):
+                name = stated_target(text)
+                key = len(parts), name
+                if restoration_target(text) and stops.get(key, '') > stamp:
+                    continue
+                if name in paused and WITHDRAWAL.match(text) and any(held_clauses(text)):
+                    stops[key] = max(stamp, stops.get(key, ''))
+        yield sentence
+
+
 def summary_conflicts(text, refs, checks, titles):
     """只返回与自身章节冲突的项目，不把合写一行的其他项目也判为暂停。"""
     owners = set(refs)
@@ -572,13 +595,12 @@ def summary_conflicts(text, refs, checks, titles):
         else:
             prefix = re.compile(r'^(?:P\d+\s+)?' + re.escape(title) + r'\s*[：:]\s*', re.I)
             sentences = (prefix.sub('', part.strip()) for part in re.split(r'[。；;！!\n]|(?<=[？?])', text))
-        for sentence in sentences:
+        for sentence in summary_present(sentences, paused):
             if not shared and sentence in revoked:
                 yield ref
                 break
             if DELIVERY_QUESTION.search(sentence):
                 continue
-            sentence = restoration_clause(sentence)
             claims = set(asserted_permissions(sentence))
             if paused & claims or (claims and restored_names(sentence) - permitted):
                 yield ref
