@@ -18,7 +18,7 @@ COMPOSE = MARK + ''' 你负责记忆流水线的第三道：对照一个项目�
 - 读者需要知道以后怎么做、为什么、什么情况例外、现在到哪一步。用“### 小标题”和简短列表。不复述过程。助手报告而未核实的结果注明“未核实”。
 - 对条件、例外、停止标准和权限，优先沿用依据中的完整句子。区分触发条件与结束条件，不得把示例中的共同特征追加为必要条件。来源说法不一致时保留分歧，不能自行补全。
 - 程序会保留所有旧条目。只写新增或更正的条目，重复内容可原样引用。每条只写一项决定和它的条件，独占一行，不合并无关要求。末尾列出依据笔记编号，如 [N1]、[N2]。必须覆盖本轮每篇笔记，不能引用别的项目或未提供的笔记。不要直接写链接、来源表或注释。
-- 只有后来明确更正同一范围的决定，才替换旧条目。写出当前条目后，在末尾的“### 已失效”下逐条写“- YYYY-MM-DD：旧句 → 新句 [N1]、[N2]”。旧句和新句逐字对应原条目或其中的完整句子，省略列表符和编号，行末必须同时列出旧依据和本轮更正依据。日期用更正发生日，必须有本轮笔记所引材料支持。同一笔记更新可只列一个编号。无日期或有分歧时写清未知，保留旧结论。
+- 只有后来明确更正同一范围的决定，才替换旧条目。局部更正时，归档原来过宽的说法，分开写更正的范围和仍有依据的其余部分。写出当前条目后，在末尾的“### 已失效”下逐条写“- YYYY-MM-DD：旧句 → 新句 [N1]、[N2]”。旧句和新句逐字对应原条目或其中的完整句子，省略列表符和编号，行末列出旧条目的全部编号和本轮更正依据。同一编号只列一次。日期用更正发生日，必须有本轮笔记所引材料支持。无日期或有分歧时写清未知，保留旧结论。
 - 单次安排和授权只适用于当次。保留用户明确提出的通用要求的原话、范围和例外。不得把项目规则写成通用偏好。
 - 暂停也是对当前执行权限的更正。暂停时归档旧许可，明确恢复时归档原暂停。分清等待恢复的条件与已确认恢复的决定。首次整理时只写当前状态，历史留在笔记。不同事项的许可和暂停同时有效时，逐项在 unaffected 中填 {"old":"仍有效的许可原句","reason":"涉及不同事项的理由"}，不能用“并未永久取消”作为保留旧许可的理由。
 - 每块不超过 6 条，新增正文尽量不超过 {limit} 字。没有新增决定时可原样返回本轮笔记支持的已有条目。
@@ -228,8 +228,10 @@ def retire(line, old, additions, incoming, periods):
     matches = [(i, rest) for i, rest in prior if rest is not None]
     evidence = {ref for s in additions + old if remainder(s, after) is not None and note_refs(s) <= incoming
                 for ref in note_refs(s) & refs}
-    if len(matches) != 1 or not any(start <= when <= end for ref in evidence for start, end in periods[ref]):
-        raise Failure('invalid_answer', '归档需要唯一的旧条目及具有对应事件日期的本批更正依据')
+    if len(matches) != 1:
+        raise Failure('invalid_answer', '归档旧句未唯一匹配。请逐字引用旧条目，归档行保留该条的全部旧编号及新依据。仅追加新做法会保留冲突的旧句。')
+    if not any(start <= when <= end for ref in evidence for start, end in periods[ref]):
+        raise Failure('invalid_answer', '归档新句须与本轮正文逐字对应，并引用覆盖更正日期的本批笔记。')
     index, rest = matches[0]
     if refs - incoming - note_refs(old[index]):
         raise Failure('invalid_answer', '归档中的非本批编号必须来自被替换的旧条目')

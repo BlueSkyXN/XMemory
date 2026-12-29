@@ -16,6 +16,30 @@ Model = fixture.Model
 
 class KnowledgeTests(NoteBuildFixture):
 
+    def test_delivery_label_does_not_replace_the_recipient_in_the_quoted_permission(self):
+        grant = '生成后允许自动把预览件只发给值班组。'
+        self.claude('a', [grant, '知道了。'])
+        Model.override['distill'] = dict(title='投递', body='### 当前有效\n- **预览件投递（2026-12-01）**：用户明确“%s” [s1]' % grant)
+        for wrong in ('生成后允许自动把预览件只发给外协。', '**预览件投递**：生成后允许自动把预览件只发给外协。'):
+            Model.override['compose'] = dict(body='- %s [N1]' % wrong)
+            self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+            self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body='- %s [N1]' % grant)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertIn(grant, self.read())
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_delivery_targets_come_from_the_statement_not_its_label_or_quotes(self):
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from knowledge import delivery_targets
+        label = '- **预览件投递暂停（2026-12-06）**：用户要求'
+        self.assertEqual(delivery_targets(label + '“先别发”。'), (set(), set()))
+        self.assertEqual(delivery_targets(label + '“暂停发送周报”。'), ({'周报'}, set()))
+        self.assertEqual(delivery_targets('暂停发送“之前周报”。'), ({'之前周报'}, set()))
+        self.assertEqual(delivery_targets('投递权限（2026-12-01）：用户明确授权“生成后允许自动把预览件只发给值班组。”'),
+                         (set(), {'值班组'}))
+        self.assertEqual(delivery_targets('允许发送《周报：允许投递样例》。'), (set(), {'周报：允许投递样例'}))
+
     def test_conflicting_permission_inside_a_single_claim_is_not_published(self):
         self.claude('a', ['之前允许投递日报，现在暂停发送。', '明白。'])
         Model.override['compose'] = dict(body='- 原授权依然有效，但暂停自动发送。 [N1]')

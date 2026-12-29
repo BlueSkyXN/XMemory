@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
+import runpy
 import sqlite3
 import sys
 import unittest
@@ -164,6 +165,21 @@ class GatherTests(fixtures.BuildFixture):
         self.assertEqual([r['text'] for r in self.rows('b')], shared + ['先别发。', '收到。'])
         self.assertEqual(self.build('--no-model')['gathered']['claude']['unchanged'], 2)
 
+    def test_same_project_name_in_different_clients_checks_only_selected_roots(self):
+        sid = '00000000-0000-4000-8000-000000000034'
+        self.codex(sid, ['每周提交红表。'])
+        self.claude('other', ['每周提交蓝表。'], project='/other/cedar')
+        args = ('--client', 'codex', '--no-model', '--project', 'cedar')
+        for run in (False, True):
+            both = self.build(*args, run=run)['gathered']
+            for report in both.values():
+                self.assertEqual(report['gaps'].get('project_name_collision'), 1)
+                self.assertNotIn('/other/', str(report))
+        self.claude('same', ['这份表先核对。'])
+        same = self.build(*args, '--exclude-session', 'other')['gathered']
+        for report in same.values():
+            self.assertNotIn('project_name_collision', report['gaps'])
+
     def test_git_subdirectory_and_worktree_share_a_fork_origin(self):
         root, tree = self.dir / 'cedar', self.dir / 'feature'
         (root / '.git/worktrees/feature').mkdir(parents=True)
@@ -261,6 +277,56 @@ class GatherTests(fixtures.BuildFixture):
         moved.write_bytes(original.read_bytes())
         self.build('--no-model')
         self.assertEqual([r['text'] for r in self.rows('a')], words)
+
+    def test_early_receipt_survives_and_legacy_truncation_is_rechecked_once(self):
+        case = self.dir / 'sample'
+        runpy.run_path(str(fixtures.ROOT / 'evals/continuity/reuse_fixture.py'))['build'](case)
+        (case / 'evidence/.codex').rename(self.home / '.codex')
+        self.build('--no-model', '--sessions-only', client='codex')
+        manifest = self.manifest()
+        entry, = manifest['sessions'].values()
+        rows = self.rows(entry['session_id'], 'codex')
+        tools = [r for r in rows if r['role'] == 'tool']
+        self.assertEqual([r['text'] for r in tools],
+                         ['verification failed', 'sync succeeded', 'build succeeded', '12 passed in 0.4s'])
+        self.assertEqual(len({r['source_ref'] for r in tools}), 4)
+        # 旧清单的原件指纹仍匹配，正文只有最后三条回执。
+        file = self.library / entry['file']
+        original = file.read_bytes()
+        entry['dropped']['receipt'] = 1
+        lines = original.splitlines(keepends=True)
+        file.write_bytes(b''.join(lines[:1] + lines[2:]))
+        (self.library / 'sources/manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        before = file.read_bytes()
+        args = ('--sessions-only', '--stage', 'p1', '--stage', 'p2')
+        self.assertEqual(self.build(*args, client='codex', run=False)['gathered']['codex']['unchanged'], 0)
+        self.assertEqual(file.read_bytes(), before)
+        self.build(*args, client='codex')
+        self.assertEqual(file.read_bytes(), original)
+        prompt, = [body for stage, body, _ in fixtures.Model.calls if stage == 'distill']
+        self.assertIn('[回执] verification failed', prompt)
+        self.assertIn('[助手报告] 全部通过，可以收工。', prompt)
+        again = self.build(*args, client='codex')
+        self.assertEqual((again['gathered']['codex']['unchanged'], again['calls']), (1, {}))
+
+    def test_receipt_budget_keeps_complete_ends_and_marks_the_gap(self):
+        codex = runpy.run_path(str(fixtures.ROOT / 'evals/continuity/reuse_fixture.py'))['codex']
+        results = ['Process exited with code %d' % i for i in range(1, 41)]
+        codex(self.home, 1, [('user', '核对所有回执。'), *(('tool', text) for text in results),
+                             ('user', '另查同步情况。'), ('tool', 'sync succeeded')])
+        args = ('--sessions-only', '--stage', 'p1', '--stage', 'p2')
+        self.build(*args, client='codex')
+        entry, = self.manifest()['sessions'].values()
+        saved = [r['text'] for r in self.rows(entry['session_id'], 'codex') if r['role'] == 'tool']
+        self.assertEqual(saved.pop(), 'sync succeeded')
+        self.assertLessEqual(sum(map(len, saved)), 900)
+        dropped = entry['dropped']['receipt']
+        self.assertGreater(dropped, 0)
+        self.assertEqual(saved, results[:1] + results[1 + dropped:])
+        prompt, = [body for stage, body, _ in fixtures.Model.calls if stage == 'distill']
+        self.assertIn('部分回执已省略', prompt)
+        again = self.build(*args, client='codex')
+        self.assertEqual((again['gathered']['codex']['unchanged'], again['calls']), (1, {}))
 
     def test_receipt_after_final_message_extends_cached_session_window(self):
         self.claude('a', ['核对日报检查结果。', ('正在核对。', True)])

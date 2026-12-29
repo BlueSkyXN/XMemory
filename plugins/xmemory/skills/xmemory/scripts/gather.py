@@ -28,6 +28,7 @@ REPLY = re.compile(r'<send_user_message_question_reply>\s*(.*?)\s*</send_user_me
 ATTACHED = re.compile(r'\A\s*# Files (?:mentioned|pasted) by the user:?\s*\n(.*?)^## My request[^\n]*\n', re.S | re.M)
 FENCE = re.compile(r'^(```|~~~)[^\n]*\n(.*?)^\1[ \t]*$', re.S | re.M)
 USER_LIMIT, ANSWER_LIMIT, RECEIPT_LIMIT, CODE_LINES = 6000, 5000, 300, 12
+RECEIPT_BUDGET = 3 * RECEIPT_LIMIT
 IDLE_MINUTES = 30
 NATIVE_CHARS = 24000
 GATHER_VERSION = 2
@@ -96,14 +97,24 @@ def user_parts(text):
 
 
 def turns(events):
-    """每轮保留用户的话、最后的回答和至多三条简短回执。中间进度只计数。"""
+    """每轮保留用户的话、最后的回答和限长的短回执。中间进度只计数。"""
     kept, dropped = [], Counter()
     answer, receipts = None, []
 
     def close():
         nonlocal answer, receipts
-        dropped['receipt'] += max(0, len(receipts) - 3)
-        kept.extend(receipts[-3:])
+        if receipts:
+            # 沿用原有正文上限。优先保留首条和最近的完整回执，避免只看到末尾的成功。
+            kept.append(receipts[0])
+            room = RECEIPT_BUDGET - len(receipts[0]['text'])
+            start = len(receipts)
+            while start > 1:
+                room -= len(receipts[start - 1]['text'])
+                if room < 0:
+                    break
+                start -= 1
+            kept.extend(receipts[start:])
+            dropped['receipt'] += start - 1
         if answer is not None:
             kept.append(answer)
         answer, receipts = None, []
@@ -586,8 +597,9 @@ def sessions(client, args, library, report, preview):
                     report['skipped']['window_conflict'] += 1
                     _block(library, 's', name)
                     continue
-            elif (not old.get('window') or old['window'] == bounds) and (
-                    not reader or old.get('reader_revision') == reader):
+            elif ((not old.get('window') or old['window'] == bounds)
+                  and (not reader or old.get('reader_revision') == reader)
+                  and (not old.get('dropped', {}).get('receipt') or old.get('receipt_budget') == RECEIPT_BUDGET)):
                 report['unchanged'] += 1
                 old['subagents'] = children[sid]
                 continue
@@ -647,6 +659,8 @@ def sessions(client, args, library, report, preview):
         if reader:
             entry['reader_revision'] = reader
         kept, removed = turns(selected)
+        if removed['receipt']:
+            entry['receipt_budget'] = RECEIPT_BUDGET
         dropped.update(removed)
         if dropped['outside_window'] or dropped['time_unknown']:
             info['title'] = None
@@ -693,9 +707,7 @@ def sessions(client, args, library, report, preview):
         if (root and saved and not saved.get('skip') and saved['project'] != GENERAL
                 and ('s', name) not in library.unavailable):
             by_name[saved['project'].casefold()].add(root)
-    collisions = sum(len(paths) > 1 for paths in by_name.values())
-    if collisions:
-        report['gaps']['project_name_collision'] += collisions
+    return by_name
 
 
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
@@ -904,6 +916,7 @@ def natives(client, args, library, report, preview):
 
 def run(args, library, preview):
     result = {}
+    workspaces = {}
     if not hasattr(library, 'unavailable'):
         library.unavailable = set()
     for client in args.clients:
@@ -913,11 +926,22 @@ def run(args, library, preview):
             if part is natives and (client == 'antigravity' or getattr(args, 'sessions_only', False)):
                 continue
             try:
-                part(client, args, library, report, preview)
+                projects = part(client, args, library, report, preview)
+                if part is sessions:
+                    workspaces[client] = projects
             except Failure as exc:
                 _block(library, 's' if part is sessions else 'n', client)
                 report['errors'][exc.code] += 1
             if not preview:
                 library.save()
         result[client] = {k: dict(v) if isinstance(v, Counter) else v for k, v in report.items()}
+    # P2 跨客户端按项目名归纳。各端单看只有一个目录时，也可能来自不同仓库。
+    roots = defaultdict(set)
+    for projects in workspaces.values():
+        for name, paths in projects.items():
+            roots[name].update(paths)
+    for client, projects in workspaces.items():
+        collisions = sum(len(roots[name]) > 1 for name in projects)
+        if collisions:
+            result[client]['gaps']['project_name_collision'] = collisions
     return result

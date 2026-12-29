@@ -82,6 +82,7 @@ DISTILL = MARK + ''' 你负责记忆流水线的第二道：跨会话归纳。�
 ''' + SAFE + STATE_RULE + '''
 - 归纳这些事情有什么值得长期记住，不逐条会话罗列。同一件事只写一次。
 - 值得记的：用户的决定与理由、反复或明确要求的做法、适用条件与例外、踩过的坑和有效做法、目前进展与未完成事项。
+- 复用经验要写清在什么情况下、按哪些步骤核实了什么结果。转述不增加验证次数。只写证据覆盖的范围，不能由局部更正反推其他场景沿用旧做法。
 - 用户明确做过的每个决定、更正和要求都要写到，例如命名、范围、默认值、做或不做。放不下时压缩过程和助手报告，不能省略用户的决定。
 - 不记：操作流水、一次性参数、能从代码直接看到的内容、没有结论的讨论。
 - 前后不一致时按时间说明变化。只有后来的材料明确否定或替换了旧结论，才写成已失效；单纯更晚、有进展或换了话题都不算。
@@ -201,6 +202,8 @@ def transcript(label, entry, rows):
         day(entry.get('ended') or entry.get('updated')), ' | ' + entry['title'] if entry.get('title') else '')
     if entry.get('gaps'):
         head += ' | 有缺口'
+    if entry.get('dropped', {}).get('receipt'):
+        head += ' | 部分回执已省略'
     lines = [head]
     for row in rows:
         mark = '，引用旧记忆' if 'from_memory' in row.get('flags', ()) else ''
@@ -484,11 +487,11 @@ def message_line(row, legacy=False):
 
 
 def selected_dialogue(rows, cutoff):
-    """摘要只覆盖到已知的来源时间。短更正保留相邻上下文，较晚的答复和回执也需交给归纳。"""
+    """用户原话与短回执独立核对。只用摘要覆盖早期答复，短更正仍保留相邻上下文。"""
     selected = set()
     for i, row in enumerate(rows):
         stamp = source_time(row.get('timestamp'))
-        if row['role'] == 'user' or not cutoff or not stamp or stamp > cutoff:
+        if row['role'] in ('user', 'tool') or not cutoff or not stamp or stamp > cutoff:
             selected.add(i)
         if (i and row['role'] == 'user' and rows[i - 1]['role'] == 'assistant'
                 and (len(row['text']) <= 12 or FOLLOW_UP.fullmatch(row['text']))):
@@ -966,10 +969,25 @@ def held_clauses(line):
             yield part
 
 
+def delivery_statement(text):
+    """定位条目中的投递陈述。标签也可能含动词，报告名里也可能有冒号。"""
+    start = 0
+    for match in re.finditer(REPORT_TITLE.pattern + r'|[：:]', text):
+        if match[0] in ('：', ':'):
+            body = text[match.end():]
+            if (HOLD.search(body) or PERMISSION.search(body)) and re.search(DELIVERY, body):
+                start = match.end()
+        elif (match.end() == len(text) and re.search(DELIVERY, match[0])
+              and not re.search(DELIVERY, text[start:match.start()])):
+            # 用户要求“先别发”未点名对象，发送“周报”则点名了周报。
+            return match[0][1:-1]
+    return text[start:].lstrip()
+
+
 def stated_target(part):
     """核对显式对象，兼顾“暂停发送日报”“日报暂停发送”和“日报的发送许可仍然有效”。
     空字符串表示未点名对象，不能由“原许可”推断另一个事项。"""
-    text = REF.sub('', part).strip(' -*')
+    text = delivery_statement(REF.sub('', part).strip(' -*'))
     still = STILL_ALLOWED.search(text)
     if still:
         name = re.sub(r'的?(?:自动)?(?:发送|投递|外发)$', '', text[:still.start()].strip()).removesuffix('的')

@@ -1538,6 +1538,20 @@ class DistillTests(NoteBuildFixture):
                 row = dict(type='response_item', timestamp='2026-12-%02dT09:0%d:00Z' % (day, i), payload=payload)
                 handle.write(json.dumps(row, ensure_ascii=False) + '\n')
 
+    def test_covered_receipt_is_evidence_even_when_summary_omits_it(self):
+        path = self.codex_with_summary('助手报告全部通过。')
+        with path.open('a', encoding='utf-8') as handle:
+            for i, text in enumerate(('sync succeeded', 'verification failed', 'build succeeded')):
+                payload = dict(type='function_call_output', call_id='t%d' % i, output=text)
+                handle.write(json.dumps(dict(type='response_item', timestamp='2026-12-01T09:01:1%dZ' % i, payload=payload)) + '\n')
+        args = ('--stage', 'p1', '--stage', 'p2')
+        self.build(*args, client='codex')
+        prompt, = [body for stage, body, _ in Model.calls if stage == 'distill']
+        self.assertIn('助手报告全部通过。', prompt)
+        self.assertEqual(re.findall(r'\[回执\] (.+)', prompt), ['sync succeeded', 'verification failed', 'build succeeded'])
+        self.assertNotIn('[助手报告] 好。', prompt)
+        self.assertEqual(self.build(*args, client='codex')['calls'], {})
+
     def test_legacy_summary_note_cannot_return_hidden_dialogue_to_a_smaller_window(self):
         path = self.codex_with_summary()
         self.append(path, 2, '第二天另存三份。', '收到。')
