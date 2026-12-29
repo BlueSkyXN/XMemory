@@ -138,7 +138,7 @@ def restored_names(text):
 
 
 def restoration_conflicts(body, library, paths):
-    """逐行核对恢复及明确的收件范围变更。合引只取本行引用的当前依据。"""
+    """逐行核对恢复及收件范围变更，保留每条冲突原文及其合引关系。"""
     permitted, scopes = {}, {}
     for line in split_chapter(body)[0].splitlines():
         if '恢复' not in line and '收件范围' not in line:
@@ -156,7 +156,7 @@ def restoration_conflicts(body, library, paths):
             scopes[ref] = recipient_terms(note)
         known = set().union(*(permitted[ref] for ref in refs))
         if names - known or scope_conflict(changes, set().union(*(scopes[ref] for ref in refs))):
-            yield from sorted(refs)
+            yield line, refs
 
 
 def check_permissions(before, updated, notes, unaffected):
@@ -226,10 +226,13 @@ def retire(line, old, additions, incoming, periods):
     refs = note_refs(line)
     prior = [(i, remainder(s, before)) for i, s in enumerate(old) if note_refs(s) and note_refs(s) <= refs]
     matches = [(i, rest) for i, rest in prior if rest is not None]
-    evidence = {ref for s in additions + old if remainder(s, after) is not None for ref in note_refs(s) & refs & incoming}
+    evidence = {ref for s in additions + old if remainder(s, after) is not None and note_refs(s) <= incoming
+                for ref in note_refs(s) & refs}
     if len(matches) != 1 or not any(start <= when <= end for ref in evidence for start, end in periods[ref]):
         raise Failure('invalid_answer', '归档需要唯一的旧条目及具有对应事件日期的本批更正依据')
     index, rest = matches[0]
+    if refs - incoming - note_refs(old[index]):
+        raise Failure('invalid_answer', '归档中的非本批编号必须来自被替换的旧条目')
     if not all(any(start <= when for start, _ in periods[ref]) for ref in note_refs(old[index])):
         raise Failure('invalid_answer', '更正日期早于旧条目的依据或原事件日期未知')
     if rest:
@@ -256,8 +259,8 @@ def update_body(before, proposed, incoming, periods, report):
     old = active.rstrip().splitlines()
     additions, retired = [], history.strip().splitlines()
     archive, heading = False, ''
-    for line in separate_refs(body).splitlines():
-        line = line.strip()
+    submitted = [line.strip() for line in separate_refs(body).splitlines()]
+    for line in submitted:
         if not line:
             continue
         if re.match(r'^#{1,2}(?:\s|$)', line):
@@ -280,6 +283,8 @@ def update_body(before, proposed, incoming, periods, report):
             retire(line, old, additions, incoming, periods)
             retired.append(line)
         else:
+            if refs - incoming:
+                raise Failure('invalid_answer', '新增条目只能使用本批笔记，旧引文请保留在归档行')
             if heading and heading not in additions:
                 additions.append(heading)
             additions.append(line)
@@ -299,7 +304,7 @@ def update_body(before, proposed, incoming, periods, report):
             pos += 1
     if retired:
         old.extend(['', ARCHIVE, *retired])
-    return '\n'.join(old).strip()
+    return '\n'.join(old).strip(), submitted
 
 
 def write_section(library, key, title, body, paths):
@@ -365,7 +370,8 @@ def prepare(library, options, report, *, preview, upstream=None):
                 for ref, text in cited_claims(old):
                     if ref in paused_by_note and paused_by_note[ref].intersection(asserted_permissions(text)):
                         recheck.append(paths[ref])
-            recheck.extend(paths[ref] for ref in restoration_conflicts(old, library, paths))
+            for _, refs in restoration_conflicts(old, library, paths):
+                recheck.extend(paths[ref] for ref in sorted(refs))
         except Failure as exc:
             record_failure(report, 'p3', exc)
             dates.pop(key, None)
@@ -492,36 +498,40 @@ def compose(library, calls, options, report, *, upstream=None):
             notes[ref] = current_note(split_note(note)[0])
         if not group:
             raise Failure('input_too_large', '现有章节和单篇笔记超出请求上限，请提高 --budget 或分拆内容')
-        later = set(fresh) - group.keys()
-        deferred = {ref for ref in restoration_conflicts(body, library, eligible[key])
-                    if eligible[key][ref] in later} if later else set()
-
-        def reserved_lines(chapter):
-            return [line for line in chapter.splitlines() if note_refs(line) & deferred]
+        later = {library.number(path) for path in fresh[len(group):]}
+        # 合引的旧句可以由本批核销，也可以留待后续依据。完全属于后批的冲突必须原样保留。
+        may_wait, must_wait = set(), set()
+        if later:
+            for line, refs in restoration_conflicts(body, library, eligible[key]):
+                if refs & later:
+                    may_wait.add(line)
+                if refs <= later:
+                    must_wait.add(line)
 
         limit = min(SECTION_LIMIT, 1200 + 200 * len(state['notes']))
         def validate(got):
-            updated = update_body(body, got.get('body'), set(notes), periods, report)
+            updated, submitted = update_body(body, got.get('body'), set(notes), periods, report)
             check_permissions(body, updated, notes, got.get('unaffected'))
-            # 只容许后续批次负责的旧冲突原样留在草稿里，不能借同一编号改写或新增条目。
-            if (set(restoration_conflicts(updated, library, eligible[key])) != deferred
-                    or (deferred and reserved_lines(updated) != reserved_lines(body))):
+            unresolved = {line for line, _ in restoration_conflicts(updated, library, eligible[key])}
+            if not must_wait <= unresolved <= may_wait:
                 raise Failure('invalid_answer', '恢复的投递对象或收件范围变更超出本行所引笔记的许可范围')
-            return updated, group, safe(got.get('hook'), 80).replace('\n', ' '), words(got.get('keywords'))
+            if unresolved.intersection(submitted):
+                raise Failure('invalid_answer', '不能将待核对的旧冲突再次确认为当前条目')
+            hook = safe(got.get('hook'), 80).replace('\n', ' ')
+            return updated, group, hook, words(got.get('keywords')), bool(unresolved)
         try:
-            result = calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
+            return calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
         except Failure as exc:
             if exc.code == 'call_limit' and key in drafts:
                 raise Failure('call_limit', '本章仍有旧许可待核对，原章和进度未替换。请提高 --max-calls，让本章各批更正在同一次运行中完成') from None
             raise
-        return result, bool(deferred)
 
     # 每个项目每轮只取一包。整章通过后才写入正文、推进笔记指纹和刷新入口。
     pending = {key for key, _, _ in todo}
     while todo:
         jobs, todo = todo, []
-        for (key, fresh, tokens), (result, deferred) in parallel(work, jobs, options.workers, report, 'p3'):
-            body, group, hook, keywords = result
+        for (key, fresh, tokens), result in parallel(work, jobs, options.workers, report, 'p3'):
+            body, group, hook, keywords, deferred = result
             if len(group) < len(fresh):
                 todo.append((key, fresh[len(group):], tokens))
             else:

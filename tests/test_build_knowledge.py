@@ -1375,10 +1375,11 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertNotIn('summary', self.stages())
         self.assertEqual(source, self.read())
 
-    def seed_two_wrong_restorations(self):
+    def seed_two_wrong_restorations(self, *, same_day=False):
         names = ('日报', '周报')
         for i, name in enumerate(names):
-            self.claude('send%d' % i, ['现在恢复自动发送%s。' % name + '保存相关记录。' * 190, '好。'], start=i * 60)
+            self.claude('send%d' % i, ['现在恢复自动发送%s。' % name + '保存相关记录。' * 190, '好。'],
+                        start=i * (10 if same_day else 60))
         Model.override['group'] = dict(topics=[dict(title=n, members=['s%d' % i]) for i, n in enumerate(names, 1)])
 
         def distill(text):
@@ -1401,13 +1402,78 @@ class KnowledgeTests(NoteBuildFixture):
         def correct(text):
             (ref, _, _), = Model.blocks(text)
             name = next(n for n in names if refs[n] == ref)
-            index = names.index(name) + 1
+            index = 1 if same_day else names.index(name) + 1
             return dict(body='- 已恢复自动发送%s。 [%s]\n### 已失效\n'
                         '- 2026-12-%02d：已恢复自动发送双%s → 已恢复自动发送%s [%s]' % (name, ref, index, name, name, ref))
 
         Model.override['compose'] = correct
         Model.override['summary'] = dict(overview='按核对后的安排处理。')
         return old, correct, refs
+
+    def joined_restoration(self, *, reverse=False, second_wrong=False):
+        old, correct, refs = self.seed_two_wrong_restorations(same_day=True)
+        first, second = sorted(refs, key=refs.get)
+        pair = '[N2]、[N1]' if reverse else '[N1]、[N2]'
+        stale = '- 已恢复自动发送双%s。 %s' % (first, pair)
+        peer = '- 已恢复自动发送%s。 [N2]' % second
+        old = old.replace('- 已恢复自动发送双%s。 [N1]' % first, stale)
+        if not second_wrong:
+            old = old.replace('- 已恢复自动发送双%s。 [N2]' % second, peer)
+        self.write('MEMORY.md', old)
+
+        def repair(text):
+            (ref, _, _), = Model.blocks(text)
+            if ref == 'N2':
+                return correct(text) if second_wrong else dict(body=peer)
+            return dict(body=correct(text)['body'] + '[N2]')
+
+        Model.override['compose'] = repair
+        return old, first, second, stale, repair
+
+    def test_a_shared_old_claim_can_be_retired_by_one_supplied_note_in_either_citation_order(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                self.library = self.dir / ('joined-%d' % reverse)
+                _, first, second, _, _ = self.joined_restoration(reverse=reverse)
+                args = ('--stage', 'p3', '--budget', '8000')
+                self.assertEqual(self.build(*args, run=False)['pending']['p3_notes'], 2)
+                self.assertEqual(self.build(*args)['coverage'], 'complete')
+                self.assertEqual(self.stages(), ['compose', 'compose', 'summary'])
+                self.assertEqual([Model.blocks(text)[0][0] for _, text, _ in Model.calls[:2]], ['N1', 'N2'])
+                current, _, history = self.read().partition('### 已失效')
+                self.assertIn('已恢复自动发送%s。 [N1]' % first, current)
+                self.assertIn('已恢复自动发送%s。 [N2]' % second, current)
+                self.assertNotIn('已恢复自动发送双', current)
+                self.assertIn('已恢复自动发送双%s → 已恢复自动发送%s [N1]、[N2]' % (first, first), history)
+                self.assertEqual(self.build(*args)['calls'], {})
+
+    def test_a_later_note_is_not_new_evidence_for_a_shared_old_claim(self):
+        old, first, second, stale, repair = self.joined_restoration()
+        args = ('--stage', 'p3', '--budget', '8000')
+        archive = '\n### 已失效\n- 2026-12-01：已恢复自动发送双%s → 已恢复自动发送' % first
+        for body in (stale, '- 已恢复自动发送%s。 [N1][N2]' % second + archive + second + ' [N1][N2]',
+                     '- 已恢复自动发送%s。 [N1]' % first + archive + first + ' [N1]'):
+            with self.subTest(body=body):
+                Model.override['compose'] = dict(body=body)
+                self.assertEqual(self.build(*args, code=3)['errors'], {'invalid_answer': 1})
+                self.assertEqual(self.read(), old)
+                self.assertIn('待处理', self.read('memory_summary.md'))
+        Model.override['compose'] = repair
+        self.assertEqual(self.build(*args)['coverage'], 'complete')
+
+    def test_shared_retirement_does_not_publish_an_independent_later_conflict(self):
+        old, _, _, _, _ = self.joined_restoration(second_wrong=True)
+        args = ('--stage', 'p3', '--budget', '8000')
+        first = self.build(*args, '--max-calls', '1', code=3)
+        self.assertEqual(first['errors'], {'call_limit': 1})
+        self.assertTrue(any('--max-calls' in d['message'] for d in first['diagnostics']))
+        self.assertEqual(self.read(), old)
+        self.assertIn('待处理', self.read('memory_summary.md'))
+        self.assertEqual(self.build(*args)['coverage'], 'complete')
+        current, _, history = self.read().partition('### 已失效')
+        self.assertNotIn('已恢复自动发送双', current)
+        self.assertEqual(history.count(' → '), 2)
+        self.assertEqual(self.build(*args)['calls'], {})
 
     def test_restore_conflicts_resume_one_note_at_a_time_without_publishing_a_partial_chapter(self):
         old, correct, refs = self.seed_two_wrong_restorations()
