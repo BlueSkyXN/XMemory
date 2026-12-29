@@ -180,6 +180,29 @@ class GatherTests(fixtures.BuildFixture):
         for report in same.values():
             self.assertNotIn('project_name_collision', report['gaps'])
 
+    def test_selected_offline_session_participates_in_cross_client_name_warning(self):
+        self.claude('offline', ['交付物先列风险。'], project='/other/cedar')
+        self.build('--no-model')
+        original = next(self.home.rglob('offline.jsonl'))
+        original.rename(original.with_suffix('.offline'))
+        self.codex('00000000-0000-4000-8000-000000000036', ['交付物先列结论。'], day=2)
+        args = ('--client', 'codex', '--project', 'cedar', '--sessions-only')
+        before = self.manifest()
+        for limit in (('--exclude-session', 'offline'), ('--since', '2026-12-02')):
+            reports = self.build(*args, *limit, run=False)['gathered']
+            for report in reports.values():
+                self.assertNotIn('project_name_collision', report['gaps'])
+        for run in (False, True):
+            reports = self.build(*args, run=run)['gathered']
+            for report in reports.values():
+                self.assertEqual(report['gaps'].get('project_name_collision'), 1)
+                self.assertNotIn('/other/', str(report))
+            if not run:
+                self.assertEqual(self.manifest(), before)
+        prompt, = [text for stage, text, _ in fixtures.Model.calls if stage == 'distill']
+        self.assertIn('先列风险', prompt)
+        self.assertIn('先列结论', prompt)
+
     def test_git_subdirectory_and_worktree_share_a_fork_origin(self):
         root, tree = self.dir / 'cedar', self.dir / 'feature'
         (root / '.git/worktrees/feature').mkdir(parents=True)

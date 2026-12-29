@@ -247,6 +247,8 @@ def run(args):
             for client in result['gathered'].values():
                 report['errors'].update(client['errors'])
         select_sources(library, args, options)
+        if 'gathered' in result:
+            gather.report_collisions(library, result['gathered'])
         if 'p2' in stages or 'p3' in stages:
             library.finish_note(write=args.run and 'p2' in stages)
         calls = None

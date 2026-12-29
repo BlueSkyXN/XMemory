@@ -579,6 +579,7 @@ def sessions(client, args, library, report, preview):
         # 同一会话的文件和数据库可能记录了不同目录，无法唯一归属时不据正文推断分叉。
         candidates = {workspaces[p] for p in row['directories']}
         roots[sid] = candidates.pop() if len(candidates) == 1 else None
+    library.session_roots[client] = roots
     todo = {}
     for key, copies in current.items():
         sid = key.partition(':')[2]
@@ -659,7 +660,8 @@ def sessions(client, args, library, report, preview):
         if reader:
             entry['reader_revision'] = reader
         kept, removed = turns(selected)
-        if removed['receipt']:
+        # 保留曾按额度裁剪的标记。换版时省略数恰好归零，P2 也能区分旧的未标记指纹。
+        if removed['receipt'] or (old and old.get('receipt_budget')):
             entry['receipt_budget'] = RECEIPT_BUDGET
         dropped.update(removed)
         if dropped['outside_window'] or dropped['time_unknown']:
@@ -698,16 +700,6 @@ def sessions(client, args, library, report, preview):
         entry['stamp'] = _fork_stamp(entry['stamp'], entry['parent'], sid, roots)
         entry.update(branch='fork' if entry['parent'] else 'main', dropped={k: v for k, v in dropped.items() if v})
         _store(client, library, report, preview, meta[sid], entry, kept, pipeline)
-
-    # 同名项目仍按用户指定的名称筛选。只报告本轮可用会话中有歧义的项目数。
-    by_name = defaultdict(set)
-    for sid, root in roots.items():
-        name = client + ':' + sid
-        saved = library.sessions.get(name)
-        if (root and saved and not saved.get('skip') and saved['project'] != GENERAL
-                and ('s', name) not in library.unavailable):
-            by_name[saved['project'].casefold()].add(root)
-    return by_name
 
 
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
@@ -916,7 +908,6 @@ def natives(client, args, library, report, preview):
 
 def run(args, library, preview):
     result = {}
-    workspaces = {}
     if not hasattr(library, 'unavailable'):
         library.unavailable = set()
     for client in args.clients:
@@ -926,22 +917,40 @@ def run(args, library, preview):
             if part is natives and (client == 'antigravity' or getattr(args, 'sessions_only', False)):
                 continue
             try:
-                projects = part(client, args, library, report, preview)
-                if part is sessions:
-                    workspaces[client] = projects
+                part(client, args, library, report, preview)
             except Failure as exc:
                 _block(library, 's' if part is sessions else 'n', client)
                 report['errors'][exc.code] += 1
             if not preview:
                 library.save()
         result[client] = {k: dict(v) if isinstance(v, Counter) else v for k, v in report.items()}
-    # P2 跨客户端按项目名归纳。各端单看只有一个目录时，也可能来自不同仓库。
-    roots = defaultdict(set)
-    for projects in workspaces.values():
-        for name, paths in projects.items():
-            roots[name].update(paths)
-    for client, projects in workspaces.items():
-        collisions = sum(len(roots[name]) > 1 for name in projects)
-        if collisions:
-            result[client]['gaps']['project_name_collision'] = collisions
     return result
+
+
+def report_collisions(library, gathered):
+    """按后续加工实际选中的会话统计同名项目。只报数量，不把工作区路径带进报告。"""
+    cached = {}
+    projects, roots = defaultdict(set), defaultdict(set)
+    for entry in library.sessions.values():
+        if entry['project'] == GENERAL:
+            continue
+        client, sid = entry['client'], entry['session_id']
+        current = library.session_roots.get(client, {})
+        if sid in current:
+            # 本轮有多个候选目录时根为 None，不能靠缓存中的单个路径猜测。
+            root = current[sid]
+        else:
+            path = entry.get('directory')
+            if not isinstance(path, str):
+                continue
+            if path not in cached:
+                cached[path] = _workspace(path)
+            root = cached[path]
+        if root:
+            name = entry['project'].casefold()
+            roots[name].add(root)
+            projects[client].add(name)
+    for client, names in projects.items():
+        collisions = sum(len(roots[name]) > 1 for name in names)
+        if collisions:
+            gathered[client]['gaps']['project_name_collision'] = collisions

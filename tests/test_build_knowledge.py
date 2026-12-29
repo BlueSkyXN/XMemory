@@ -40,6 +40,35 @@ class KnowledgeTests(NoteBuildFixture):
                          (set(), {'值班组'}))
         self.assertEqual(delivery_targets('允许发送《周报：允许投递样例》。'), (set(), {'周报：允许投递样例'}))
 
+    def test_colon_after_delivery_keeps_the_full_name_in_new_and_cached_chapters(self):
+        for i, (name, wrong) in enumerate([('北区：允许外发名单', '南区：允许外发名单'),
+                                           ('东站:可自动发送清单', '西站:可自动发送清单')]):
+            with self.subTest(name=name):
+                self.library = self.dir / ('library-%d' % i)
+                self.claude('a', ['报告全名是%s。另一份报告全名是%s。只准发前一份。允许发送%s。' % (name, wrong, name)])
+                Model.override['distill'] = dict(title='清单', body='### 当前有效\n- 允许发送%s。 [s1]' % name)
+                Model.override['compose'] = dict(body='- 允许发送%s。 [N1]' % wrong)
+                self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+                Model.override['compose'] = dict(body='- 投递安排：允许发送%s。 [N1]' % name)
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertIn(name, self.read())
+                self.assertEqual(self.build()['calls'], {})
+                # 旧版已发布到加工库的错误章节也需要重新核对，预览不改原文。
+                old = self.read().replace('允许发送' + name, '允许发送' + wrong)
+                self.write('MEMORY.md', old)
+                self.assertEqual(self.build(run=False)['next_stage'], 'p3')
+                self.assertEqual(self.read(), old)
+
+    def test_colon_in_a_named_target_cannot_start_a_second_action(self):
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from knowledge import delivery_targets
+        for title in ('北区：允许外发名单', '北区:恢复自动发送名单', '北区：东站：允许发送名单'):
+            with self.subTest(title=title):
+                self.assertEqual(delivery_targets('投递安排：允许发送%s。' % title)[1], {title})
+                self.assertEqual(delivery_targets('暂停发送%s。' % title)[0], {title})
+                self.assertEqual(delivery_targets('%s的发送许可仍有效。' % title)[1], {title})
+
     def test_conflicting_permission_inside_a_single_claim_is_not_published(self):
         self.claude('a', ['之前允许投递日报，现在暂停发送。', '明白。'])
         Model.override['compose'] = dict(body='- 原授权依然有效，但暂停自动发送。 [N1]')

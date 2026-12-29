@@ -195,6 +195,10 @@ def message_time(row):
     return stamp if source_time(stamp) else '时间未知'
 
 
+def receipt_notice(entry):
+    return ' | 部分回执已省略' if entry.get('dropped', {}).get('receipt') else ''
+
+
 def transcript(label, entry, rows):
     speaker = dict(user='用户', assistant='助手', tool='回执', memory='原生摘要')
     head = '===== %s | %s | 项目 %s | %s 至 %s%s' % (
@@ -202,8 +206,7 @@ def transcript(label, entry, rows):
         day(entry.get('ended') or entry.get('updated')), ' | ' + entry['title'] if entry.get('title') else '')
     if entry.get('gaps'):
         head += ' | 有缺口'
-    if entry.get('dropped', {}).get('receipt'):
-        head += ' | 部分回执已省略'
+    head += receipt_notice(entry)
     lines = [head]
     for row in rows:
         mark = '，引用旧记忆' if 'from_memory' in row.get('flags', ()) else ''
@@ -637,8 +640,13 @@ def materials(library, projects):
     def add(kind, name, entry, text, dialogue=None, legacy=None, rows=()):
         key = kind + ':' + name
         project = display.setdefault(entry['project'].casefold(), entry['project'])
-        header = transcript(kind, entry, [])
-        original = plan_token = digest([header, text, dialogue and dialogue['text']])
+        headers = [transcript(kind, entry, [])]
+        # 配对会话另有标题。曾经省略过的会话要区分有提示、提示消失和旧版未计提示的指纹。
+        if dialogue:
+            notice = receipt_notice(dialogue['entry'])
+            if notice or dialogue['entry'].get('receipt_budget'):
+                headers.append(notice)
+        original = plan_token = digest([*headers, text, dialogue and dialogue['text']])
         checks = {}
         titles = set()
         statements = delivery_statements(rows, titles)
@@ -674,7 +682,7 @@ def materials(library, projects):
         reusable = saved == token
         if not reusable and saved and (saved in (original, plan_token)
                                        or checks and any(saved == digest(['withdrawal-v%d' % version, plan_token]) for version in (2, 3, 4, 5))
-                                       or legacy and saved == digest([header, *legacy()])):
+                                       or legacy and saved == digest([*headers, *legacy()])):
             reusable = not checks or already_recorded(project, key, checks)
         if reusable and not needed:
             return
@@ -969,11 +977,24 @@ def held_clauses(line):
             yield part
 
 
+def title_colon(text, start, colon):
+    """“允许发送…”之后和“…的许可仍有效”之前的名称都要保留。单独的“投递安排”仍可作标签。"""
+    if STILL_ALLOWED.search(text, colon.end()):
+        return True
+    prefix = text[start:colon.start()].lstrip()
+    for marker in (PERMISSION.search(prefix), HOLD.search(prefix)):
+        if marker and re.search(DELIVERY, prefix[marker.start():]):
+            return True
+    return False
+
+
 def delivery_statement(text):
     """定位条目中的投递陈述。标签也可能含动词，报告名里也可能有冒号。"""
     start = 0
     for match in re.finditer(REPORT_TITLE.pattern + r'|[：:]', text):
         if match[0] in ('：', ':'):
+            if title_colon(text, start, match):
+                break
             body = text[match.end():]
             if (HOLD.search(body) or PERMISSION.search(body)) and re.search(DELIVERY, body):
                 start = match.end()
@@ -1020,6 +1041,8 @@ def restoration_clause(part):
                 return ''
             return part[start:].lstrip()
         if match[0] in ('：', ':'):
+            if title_colon(part, start, match):
+                break
             label = part[start:match.start()].strip()
             start = match.end()
     return part

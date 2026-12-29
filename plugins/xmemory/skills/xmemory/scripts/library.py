@@ -57,6 +57,7 @@ class Library:
         self.root = private_path(Path(root))
         self.path = self.file('sources/manifest.json')
         self.unavailable = set()
+        self.session_roots = {}  # 只在本轮盘点和选材之间传递，不写入清单。
         self._sources = None
         self._saved = None
         self.data = dict(schema=SCHEMA, sessions={}, natives={}, projects={}, packs={}, numbers={}, overview={}, ineligible={})
