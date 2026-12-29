@@ -80,13 +80,18 @@ def delivery_targets(text):
     return paused - {None, ''}, permitted - {None, ''}
 
 
-def cited_targets(body):
+def cited_claims(body):
     """只核对能归到单篇笔记的现行条目，多篇合引时不推断各自的对象。"""
-    lines = defaultdict(list)
     for line in body.partition(ARCHIVE)[0].splitlines():
         refs = note_refs(line)
         if len(refs) == 1:
-            lines[next(iter(refs))].append(claim(line))
+            yield next(iter(refs)), claim(line)
+
+
+def cited_targets(body):
+    lines = defaultdict(list)
+    for ref, text in cited_claims(body):
+        lines[ref].append(text)
     result = {}
     for ref, parts in lines.items():
         targets = delivery_targets('\n'.join(parts))
@@ -302,6 +307,7 @@ def prepare(library, options, report, *, preview, upstream=None):
         if options.projects and key not in options.projects:
             continue
         paths, tokens, recheck = {}, {}, []
+        paused_by_note = {}
         old = current.get(key, ('', ''))[1]
         conflicts, cited = conflicting_refs(old), cited_targets(old)
         try:
@@ -316,9 +322,21 @@ def prepare(library, options, report, *, preview, upstream=None):
                     # 用本次读到的笔记核对旧章，避免再次读取或混用不同版本。
                     if ref in conflicts or ref in cited:
                         note = current_note(split_note(text)[0])
+                        targets = delivery_targets(note)
                         if ((ref in conflicts and any(held_clauses(note)))
-                                or (ref in cited and changed_target(cited[ref], delivery_targets(note)))):
+                                or (ref in cited and changed_target(cited[ref], targets))):
                             recheck.append(path)
+                        elif ref in cited and state['composed'].get(path) == tokens[path]:
+                            # 新笔记走正常更正流程。旧笔记若同时记有暂停和许可，不能只凭暂停推翻后续恢复。
+                            paused, permitted = targets
+                            conflict = (paused - permitted) & cited[ref][1]
+                            if conflict:
+                                paused_by_note[ref] = conflict
+            # 旧章可能只写许可而漏掉暂停。与摘要一样，只核对明确断言，避免把“不再允许”当成许可。
+            if paused_by_note:
+                for ref, text in cited_claims(current_note(old)):
+                    if ref in paused_by_note and paused_by_note[ref].intersection(asserted_permissions(text)):
+                        recheck.append(paths[ref])
             recheck.extend(paths[ref] for ref in restoration_conflicts(old, library, paths))
         except Failure as exc:
             record_failure(report, 'p3', exc)

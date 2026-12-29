@@ -384,6 +384,60 @@ class KnowledgeTests(NoteBuildFixture):
         Model.override['distill'] = lambda text: dict(title='周报', body='- %s [s1]' % rule(text))
         Model.override['compose'] = lambda text: dict(body='- %s [%s]' % (rule(text), Model.blocks(text)[0][0]))
 
+    def test_cached_chapter_only_claims_permission_while_its_note_says_to_stop(self):
+        self.separate_report_projects()
+        other = 'cedar-docs：允许自动发送周报。'
+        Model.override['summary'] = dict(focus=[dict(text=other, projects=['P1']),
+                                               dict(text='cedar：暂停自动发送周报。', projects=['P2'])])
+        self.build()
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from knowledge import sections, summary_tokens
+            from library import Library
+        # 旧版曾只写许可，整章没有暂停句。预先匹配摘要指纹，排除普通文件更新触发的刷新。
+        path, ref = self.note('cedar')
+        active = '- 暂停自动发送周报。 [%s]' % ref
+        stale = '- 周报的原许可仍然有效。 [%s]' % ref
+        manual = '人工批注：保留纸本。'
+        chapter = self.read().replace(active, stale + '\n' + manual)
+        self.write('MEMORY.md', chapter)
+        library = Library(self.library)
+        current, _ = sections(library)
+        library.overview['projects'].update(summary_tokens(library, current, ['cedar'], {'cedar': '2026-12-01'}))
+        library.save()
+        Model.calls.clear()
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.library.rglob('*') if p.is_file()}
+        preview = self.build(run=False)
+        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes'], preview['pending']['p3_projects']),
+                         ('p3', 1, 1))
+        self.assertEqual(self.build('--project', 'cedar-docs', run=False)['coverage'], 'complete')
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        Model.override['compose'] = dict(body=stale, unaffected=[dict(old='周报的原许可仍然有效', reason='沿用旧章。')])
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        self.assertEqual(self.read(), chapter)
+        self.assertIn('待处理', self.read('memory_summary.md'))
+        self.assertIn(other, self.read('memory_summary.md'))
+        Model.override['compose'] = dict(body=active + '\n### 已失效\n- 2026-12-01：周报的原许可仍然有效 → 暂停自动发送周报 [%s]' % ref)
+        Model.override['summary'] = dict(focus=[dict(text='cedar：暂停自动发送周报。', projects=['P1'])])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['compose', 'compose', 'compose', 'summary'])
+        self.assertEqual(sections(library)[0]['cedar-docs'], current['cedar-docs'])
+        self.assertIn(other, self.read('memory_summary.md'))
+        self.assertIn(manual, self.read())
+        self.assertNotIn(stale, self.read())
+        self.assertIn(active, self.read())
+        note = self.library / path
+        self.assertEqual(before[note], (note.read_bytes(), note.stat().st_mtime_ns))
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_cached_denial_and_question_do_not_reinstate_a_permission(self):
+        self.claude('a', ['暂停自动发送日报。', '好。'])
+        Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 不再允许自动发送日报。 [N1]\n- 日报的原许可仍然有效吗？ [N1]\n'
+                                         '- 不能推断日报的原许可仍然有效。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build(run=False)['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
     def test_shared_summary_checks_each_explicit_project_against_its_own_chapter(self):
         self.separate_report_projects()
         allowed = 'cedar-docs：允许自动发送周报。'
