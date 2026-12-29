@@ -40,6 +40,39 @@ class KnowledgeTests(NoteBuildFixture):
                          (set(), {'值班组'}))
         self.assertEqual(delivery_targets('允许发送《周报：允许投递样例》。'), (set(), {'周报：允许投递样例'}))
 
+    def test_action_labels_leave_the_delivery_target_to_the_statement(self):
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from knowledge import delivery_targets
+        for colon in ('：', ':'):
+            with self.subTest(colon=colon):
+                for label, body in [('允许发送', '日报允许自动发送'), ('**允许发送**', '用户明确“允许发送日报”'),
+                                    ('允许自动投递范围', '允许发送日报'), ('投递安排', '日报的发送许可仍有效')]:
+                    self.assertEqual(delivery_targets(label + colon + body), (set(), {'日报'}))
+                for label, body in [('**暂停发送**', '用户要求“暂停发送日报”'), ('暂停投递范围', '日报暂停发送')]:
+                    self.assertEqual(delivery_targets(label + colon + body), ({'日报'}, set()))
+                for name in ('北区' + colon + '允许外发名单', '南区范围' + colon + '可自动发送清单',
+                             '北区投递范围' + colon + '允许外发名单', '允许南区投递范围' + colon + '允许外发名单'):
+                    self.assertEqual(delivery_targets('投递安排：' + name + '的发送许可仍然有效'), (set(), {name}))
+                    self.assertEqual(delivery_targets('**允许发送**: 允许发送' + name), (set(), {name}))
+
+    def test_action_labels_accept_matching_objects_only_and_reuse_the_chapter(self):
+        for action, attribution, rejected in [('允许发送', '用户明确', 'p3'), ('暂停发送', '用户要求', 'p2')]:
+            with self.subTest(action=action):
+                self.library = self.dir / action
+                self.claude('a', [action + '日报。'])
+                line = '- **%s**：%s“%s日报”。 [s1]' % (action, attribution, action)
+                chapter = '- %s日报。 [N1]' % action
+                Model.override['distill'] = dict(title='投递', body=line.replace('日报', '周报') if rejected == 'p2' else line)
+                Model.override['compose'] = dict(body=chapter.replace('日报', '周报') if rejected == 'p3' else chapter)
+                self.assertEqual(self.build(code=3)['next_stage'], rejected)
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+                Model.override['distill']['body'] = line
+                Model.override['compose']['body'] = chapter
+                self.assertEqual(self.build()['coverage'], 'complete')
+                self.assertIn(chapter, self.read())
+                self.assertIsNone(self.build(run=False)['next_stage'])
+                self.assertEqual(self.build()['calls'], {})
+
     def test_colon_after_delivery_keeps_the_full_name_in_new_and_cached_chapters(self):
         for i, (name, wrong) in enumerate([('北区：允许外发名单', '南区：允许外发名单'),
                                            ('东站:可自动发送清单', '西站:可自动发送清单')]):

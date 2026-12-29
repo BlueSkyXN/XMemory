@@ -978,10 +978,17 @@ def held_clauses(line):
 
 
 def title_colon(text, start, colon):
-    """“允许发送…”之后和“…的许可仍有效”之前的名称都要保留。单独的“投递安排”仍可作标签。"""
+    """冒号前只有动作或字段名时，去正文找对象。对象名称已经开始时，保留其中的冒号。"""
+    prefix = text[start:colon.start()].strip(' -*')
+    action = re.search(DELIVERY, prefix)
+    # “暂停投递范围”只说明字段。动作前后带有“北区”等限定时，不能丢掉这段名称。
+    if action and prefix[action.end():].strip() in ('', '范围', '安排'):
+        marker = PERMISSION.match(prefix) or HOLD.match(prefix)
+        qualifier = prefix[marker.end() if marker else 0:action.start()].strip()
+        if qualifier in ('', '自动'):
+            return False
     if STILL_ALLOWED.search(text, colon.end()):
         return True
-    prefix = text[start:colon.start()].lstrip()
     for marker in (PERMISSION.search(prefix), HOLD.search(prefix)):
         if marker and re.search(DELIVERY, prefix[marker.start():]):
             return True
@@ -996,7 +1003,7 @@ def delivery_statement(text):
             if title_colon(text, start, match):
                 break
             body = text[match.end():]
-            if (HOLD.search(body) or PERMISSION.search(body)) and re.search(DELIVERY, body):
+            if STILL_ALLOWED.search(body) or ((HOLD.search(body) or PERMISSION.search(body)) and re.search(DELIVERY, body)):
                 start = match.end()
         elif (match.end() == len(text) and re.search(DELIVERY, match[0])
               and not re.search(DELIVERY, text[start:match.start()])):
