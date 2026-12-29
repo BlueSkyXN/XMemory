@@ -547,6 +547,14 @@ def _session_inventory(task, args, library, report):
     return current, meta, children, links
 
 
+def _previous_reader_rows(library, old, reader, stamp):
+    """只比较未变原件在两版读取器下的结果。调用方先确认旧材料仍在本轮选区。"""
+    if (reader and old.get('reader_revision') != reader and old.get('stamp') == stamp
+            and old.get('file') and library.file(old['file']).is_file()):
+        return library.rows(old['file'])
+    return None
+
+
 def sessions(client, args, library, report, preview):
     task = job(client, args, 'sessions')
     changes.scope(task)
@@ -608,12 +616,20 @@ def sessions(client, args, library, report, preview):
         # 判定防回流要先看会话开头，不能因时间下界移除标记。
         pipeline = any(e['role'] == 'user' and MARK in e['text'][:200] for e in events)
         selected, dropped = _window(events, args, gaps)
+        old = library.sessions.get(name)
         if not selected:
             report['gaps'].update(gaps)
-            report['skipped']['outside_window'] += 1
+            # 窗口内可能只有用户插话。旧读取器看不到它时，不会进入后面的 _store。
+            previous = None
+            if reader and old and in_window(old, args, library):
+                stamp = _fork_stamp(todo[sid][1], old.get('parent'), sid, roots)
+                previous = _previous_reader_rows(library, old, reader, stamp)
+            if previous and any(map(queued_prompt_ref, previous)):
+                report['errors']['reader_incompatible'] += 1
+            else:
+                report['skipped']['outside_window'] += 1
             _block(library, 's', name)
             continue
-        old = library.sessions.get(name)
         if old and old.get('file') and not in_window({'window': None, **old}, args, library):
             # 无法把未选择的旧正文写入本轮材料，也不能用局部数据覆盖历史。
             report['errors']['window_conflict'] += 1
@@ -685,12 +701,10 @@ def sessions(client, args, library, report, preview):
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
     sid = meta['session_id']
     old = library.sessions.get(client + ':' + sid, {})
-    previous = None
-    if (entry.get('reader_revision') and old.get('reader_revision') != entry['reader_revision']
-            and old.get('stamp') == entry['stamp'] and old.get('file') and library.file(old['file']).is_file()):
+    previous = _previous_reader_rows(library, old, entry.get('reader_revision'), entry['stamp'])
+    if previous is not None:
         # sessions 已用请求边界确认旧材料全部在范围内。window 只记录实际裁剪，
         # 旧读取器漏掉窗口外的插话也会让它变空，不能据此放弃核对窗口内的依据。
-        previous = library.rows(old['file'])
         required = {ref for row in previous if (ref := queued_prompt_ref(row))}
         if required and not required.issubset(map(queued_prompt_ref, kept)):
             report['errors']['reader_incompatible'] += 1

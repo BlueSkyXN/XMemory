@@ -161,6 +161,35 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(self.run_cli(*args, entry=cli)['gathered']['claude']['sessions'], 1)
         self.assertNotIn('先别发。', (library / 'sources/sessions/claude/daily.jsonl').read_text(encoding='utf-8'))
 
+    def test_reader_downgrade_cannot_hide_the_only_message_inside_the_window(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('pause')
+        library = self.dir / 'library'
+        args = ['build', '--client', 'claude', '--sessions-only', '--no-model', '--library', library,
+                '--since', '2026-12-01T09:00:30Z', '--until']
+        end = '2026-12-01T09:01:30Z'
+        select()
+        self.assertEqual(self.run_cli(*args, end, '--run', entry=cli)['next_stage'], 'p2')
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in library.rglob('*') if p.is_file()}
+        select(legacy=True)
+        for flags in ([], ['--run']):
+            failed = self.run_cli(*args, end, *flags, entry=cli, code=3)
+            self.assertEqual((failed['coverage'], failed['next_stage']), ('partial', 'p1'))
+            self.assertEqual(failed['errors'], {'reader_incompatible': 1})
+            self.assertNotIn('outside_window', failed['gathered']['claude']['skipped'])
+        narrow = self.run_cli(*args, '2026-12-01T09:01:00Z', '--run', entry=cli)
+        self.assertEqual(narrow['gathered']['claude']['skipped'], {'window_conflict': 1})
+        select()
+        back = self.run_cli(*args, end, '--run', entry=cli)
+        self.assertEqual((back['next_stage'], back['gathered']['claude']['unchanged']), ('p2', 1))
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        select(legacy=True)
+        rows = [line for line in path.read_bytes().splitlines() if json.loads(line)['type'] != 'attachment']
+        path.write_bytes(b'\n'.join(rows) + b'\n')
+        empty = self.run_cli(*args, end, '--run', entry=cli)
+        self.assertEqual(empty['gathered']['claude']['skipped'], {'outside_window': 1})
+        self.assertEqual(empty['errors'], {})
+
     def test_cached_interruption_in_scope_survives_a_change_in_visible_window(self):
         cli, select = self.claude_install()
         path = self.queued_session('report')
