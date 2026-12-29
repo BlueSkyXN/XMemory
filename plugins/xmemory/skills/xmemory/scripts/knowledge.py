@@ -70,8 +70,23 @@ def remainder(line, quoted):
 
 
 def current_note(note):
-    current = note.partition('### 当前有效\n')[2] or note
-    return re.split(r'^### (?:经过|已失效)\s*$', current, maxsplit=1, flags=re.M)[0]
+    current = re.split(r'^### (?:经过|已失效)\s*$', note, maxsplit=1, flags=re.M)[0]
+    intro, heading, body = current.partition('### 当前有效\n')
+    if not heading or not body.strip():
+        return current
+    # P2 允许把有引用的暂停写在开头。只补正文未决定的明确对象，不从概述补出许可。
+    holds = {}
+    for line in intro.splitlines():
+        if line.lstrip().startswith('#') or not re.search(r'\[S\d+\]', line):
+            continue
+        for part in held_clauses(REF.sub('', line)):
+            part = part.strip(' -*')
+            if WITHDRAWAL.match(part) and (target := stated_target(part)):
+                holds[target] = part
+    if not holds:
+        return body
+    paused, permitted = delivery_targets(body)
+    return '\n'.join([body] + [part for target, part in holds.items() if target not in paused and target not in permitted])
 
 
 def split_chapter(body):

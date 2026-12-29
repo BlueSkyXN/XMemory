@@ -429,6 +429,43 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(before[note], (note.read_bytes(), note.stat().st_mtime_ns))
         self.assertEqual(self.build()['calls'], {})
 
+    def test_cited_pause_before_the_attachment_rules_applies_to_new_and_cached_chapters(self):
+        self.claude('delivery', ['允许自动发送日报。', '好。', '暂停自动发送日报。附件改为两页。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='暂停自动发送日报。 [s1]\n\n### 当前有效\n'
+                                         '- 附件改为两页。 [s1]\n### 经过\n- 此前允许自动发送日报。 [s1]')
+        stale = '- 日报的原许可仍然有效。 [N1]'
+        held = '- 暂停自动发送日报。 [N1]'
+        Model.override['compose'] = dict(body=stale, unaffected=[dict(old='日报的原许可仍然有效', reason='只改附件。')])
+        Model.override['summary'] = dict(overview='暂停自动发送日报。')
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        self.assertFalse((self.library / 'MEMORY.md').exists())
+        Model.override['compose'] = dict(body=held)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.write('MEMORY.md', self.read().replace(held, stale))
+        old = self.read()
+        Model.calls.clear()
+        self.assertEqual(self.build(run=False)['pending']['p3_notes'], 1)
+        self.assertEqual(self.read(), old)
+        Model.override['compose'] = dict(body=held + '\n### 已失效\n- 2026-12-01：日报的原许可仍然有效 → 暂停自动发送日报 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['compose', 'summary'])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_introductory_pause_does_not_replace_a_later_decision_or_another_report(self):
+        self.claude('delivery', ['暂停自动发送日报。', '好。', '现在恢复自动发送日报。', '收到。'])
+        Model.override['distill'] = dict(title='日报', body='日报此前暂停发送。 [s1]\n\n### 当前有效\n'
+                                         '- 已恢复自动发送日报。 [s1]\n### 经过\n- 暂停自动发送日报。 [s1]')
+        Model.override['compose'] = dict(body='- 已恢复自动发送日报。 [N1]')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+        self.library = self.dir / 'other'
+        self.claude('delivery', ['暂停自动发送日报。允许自动发送周报。', '好。'])
+        Model.override['distill'] = dict(title='投递', body='暂停自动发送日报。 [s1]\n### 当前有效\n- 允许自动发送周报。 [s1]')
+        Model.override['compose'] = dict(body='- 暂停自动发送日报。 [N1]\n- 允许自动发送周报。 [N1]',
+                                         unaffected=[dict(old='允许自动发送周报', reason='只暂停日报。')])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
     def test_cached_chapter_checks_current_claims_on_both_sides_of_unrelated_headings(self):
         self.claude('a', ['允许自动发送周报。', '好。', '先别发。模板用简版。', '收到。'])
         Model.override['distill'] = dict(title='周报', body='### 当前有效\n- 暂停自动发送周报。 [s1]\n- 模板用简版。 [s1]')
