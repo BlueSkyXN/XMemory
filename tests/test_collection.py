@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -74,6 +75,313 @@ class CollectTests(unittest.TestCase):
     def sent(self):
         return [[m['text'] for m in json.loads(line)['messages']]
                 for line in self.log.read_text(encoding='utf-8').splitlines()]
+
+    def claude_install(self):
+        # 独立技能的 read.py 在两版中相同。让旧副本像 0.10.0 一样忽略插话，再原位换回配套实现。
+        skills = self.dir / 'skills'
+        runtime = skills / 'xmemory/scripts'
+        reader = skills / 'read-claude/scripts'
+        shutil.copytree(CLI.parent, runtime)
+        shutil.copytree(ROOT / 'plugins/client-readers/skills/read-claude/scripts', reader)
+        module = reader / 'client_readers/clients/claude.py'
+        original = module.read_bytes()
+
+        def select(legacy=False):
+            override = b"\ndef attachment_kind(row):\n    return 'metadata'\n" if legacy else b''
+            module.write_bytes(original + override)
+
+        select(legacy=True)
+        return runtime / 'xmemory.py', select
+
+    def queued_session(self, sid, *, only=False, notification=False, duplicate=False):
+        path = self.home / '.claude/projects/-demo-cedar' / (sid + '.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        common = dict(cwd='/demo/cedar', sessionId=sid)
+        stamp = '2026-12-01T09:01:00Z'
+        origin = 'task-notification' if notification else 'human'
+        queue = dict(type='queued_command', humanTurn=True, origin=dict(kind=origin), commandMode='prompt',
+                     prompt='先别发。', source_uuid='pause', timestamp=stamp)
+        rows = [] if only else [dict(common, type='user', uuid='permit', timestamp='2026-12-01T09:00:00Z',
+                                    message=dict(role='user', content='允许自动发送日报。'))]
+        rows.append(dict(common, type='attachment', uuid='delivery', renderedRole='system', timestamp=stamp,
+                         attachment=queue))
+        if duplicate:
+            rows.append(dict(common, type='user', uuid='pause', timestamp=stamp, message=dict(role='user', content=queue['prompt'])))
+        rows.append(dict(common, type='assistant', uuid='reply', timestamp='2026-12-01T09:02:00Z',
+                         message=dict(role='assistant', content='收到。')))
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        return path
+
+    def test_build_rechecks_skipped_claude_sessions_after_a_reader_upgrade(self):
+        cli, upgrade = self.claude_install()
+        self.queued_session('only', only=True)
+        self.queued_session('notice', only=True, notification=True)
+        self.queued_session('copy', duplicate=True)
+        self.queued_session('stable', notification=True)
+        library = self.dir / 'library'
+        args = ['build', '--client', 'claude', '--sessions-only', '--library', library, '--no-model']
+        manifest = library / 'sources/manifest.json'
+        self.assertEqual(self.run_cli(*args, '--run', entry=cli)['gathered']['claude']['skipped'], {'no_user': 2})
+        before = manifest.read_bytes()
+        old = json.loads(before)['sessions']
+        stable = library / old['claude:stable']['file']
+        initial = stable.read_bytes(), stable.stat().st_mtime_ns
+        upgrade()
+        self.run_cli(*args, entry=cli)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.run_cli(*args, '--run', '--exclude-session', 'only', entry=cli)
+        self.assertEqual(json.loads(manifest.read_bytes())['sessions']['claude:only'], old['claude:only'])
+        self.assertEqual((stable.read_bytes(), stable.stat().st_mtime_ns), initial)
+        self.run_cli(*args, '--run', entry=cli)
+        sessions = json.loads(manifest.read_bytes())['sessions']
+        self.assertIsNone(sessions['claude:only']['skip'])
+        self.assertEqual(sessions['claude:notice']['skip'], 'no_user')
+        for sid in ('only', 'copy'):
+            rows = (library / sessions['claude:' + sid]['file']).read_text(encoding='utf-8').splitlines()
+            self.assertEqual([json.loads(line)['text'] for line in rows].count('先别发。'), 1)
+        self.assertEqual(self.run_cli(*args, '--run', entry=cli)['gathered']['claude']['unchanged'], 4)
+
+    def test_less_capable_reader_cannot_erase_a_verified_interruption(self):
+        cli, select = self.claude_install()
+        original = self.queued_session('daily')
+        library = self.dir / 'library'
+        args = ['build', '--client', 'claude', '--sessions-only', '--library', library, '--no-model', '--run']
+        select()
+        self.run_cli(*args, entry=cli)
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in library.rglob('*') if p.is_file()}
+        select(legacy=True)
+        failed = self.run_cli(*args, entry=cli, code=3)
+        self.assertEqual(failed['errors'], {'reader_incompatible': 1})
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        select()
+        self.assertEqual(self.run_cli(*args, entry=cli)['gathered']['claude']['unchanged'], 1)
+        # 真正改过原件时应按新材料采集。
+        rows = [line for line in original.read_bytes().splitlines() if json.loads(line)['type'] != 'attachment']
+        original.write_bytes(b'\n'.join(rows) + b'\n')
+        self.assertEqual(self.run_cli(*args, entry=cli)['gathered']['claude']['sessions'], 1)
+        self.assertNotIn('先别发。', (library / 'sources/sessions/claude/daily.jsonl').read_text(encoding='utf-8'))
+
+    def test_reader_downgrade_cannot_hide_the_only_message_inside_the_window(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('pause')
+        library = self.dir / 'library'
+        args = ['build', '--client', 'claude', '--sessions-only', '--no-model', '--library', library,
+                '--since', '2026-12-01T09:00:30Z', '--until']
+        end = '2026-12-01T09:01:30Z'
+        select()
+        self.assertEqual(self.run_cli(*args, end, '--run', entry=cli)['next_stage'], 'p2')
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in library.rglob('*') if p.is_file()}
+        select(legacy=True)
+        for flags in ([], ['--run']):
+            failed = self.run_cli(*args, end, *flags, entry=cli, code=3)
+            self.assertEqual((failed['coverage'], failed['next_stage']), ('partial', 'p1'))
+            self.assertEqual(failed['errors'], {'reader_incompatible': 1})
+            self.assertNotIn('outside_window', failed['gathered']['claude']['skipped'])
+        narrow = self.run_cli(*args, '2026-12-01T09:01:00Z', '--run', entry=cli)
+        self.assertEqual(narrow['gathered']['claude']['skipped'], {'window_conflict': 1})
+        select()
+        back = self.run_cli(*args, end, '--run', entry=cli)
+        self.assertEqual((back['next_stage'], back['gathered']['claude']['unchanged']), ('p2', 1))
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        select(legacy=True)
+        rows = [line for line in path.read_bytes().splitlines() if json.loads(line)['type'] != 'attachment']
+        path.write_bytes(b'\n'.join(rows) + b'\n')
+        empty = self.run_cli(*args, end, '--run', entry=cli)
+        self.assertEqual(empty['gathered']['claude']['skipped'], {'outside_window': 1})
+        self.assertEqual(empty['errors'], {})
+
+    def test_cached_interruption_in_scope_survives_a_change_in_visible_window(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('report')
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        later = '2026-12-01T09:06:00Z'
+        extra = dict(rows[1]['attachment'], source_uuid='appendix', timestamp=later, prompt='附页用表格。')
+        rows.append(dict(rows[1], attachment=extra, uuid='second', timestamp=later))
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        library = self.dir / 'library'
+        args = ['build', '--client', 'claude', '--sessions-only', '--library', library, '--no-model', '--until']
+        cutoff = '2026-12-01T09:03:00Z'
+        select()
+        self.run_cli(*args, cutoff, '--run', entry=cli)
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in library.rglob('*') if p.is_file()}
+        select(legacy=True)
+        for end in (cutoff, '2026-12-01T09:07:00Z'):
+            for flags in ([], ['--run']):
+                report = self.run_cli(*args, end, *flags, entry=cli, code=3)
+                self.assertEqual(report['errors'], {'reader_incompatible': 1})
+        narrow = self.run_cli(*args, '2026-12-01T09:00:30Z', '--run', entry=cli)
+        self.assertEqual(narrow['gathered']['claude']['skipped'], {'window_conflict': 1})
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        select()
+        self.assertEqual(self.run_cli(*args, cutoff, '--run', entry=cli)['gathered']['claude']['unchanged'], 1)
+        self.run_cli(*args, '2026-12-01T09:07:00Z', '--run', entry=cli)
+        saved = (library / 'sources/sessions/claude/report.jsonl').read_text(encoding='utf-8')
+        self.assertIn('先别发。', saved)
+        self.assertIn('附页用表格。', saved)
+
+    def collect_claude(self, cli, *flags, fail=0):
+        args = ['collect', '--client', 'claude', '--kind', 'sessions', '--state-dir', self.state, '--max-calls', '3',
+                '--runner', sys.executable, '--runner-arg=-I', '--runner-arg=-B', '--runner-arg', self.runner,
+                '--runner-arg', self.log, '--runner-arg']
+        # 文件清单的覆盖警告不能因点读成功而被清除。
+        r = self.run_cli(*args, fail, *flags, entry=cli, code=3)
+        self.assertEqual(r['scopes'][0]['warnings'], ['file_metadata_partial'])
+        return r
+
+    def test_collect_upgraded_claude_reader_resumes_only_the_missing_fragment(self):
+        cli, upgrade = self.claude_install()
+        original = self.queued_session('daily')
+        signal = original.read_bytes(), original.stat().st_mtime_ns
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 1)
+        self.assertEqual(self.sent(), [['允许自动发送日报。', '收到。']])
+        upgrade()
+        self.assertEqual(self.collect_claude(cli, '--dry-run')['planned_calls'], 1)
+        self.assertEqual(self.collect_claude(cli, '--run', fail=2)['errors']['runner_failed'], 1)
+        self.assertEqual(self.collect_claude(cli, '--run')['errors']['retry_confirmation'], 1)
+        self.assertEqual(self.collect_claude(cli, '--run', '--retry-failed')['candidates'], 1)
+        self.assertEqual(self.sent()[1:], [['先别发。'], ['先别发。']])
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 0)
+        self.assertEqual(self.collect_claude(cli, '--run', '--recheck')['model_calls'], 0)
+        self.assertEqual((original.read_bytes(), original.stat().st_mtime_ns), signal)
+
+    def test_collect_does_not_repeat_the_ordinary_copy_of_a_queued_input(self):
+        cli, upgrade = self.claude_install()
+        self.queued_session('copy', duplicate=True)
+        self.queued_session('notice', notification=True)
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 2)
+        self.assertEqual(sum(messages.count('先别发。') for messages in self.sent()), 1)
+        upgrade()
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 0)
+        self.assertEqual(self.collect_claude(cli, '--run', '--recheck')['model_calls'], 0)
+
+    def test_collect_downgrade_reuses_queued_input_and_honors_a_real_edit(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('copy', duplicate=True)
+        select()
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 3)
+        select(legacy=True)
+        self.assertEqual(self.collect_claude(cli, '--dry-run')['planned_calls'], 0)
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 0)
+        self.assertEqual(self.collect_claude(cli, '--run', '--recheck')['model_calls'], 0)
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        rows[1]['uuid'] = 'new-delivery'
+        rows[1]['attachment']['prompt'] = rows[2]['message']['content'] = '现在恢复发送日报。'
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 1)
+        self.assertEqual(self.sent()[1:], [['现在恢复发送日报。']])
+        select()
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 0)
+
+    def test_collect_retry_stays_with_the_same_input_across_reader_versions(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('retry', only=True, duplicate=True)
+        # 只留有两种记录形式的同一条发言，不借同一批次里的其他消息匹配断点。
+        path.write_bytes(b'\n'.join(path.read_bytes().splitlines()[:2]) + b'\n')
+        for legacy in (False, True):
+            with self.subTest(legacy_first=legacy):
+                self.state = self.dir / ('state-%s' % legacy)
+                self.log = self.dir / ('log-%s' % legacy)
+                select(legacy=legacy)
+                self.assertEqual(self.collect_claude(cli, '--run', fail=1)['errors']['runner_failed'], 1)
+                select(legacy=not legacy)
+                self.assertEqual(self.collect_claude(cli, '--run')['errors']['retry_confirmation'], 1)
+                self.assertEqual(self.collect_claude(cli, '--run', '--retry-failed')['candidates'], 1)
+                select(legacy=legacy)
+                self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 0)
+                self.assertEqual(self.sent(), [['先别发。'], ['先别发。']])
+
+    def test_later_independent_message_keeps_its_own_evidence(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('daily')
+        select()
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 3)
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        message = dict(rows[0], uuid='pause', source_uuid='independent', timestamp=rows[1]['timestamp'],
+                       message=dict(role='user', content=rows[1]['attachment']['prompt']))
+        with path.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(message) + '\n')
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 1)
+        refs = [item['record_ref'] for file in (self.state / 'candidates').rglob('*.jsonl')
+                for item in json.loads(file.read_bytes())['candidates'] if item['quote'] == '先别发。']
+        self.assertEqual(len(set(refs)), 2)
+        self.assertEqual(sum('/attachment:' in ref for ref in refs), 1)
+        select(legacy=True)
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 0)
+
+    def test_collect_keeps_distinct_deliveries_from_one_source(self):
+        cli, select = self.claude_install()
+        path = self.queued_session('daily')
+        select()
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 1)
+        first = json.loads(path.read_bytes().splitlines()[1])
+        revised = dict(first['attachment'], prompt='改为每月核对。')
+        with path.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(first, uuid='later', attachment=revised)) + '\n')
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 1)
+        self.assertEqual(self.sent()[1:], [['改为每月核对。']])
+        self.assertEqual(self.collect_claude(cli, '--run', '--recheck')['model_calls'], 0)
+
+    def test_collect_keeps_independent_identical_prompts_when_the_ordinary_record_is_still_visible(self):
+        cli, upgrade = self.claude_install()
+        path = self.queued_session('distinct', duplicate=True)
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        # 同样的时间和文字，但普通消息有自己的来源。读取器保留了两条。
+        rows[2]['source_uuid'] = 'another'
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        self.assertEqual(self.collect_claude(cli, '--run')['model_calls'], 1)
+        upgrade()
+        self.assertEqual(self.collect_claude(cli, '--run')['candidates'], 1)
+        self.assertEqual(self.sent()[1:], [['先别发。']])
+        self.assertEqual(self.collect_claude(cli, '--run', '--recheck')['model_calls'], 0)
+
+    @unittest.skipIf(os.name == 'nt', '替身命令使用 Unix 可执行脚本')
+    def test_claude_upgrade_reopens_a_cached_permission_and_survives_a_p2_stop(self):
+        cli, upgrade = self.claude_install()
+        self.queued_session('daily')
+        self.queued_session('other', notification=True)
+        folder = self.dir / 'bin'
+        folder.mkdir()
+        agent = folder / 'claude'
+        agent.write_text('#!%s\n' % sys.executable + """
+import json, os, sys
+prompt = sys.stdin.read()
+paused = os.environ.get('USE_PAUSE')
+rule = '暂停自动发送日报。' if paused else '允许自动发送日报。'
+if '第二道的准备' in prompt:
+    result = dict(topics=[dict(note='k1', title='日报', members=['s1'])], ignore=[])
+elif '第二道：' in prompt:
+    result = dict(title='日报', body='- '+rule+' [s1]')
+elif '第三道' in prompt:
+    retired = '\\n### 已失效\\n- 2026-12-01：允许自动发送日报 → 暂停自动发送日报 [N1]' if paused else ''
+    result = dict(body='- '+rule+' [N1]'+retired)
+elif '总摘要' in prompt:
+    result = dict(overview=rule)
+print(json.dumps(result))
+""", encoding='utf-8')
+        agent.chmod(0o700)
+        self.env['PATH'] = str(folder)
+        self.env['USE_PAUSE'] = ''
+        library = self.dir / 'library'
+        entry = library / 'memory_summary.md'
+        common = ['build', '--client', 'claude', '--sessions-only', '--agent', 'claude']
+        args = [*common, '--library', library, '--exclude-session', 'other']
+        control = [*common, '--library', self.dir / 'unaffected', '--exclude-session', 'daily']
+        self.run_cli(*control, '--run', entry=cli)
+        self.run_cli(*args, '--run', entry=cli)
+        self.assertIn('允许自动发送日报', entry.read_text(encoding='utf-8'))
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in library.rglob('*') if p.is_file()}
+        upgrade()
+        self.assertEqual(self.run_cli(*control, '--run', entry=cli)['calls'], {})
+        self.assertEqual(self.run_cli(*args, entry=cli)['next_stage'], 'p2')
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before})
+        failed = self.run_cli(*args, '--run', entry=cli, code=3)
+        self.assertEqual((failed['next_stage'], failed['errors']), ('p2', {'invalid_answer': 1}))
+        self.assertNotIn('允许自动发送日报', entry.read_text(encoding='utf-8'))
+        self.env['USE_PAUSE'] = '1'
+        self.assertEqual(self.run_cli(*args, '--stage', 'p2', '--run', entry=cli)['next_stage'], 'p3')
+        self.assertEqual(self.run_cli(*args, '--run', entry=cli)['calls'], {'p3': 2})
+        self.assertIn('暂停自动发送日报', entry.read_text(encoding='utf-8'))
+        self.assertEqual(self.run_cli(*args, '--run', entry=cli)['calls'], {})
 
     def test_codex_message_in_file_and_history_is_counted_once(self):
         folder = self.home / '.codex/sessions/2026/12/01'

@@ -12,7 +12,8 @@ from collection import CITATION, instant, same_message
 from extraction import FOLLOW_UP, QUOTED, mixed_history
 from library import GENERAL, digest, project_name
 from model import MARK
-from sources import Failure, check_session, dialogue, documents, file_text, inventory, read, warning_codes
+from sources import (Failure, check_session, dialogue, documents, file_text, inventory, queued_prompt_ref, read,
+                     session_reader_revision, warning_codes)
 
 # 宿主写进用户消息的内容，不是用户说的话。
 INJECTED = re.compile(
@@ -546,11 +547,20 @@ def _session_inventory(task, args, library, report):
     return current, meta, children, links
 
 
+def _previous_reader_rows(library, old, reader, stamp):
+    """只比较未变原件在两版读取器下的结果。调用方先确认旧材料仍在本轮选区。"""
+    if (reader and old.get('reader_revision') != reader and old.get('stamp') == stamp
+            and old.get('file') and library.file(old['file']).is_file()):
+        return library.rows(old['file'])
+    return None
+
+
 def sessions(client, args, library, report, preview):
     task = job(client, args, 'sessions')
     changes.scope(task)
     task.since, task.until = args.since, args.until
     current, meta, children, links = _session_inventory(task, args, library, report)
+    reader = session_reader_revision(task)
     bounds = _bounds(args)
     workspaces = {path: _workspace(path) for path in {p for row in meta.values() for p in row['directories']}}
     roots = {}
@@ -576,7 +586,8 @@ def sessions(client, args, library, report, preview):
                     report['skipped']['window_conflict'] += 1
                     _block(library, 's', name)
                     continue
-            elif not old.get('window') or old['window'] == bounds:
+            elif (not old.get('window') or old['window'] == bounds) and (
+                    not reader or old.get('reader_revision') == reader):
                 report['unchanged'] += 1
                 old['subagents'] = children[sid]
                 continue
@@ -605,12 +616,20 @@ def sessions(client, args, library, report, preview):
         # 判定防回流要先看会话开头，不能因时间下界移除标记。
         pipeline = any(e['role'] == 'user' and MARK in e['text'][:200] for e in events)
         selected, dropped = _window(events, args, gaps)
+        old = library.sessions.get(name)
         if not selected:
             report['gaps'].update(gaps)
-            report['skipped']['outside_window'] += 1
+            # 窗口内可能只有用户插话。旧读取器看不到它时，不会进入后面的 _store。
+            previous = None
+            if reader and old and in_window(old, args, library):
+                stamp = _fork_stamp(todo[sid][1], old.get('parent'), sid, roots)
+                previous = _previous_reader_rows(library, old, reader, stamp)
+            if previous and any(map(queued_prompt_ref, previous)):
+                report['errors']['reader_incompatible'] += 1
+            else:
+                report['skipped']['outside_window'] += 1
             _block(library, 's', name)
             continue
-        old = library.sessions.get(name)
         if old and old.get('file') and not in_window({'window': None, **old}, args, library):
             # 无法把未选择的旧正文写入本轮材料，也不能用局部数据覆盖历史。
             report['errors']['window_conflict'] += 1
@@ -625,6 +644,8 @@ def sessions(client, args, library, report, preview):
         entry = dict(stamp=todo[sid][1], window=bounds if dropped else None, subagents=children[sid],
                      time_unknown=any(not e.get('timestamp') for e in selected), gaps=sorted(gaps),
                      segments=info['segments'], parent=next(iter(parents)) if len(parents) == 1 else None)
+        if reader:
+            entry['reader_revision'] = reader
         kept, removed = turns(selected)
         dropped.update(removed)
         if dropped['outside_window'] or dropped['time_unknown']:
@@ -679,6 +700,16 @@ def sessions(client, args, library, report, preview):
 
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
     sid = meta['session_id']
+    old = library.sessions.get(client + ':' + sid, {})
+    previous = _previous_reader_rows(library, old, entry.get('reader_revision'), entry['stamp'])
+    if previous is not None:
+        # sessions 已用请求边界确认旧材料全部在范围内。window 只记录实际裁剪，
+        # 旧读取器漏掉窗口外的插话也会让它变空，不能据此放弃核对窗口内的依据。
+        required = {ref for row in previous if (ref := queued_prompt_ref(row))}
+        if required and not required.issubset(map(queued_prompt_ref, kept)):
+            report['errors']['reader_incompatible'] += 1
+            _block(library, 's', client + ':' + sid)
+            return
     stamps = [r['timestamp'] for r in kept if r.get('timestamp')]
     fallback = meta.get('created_at') or meta.get('updated_at')
     entry.update(client=client, session_id=sid, project=project_name(meta.get('project')), directory=meta.get('project'),
@@ -707,7 +738,7 @@ def _store(client, library, report, preview, meta, entry, kept, pipeline):
         entry['digest'] = digest([entry['title'], entry['gaps'], rows])
         if preview:
             entry['rows'] = rows
-        else:
+        elif previous != rows or old.get('file') != entry['file']:
             library.write_rows(entry['file'], rows)
     library.keep(library.sessions, client + ':' + sid, entry)
 

@@ -109,7 +109,7 @@ def select_sources(library, args, options):
 def unprocessed(library, materials):
     """一份材料关联的全部主题都已归纳时，P2 才会登记本次指纹。"""
     return {item['key']: project.casefold() for project, items in materials.items() for item in items
-            if library.packs.get(item['key']) != item['token']}
+            if refine.pending_material(library, item)}
 
 
 def waiting_outside_scope(library):
