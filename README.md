@@ -66,7 +66,7 @@ python3 -B "$xm" read --section "Maple 北港日报"
 
 ## 开始使用
 
-按 [安装说明](docs/release-install.md)安装三个入口及共享资源，选择宿主支持的用户指令入口加入最小读取告知。然后在新对话中尝试：
+按 [安装说明](docs/release-install.md)安装三个入口及共享资源，按需将[读取告知](plugins/xmemory/skills/xmemory/templates/agents-notice.md)合入宿主的用户指令。为指定项目写小结或选择检查步骤时，可以据此查找本次未说明的项目约定。升级技能不会改写宿主里的旧告知。在新对话中尝试：
 
 - “整理这些选定材料，写入 XMemory。”
 - “继续这个项目，先查过去的约定与未完成事项。”

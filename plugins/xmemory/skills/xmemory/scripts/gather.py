@@ -28,6 +28,7 @@ REPLY = re.compile(r'<send_user_message_question_reply>\s*(.*?)\s*</send_user_me
 ATTACHED = re.compile(r'\A\s*# Files (?:mentioned|pasted) by the user:?\s*\n(.*?)^## My request[^\n]*\n', re.S | re.M)
 FENCE = re.compile(r'^(```|~~~)[^\n]*\n(.*?)^\1[ \t]*$', re.S | re.M)
 USER_LIMIT, ANSWER_LIMIT, RECEIPT_LIMIT, CODE_LINES = 6000, 5000, 300, 12
+RECEIPT_BUDGET = 3 * RECEIPT_LIMIT
 IDLE_MINUTES = 30
 NATIVE_CHARS = 24000
 GATHER_VERSION = 2
@@ -96,14 +97,24 @@ def user_parts(text):
 
 
 def turns(events):
-    """每轮保留用户的话、最后的回答和至多三条简短回执。中间进度只计数。"""
+    """每轮保留用户的话、最后的回答和限长的短回执。中间进度只计数。"""
     kept, dropped = [], Counter()
     answer, receipts = None, []
 
     def close():
         nonlocal answer, receipts
-        dropped['receipt'] += max(0, len(receipts) - 3)
-        kept.extend(receipts[-3:])
+        if receipts:
+            # 沿用原有正文上限。优先保留首条和最近的完整回执，避免只看到末尾的成功。
+            kept.append(receipts[0])
+            room = RECEIPT_BUDGET - len(receipts[0]['text'])
+            start = len(receipts)
+            while start > 1:
+                room -= len(receipts[start - 1]['text'])
+                if room < 0:
+                    break
+                start -= 1
+            kept.extend(receipts[start:])
+            dropped['receipt'] += start - 1
         if answer is not None:
             kept.append(answer)
         answer, receipts = None, []
@@ -568,6 +579,7 @@ def sessions(client, args, library, report, preview):
         # 同一会话的文件和数据库可能记录了不同目录，无法唯一归属时不据正文推断分叉。
         candidates = {workspaces[p] for p in row['directories']}
         roots[sid] = candidates.pop() if len(candidates) == 1 else None
+    library.session_roots[client] = roots
     todo = {}
     for key, copies in current.items():
         sid = key.partition(':')[2]
@@ -586,8 +598,9 @@ def sessions(client, args, library, report, preview):
                     report['skipped']['window_conflict'] += 1
                     _block(library, 's', name)
                     continue
-            elif (not old.get('window') or old['window'] == bounds) and (
-                    not reader or old.get('reader_revision') == reader):
+            elif ((not old.get('window') or old['window'] == bounds)
+                  and (not reader or old.get('reader_revision') == reader)
+                  and (not old.get('dropped', {}).get('receipt') or old.get('receipt_budget') == RECEIPT_BUDGET)):
                 report['unchanged'] += 1
                 old['subagents'] = children[sid]
                 continue
@@ -647,6 +660,9 @@ def sessions(client, args, library, report, preview):
         if reader:
             entry['reader_revision'] = reader
         kept, removed = turns(selected)
+        # 保留曾按额度裁剪的标记。换版时省略数恰好归零，P2 也能区分旧的未标记指纹。
+        if removed['receipt'] or (old and old.get('receipt_budget')):
+            entry['receipt_budget'] = RECEIPT_BUDGET
         dropped.update(removed)
         if dropped['outside_window'] or dropped['time_unknown']:
             info['title'] = None
@@ -684,18 +700,6 @@ def sessions(client, args, library, report, preview):
         entry['stamp'] = _fork_stamp(entry['stamp'], entry['parent'], sid, roots)
         entry.update(branch='fork' if entry['parent'] else 'main', dropped={k: v for k, v in dropped.items() if v})
         _store(client, library, report, preview, meta[sid], entry, kept, pipeline)
-
-    # 同名项目仍按用户指定的名称筛选。只报告本轮可用会话中有歧义的项目数。
-    by_name = defaultdict(set)
-    for sid, root in roots.items():
-        name = client + ':' + sid
-        saved = library.sessions.get(name)
-        if (root and saved and not saved.get('skip') and saved['project'] != GENERAL
-                and ('s', name) not in library.unavailable):
-            by_name[saved['project'].casefold()].add(root)
-    collisions = sum(len(paths) > 1 for paths in by_name.values())
-    if collisions:
-        report['gaps']['project_name_collision'] += collisions
 
 
 def _store(client, library, report, preview, meta, entry, kept, pipeline):
@@ -921,3 +925,32 @@ def run(args, library, preview):
                 library.save()
         result[client] = {k: dict(v) if isinstance(v, Counter) else v for k, v in report.items()}
     return result
+
+
+def report_collisions(library, gathered):
+    """按后续加工实际选中的会话统计同名项目。只报数量，不把工作区路径带进报告。"""
+    cached = {}
+    projects, roots = defaultdict(set), defaultdict(set)
+    for entry in library.sessions.values():
+        if entry['project'] == GENERAL:
+            continue
+        client, sid = entry['client'], entry['session_id']
+        current = library.session_roots.get(client, {})
+        if sid in current:
+            # 本轮有多个候选目录时根为 None，不能靠缓存中的单个路径猜测。
+            root = current[sid]
+        else:
+            path = entry.get('directory')
+            if not isinstance(path, str):
+                continue
+            if path not in cached:
+                cached[path] = _workspace(path)
+            root = cached[path]
+        if root:
+            name = entry['project'].casefold()
+            roots[name].add(root)
+            projects[client].add(name)
+    for client, names in projects.items():
+        collisions = sum(len(roots[name]) > 1 for name in names)
+        if collisions:
+            gathered[client]['gaps']['project_name_collision'] = collisions

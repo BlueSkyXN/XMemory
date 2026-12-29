@@ -1538,6 +1538,82 @@ class DistillTests(NoteBuildFixture):
                 row = dict(type='response_item', timestamp='2026-12-%02dT09:0%d:00Z' % (day, i), payload=payload)
                 handle.write(json.dumps(row, ensure_ascii=False) + '\n')
 
+    def test_covered_receipt_is_evidence_even_when_summary_omits_it(self):
+        path = self.codex_with_summary('助手报告全部通过。')
+        with path.open('a', encoding='utf-8') as handle:
+            for i, text in enumerate(('sync succeeded', 'verification failed', 'build succeeded')):
+                payload = dict(type='function_call_output', call_id='t%d' % i, output=text)
+                handle.write(json.dumps(dict(type='response_item', timestamp='2026-12-01T09:01:1%dZ' % i, payload=payload)) + '\n')
+        args = ('--stage', 'p1', '--stage', 'p2')
+        self.build(*args, client='codex')
+        prompt, = [body for stage, body, _ in Model.calls if stage == 'distill']
+        self.assertIn('助手报告全部通过。', prompt)
+        self.assertEqual(re.findall(r'\[回执\] (.+)', prompt), ['sync succeeded', 'verification failed', 'build succeeded'])
+        self.assertNotIn('[助手报告] 好。', prompt)
+        self.assertEqual(self.build(*args, client='codex')['calls'], {})
+
+    def paired_receipt_source(self):
+        path = self.codex_with_summary('助手报告检查通过。')
+        initial = path.read_text(encoding='utf-8')
+
+        def update(omitted):
+            # 45 条各 20 字符。只有第 2、3 秒的插入项可能被省略，首尾和可见行保持不变。
+            rows = []
+            for second in [1, *range(2, 2 + omitted), *range(4, 48)]:
+                text = 'verification failed' if second in (2, 3) else 'validation succeeded'
+                payload = dict(type='function_call_output', call_id='t%d' % second, output=text)
+                rows.append(dict(type='response_item', timestamp='2026-12-01T09:01:%02dZ' % second, payload=payload))
+            path.write_text(initial + ''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+
+        def distill(prompt):
+            fact = '有回执省略，待核。' if '部分回执已省略' in prompt else '可见检查通过。'
+            return dict(title='核对', body='### 当前有效\n- %s [n1][s2]' % fact)
+
+        Model.override['distill'] = distill
+        return update
+
+    def test_paired_receipt_notice_invalidates_only_when_its_visibility_changes(self):
+        update = self.paired_receipt_source()
+        for omitted, changed in [(0, True), (1, True), (2, False), (0, True)]:
+            with self.subTest(omitted=omitted, changed=changed):
+                update(omitted)
+                before = self.manifest() if self.library.exists() else None
+                preview = self.build(client='codex', run=False)
+                self.assertEqual(preview['pending']['p2_projects'], int(changed))
+                if before is not None:
+                    self.assertEqual(self.manifest(), before)
+                Model.calls.clear()
+                calls = self.build(client='codex')['calls']
+                entry, = self.manifest()['sessions'].values()
+                self.assertEqual(entry['dropped'].get('receipt', 0), omitted)
+                if changed:
+                    self.assertEqual(set(calls), {'p2', 'p3'})
+                    prompt, = [text for stage, text, _ in Model.calls if stage == 'distill']
+                    self.assertEqual('部分回执已省略' in prompt, bool(omitted))
+                    self.assertEqual(prompt.count('[回执] validation succeeded'), 45)
+                    self.assertNotIn('verification failed', prompt)
+                else:
+                    self.assertEqual(calls, {})
+                self.assertEqual(self.build(client='codex')['calls'], {})
+
+    def test_upgrading_when_the_paired_gap_has_just_disappeared(self):
+        update = self.paired_receipt_source()
+        update(0)
+        self.build(client='codex')
+        unmarked = self.manifest()['packs']
+        update(1)
+        self.build(client='codex')
+        # 旧版同线程指纹只含可见行。有省略时已写出提示，记下的指纹仍与最初相同。
+        old = self.manifest()
+        old['packs'] = unmarked
+        (self.library / 'sources/manifest.json').write_text(json.dumps(old), encoding='utf-8')
+        update(0)
+        self.assertEqual(self.build(client='codex', run=False)['next_stage'], 'p2')
+        self.assertEqual(self.manifest(), old)
+        self.assertEqual(self.build('--no-model', client='codex')['next_stage'], 'p2')
+        self.assertIn('p2', self.build('--stage', 'p2', '--stage', 'p3', client='codex')['calls'])
+        self.assertEqual(self.build(client='codex')['calls'], {})
+
     def test_legacy_summary_note_cannot_return_hidden_dialogue_to_a_smaller_window(self):
         path = self.codex_with_summary()
         self.append(path, 2, '第二天另存三份。', '收到。')
