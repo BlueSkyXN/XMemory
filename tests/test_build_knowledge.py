@@ -451,6 +451,16 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(self.stages(), ['compose', 'summary'])
         self.assertEqual(self.build()['calls'], {})
 
+    def test_cited_pause_can_name_the_report_before_the_action_in_the_intro(self):
+        self.claude('a', ['暂停自动发送日报。附件改为两页。', '好。'])
+        Model.override['compose'] = dict(body='- 日报的原许可仍然有效。 [N1]')
+        for i, statement in enumerate(('日报暂停发送。', '《日报》暂停发送。', '日报已暂停自动发送。', '日报发送已暂停。')):
+            with self.subTest(statement=statement):
+                self.library = self.dir / ('book%d' % i)
+                Model.override['distill'] = dict(title='日报', body=statement + ' [s1]\n### 当前有效\n- 附件改为两页。 [s1]')
+                self.assertEqual(self.build(code=3)['next_stage'], 'p3')
+                self.assertFalse((self.library / 'MEMORY.md').exists())
+
     def test_introductory_pause_does_not_replace_a_later_decision_or_another_report(self):
         self.claude('delivery', ['暂停自动发送日报。', '好。', '现在恢复自动发送日报。', '收到。'])
         Model.override['distill'] = dict(title='日报', body='日报此前暂停发送。 [s1]\n\n### 当前有效\n'

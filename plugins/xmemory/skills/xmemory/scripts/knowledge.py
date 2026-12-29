@@ -5,10 +5,10 @@ from typing import NamedTuple
 
 from library import digest
 from model import MARK
-from refine import (DELIVERY_QUESTION, HOLD, REF, SAFE, STATE_RULE, WITHDRAWAL, asserted_permissions, check_current_state,
-                    conflicting_refs, day, grants_permission, held_clauses, markdown, note_refs, parallel,
+from refine import (DELIVERY_QUESTION, HOLD, PAST_LABELS, REF, SAFE, STATE_RULE, WITHDRAWAL, asserted_permissions,
+                    check_current_state, conflicting_refs, day, grants_permission, held_clauses, markdown, note_refs, parallel,
                     permission_clauses, recipient_changes, recipient_terms, record_failure, resolve, restoration_claims,
-                    restoration_clause, restoration_target, safe, split_note, stated_target, valid_day, words)
+                    restoration_clause, restoration_target, safe, split_note, stated_target, subject_length, valid_day, words)
 from sources import Failure
 
 SECTION_LIMIT = 3500
@@ -81,7 +81,13 @@ def current_note(note):
             continue
         for part in held_clauses(REF.sub('', line)):
             part = part.strip(' -*')
-            if WITHDRAWAL.match(part) and (target := stated_target(part)):
+            target = stated_target(part)
+            if not target:
+                continue
+            # “日报暂停发送”点名了对象；“日报此前暂停发送”是经过，不能把时间词算进对象名。
+            subject = part[:subject_length(part, target)]
+            if WITHDRAWAL.match(part) or (subject and not subject.startswith(PAST_LABELS)
+                                          and not subject.endswith(PAST_LABELS)):
                 holds[target] = part
     if not holds:
         return body
