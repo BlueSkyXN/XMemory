@@ -1365,6 +1365,128 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertNotIn('summary', self.stages())
         self.assertEqual(source, self.read())
 
+    def seed_two_wrong_restorations(self):
+        names = ('日报', '周报')
+        for i, name in enumerate(names):
+            self.claude('send%d' % i, ['现在恢复自动发送%s。' % name + '保存相关记录。' * 190, '好。'], start=i * 60)
+        Model.override['group'] = dict(topics=[dict(title=n, members=['s%d' % i]) for i, n in enumerate(names, 1)])
+
+        def distill(text):
+            name = next(n for n in names if '主题：' + n in text)
+            return dict(title=name, body='### 当前有效\n- 已恢复自动发送%s。 [s1]\n- %s [s1]' % (name, '保存相关记录。' * 190))
+
+        Model.override['distill'] = distill
+        self.build('--stage', 'p1', '--stage', 'p2')
+        numbers = self.manifest()['numbers']
+        refs = {n: 'N%d' % next(number for path, number in numbers.items() if n in path) for n in names}
+        Model.override['compose'] = dict(body='\n'.join('- 已恢复自动发送%s。 [%s]' % (n, refs[n]) for n in names))
+        Model.override['summary'] = dict(overview='旧入口概览。')
+        self.build()
+        old = self.read().replace('已恢复自动发送', '已恢复自动发送双').replace(
+            '## cedar\n', '## cedar\n\n人工批注：保留签收单。\n')
+        self.write('MEMORY.md', old)
+        self.write('memory_summary.md', self.read('memory_summary.md') + '\n人工导航：查签收单。\n')
+        Model.calls.clear()
+
+        def correct(text):
+            (ref, _, _), = Model.blocks(text)
+            name = next(n for n in names if refs[n] == ref)
+            index = names.index(name) + 1
+            return dict(body='- 已恢复自动发送%s。 [%s]\n### 已失效\n'
+                        '- 2026-12-%02d：已恢复自动发送双%s → 已恢复自动发送%s [%s]' % (name, ref, index, name, name, ref))
+
+        Model.override['compose'] = correct
+        Model.override['summary'] = dict(overview='按核对后的安排处理。')
+        return old, correct, refs
+
+    def test_restore_conflicts_resume_one_note_at_a_time_without_publishing_a_partial_chapter(self):
+        old, correct, refs = self.seed_two_wrong_restorations()
+        args = ('--stage', 'p3', '--budget', '8000')
+        self.assertEqual(self.build(*args, run=False)['pending']['p3_notes'], 2)
+        first = self.build(*args, '--max-calls', '1', code=3)
+        self.assertEqual(first['errors'], {'call_limit': 1})
+        self.assertTrue(any('--max-calls' in d['message'] for d in first['diagnostics']))
+        # 未通过整章校验的两批都没有写回。重开按原章和当次范围重新核对。
+        self.assertEqual(first['pending']['p3_notes'], 2)
+        self.assertEqual(self.read(), old)
+        self.assertIn('待处理', self.read('memory_summary.md'))
+        self.assertNotIn('旧入口概览', self.read('memory_summary.md'))
+        before = self.read('sources/manifest.json')
+        self.assertEqual(self.build(*args, run=False)['forecast']['p3_notes'], 2)
+        self.assertEqual(self.read('sources/manifest.json'), before)
+
+        start = Model.blocks(Model.calls[0][1])[0][0]
+        end = next(n for n in refs if refs[n] != start)
+
+        def wrong_second(text):
+            if Model.blocks(text)[0][0] == start:
+                return correct(text)
+            return dict(body='- 已恢复自动发送双%s。 [%s]' % (end, refs[end]))
+
+        Model.override['compose'] = wrong_second
+        self.assertEqual(self.build(*args, code=3)['errors'], {'invalid_answer': 1})
+        self.assertEqual(self.read(), old)
+        self.assertNotIn('summary', self.stages())
+        Model.override['compose'] = correct
+        self.assertEqual(self.build(*args)['coverage'], 'complete')
+        self.assertEqual([Model.blocks(text)[0][0] for role, text, _ in Model.calls if role == 'compose'],
+                         [start, start, refs[end], refs[end], start, refs[end]])
+        self.assertEqual(self.stages().count('summary'), 1)
+        current, _, history = self.read().partition('### 已失效')
+        self.assertIn('人工批注：保留签收单。', current)
+        for name in ('日报', '周报'):
+            self.assertIn('已恢复自动发送%s。' % name, current)
+            self.assertNotIn('已恢复自动发送双' + name, current)
+            self.assertEqual(history.count('已恢复自动发送双' + name), 1)
+        self.assertIn('人工导航：查签收单。', self.read('memory_summary.md'))
+        self.assertEqual(self.build(*args)['calls'], {})
+
+    def test_restarting_a_limited_repair_checks_current_scope_notes_and_manual_text(self):
+        _, correct, _ = self.seed_two_wrong_restorations()
+        self.claude('elsewhere', ['生成预览，不投递。', '好。'], project=fixture.BIRCH, start=120)
+        Model.override.clear()
+        Model.override['summary'] = dict(focus=[dict(text='独立项目保留预览。', projects=['P1'])])
+        self.build('--project', 'birch')
+        old = self.read()
+        Model.override['compose'] = correct
+        args = ('--stage', 'p3', '--project', 'cedar', '--budget', '8000')
+        for _ in range(2):
+            result = self.build(*args, '--max-calls', '1', code=3)
+            self.assertEqual((result['errors'], result['next_stage']), ({'call_limit': 1}, 'p3'))
+            self.assertEqual(self.read(), old)
+            self.assertIn('待处理', self.read('memory_summary.md'))
+        self.write('MEMORY.md', old.replace('保留签收单。', '本周改用纸本。'))
+        path, _ = self.note('cedar')
+        self.write(path, self.read(path).replace('保存相关记录。', '月末保留收据。', 1))
+        Model.calls.clear()
+        scope = self.build(*args, '--until', '2026-12-02', code=3)
+        self.assertEqual(scope['errors'], {'section_scope': 1})
+        self.assertFalse(Model.calls)
+        result = self.build(*args, '--max-calls', '2', code=3)
+        self.assertEqual((result['errors'], result['pending']['p3_notes']), ({'call_limit': 1}, 0))
+        self.assertIn('月末保留收据。', ''.join(text for _, text, _ in Model.calls))
+        self.assertIn('本周改用纸本。', self.read())
+        self.assertEqual(self.read().split('## birch\n')[1], old.split('## birch\n')[1])
+        self.assertIn('摘要待更新', self.read('memory_summary.md'))
+        self.assertEqual(self.build(*args, '--max-calls', '1')['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['compose', 'compose', 'summary'])
+        self.assertIn('独立项目保留预览。', self.read('memory_summary.md'))
+
+    def test_a_batch_cannot_use_an_outstanding_error_to_introduce_another_one(self):
+        old, correct, refs = self.seed_two_wrong_restorations()
+        args = ('--stage', 'p3', '--budget', '8000')
+        for new in ('- 已恢复自动发送月报。 [%s]' % refs['日报'], '- 已恢复自动发送双周报。 [N1][N2]'):
+            def wrong(text):
+                return dict(body=new + '\n' + correct(text)['body'])
+            Model.override['compose'] = wrong
+            result = self.build(*args, code=3)
+            self.assertEqual(result['errors'], {'invalid_answer': 1})
+            self.assertEqual(result['pending']['p3_notes'], 2)
+            self.assertEqual(self.read(), old)
+        Model.override['compose'] = correct
+        self.assertEqual(self.build(*args)['coverage'], 'complete')
+        self.assertEqual(self.build(*args)['calls'], {})
+
     def test_multi_batch_resume_only_submits_pending_notes(self):
         self.claude('a', ['日报工作日生成。', '好的。'])
         self.claude('b', ['周报改到周五。', '明白。'], start=60)

@@ -464,10 +464,13 @@ def mark_pending(library, upstream):
 def compose(library, calls, options, report, *, upstream=None):
     recover_summary(library)
     current, eligible, dates, periods, todo, blocked = prepare(library, options, report, preview=False, upstream=upstream)
+    # 有旧冲突待下一批更正时，只在本次运行中暂存该项目的正文和已核对的笔记。
+    drafts = {}
 
     def work(job):
         key, fresh, tokens = job
-        state, body = library.projects[key], current.get(key, ('', ''))[1]
+        state = library.projects[key]
+        body = drafts[key][0] if key in drafts else current.get(key, ('', ''))[1]
         text = '项目：%s\n\n已有章节：\n%s\n\n本轮笔记：\n' % (state['name'], body or '（无）')
         remaining, group, notes = options.budget - len(text.encode('utf-8')), {}, {}
         for path in fresh:
@@ -483,20 +486,45 @@ def compose(library, calls, options, report, *, upstream=None):
             notes[ref] = current_note(split_note(note)[0])
         if not group:
             raise Failure('input_too_large', '现有章节和单篇笔记超出请求上限，请提高 --budget 或分拆内容')
+        later = set(fresh) - group.keys()
+        deferred = {ref for ref in restoration_conflicts(body, library, eligible[key])
+                    if eligible[key][ref] in later} if later else set()
+
+        def reserved_lines(chapter):
+            return [line for line in chapter.splitlines() if note_refs(line) & deferred]
+
         limit = min(SECTION_LIMIT, 1200 + 200 * len(state['notes']))
         def validate(got):
             updated = update_body(body, got.get('body'), set(notes), periods, report)
             check_permissions(body, updated, notes, got.get('unaffected'))
-            if any(restoration_conflicts(updated, library, eligible[key])):
+            # 只容许后续批次负责的旧冲突原样留在草稿里，不能借同一编号改写或新增条目。
+            if (set(restoration_conflicts(updated, library, eligible[key])) != deferred
+                    or (deferred and reserved_lines(updated) != reserved_lines(body))):
                 raise Failure('invalid_answer', '恢复的投递对象或收件范围变更超出本行所引笔记的许可范围')
             return updated, group, safe(got.get('hook'), 80).replace('\n', ' '), words(got.get('keywords'))
-        return calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
+        try:
+            result = calls.ask('p3', COMPOSE.replace('{limit}', str(limit)), text, validate)
+        except Failure as exc:
+            if exc.code == 'call_limit' and key in drafts:
+                raise Failure('call_limit', '本章仍有旧许可待核对，原章和进度未替换。请提高 --max-calls，让本章各批更正在同一次运行中完成') from None
+            raise
+        return result, bool(deferred)
 
-    # 每个项目每轮只取一包。保存成功后才推进这批笔记，下一轮用刚写入的章节接续。
+    # 每个项目每轮只取一包。整章通过后才写入正文、推进笔记指纹和刷新入口。
     pending = {key for key, _, _ in todo}
     while todo:
         jobs, todo = todo, []
-        for (key, fresh, tokens), (body, group, hook, keywords) in parallel(work, jobs, options.workers, report, 'p3'):
+        for (key, fresh, tokens), (result, deferred) in parallel(work, jobs, options.workers, report, 'p3'):
+            body, group, hook, keywords = result
+            if len(group) < len(fresh):
+                todo.append((key, fresh[len(group):], tokens))
+            else:
+                pending.remove(key)
+            if key in drafts:
+                group.update(drafts.pop(key)[1])
+            if deferred:
+                drafts[key] = body, group
+                continue
             state = library.projects[key]
             title = current[key][0] if key in current else state['name']
             write_section(library, key, title, body, eligible[key])
@@ -509,10 +537,6 @@ def compose(library, calls, options, report, *, upstream=None):
                 write_summary(library, current, defaultdict(list), {key}, dates, eligible,
                               pending={key: '摘要待更新，请先查主记忆。'})
             library.save()
-            if len(group) < len(fresh):
-                todo.append((key, fresh[len(group):], tokens))
-            else:
-                pending.remove(key)
     for key in pending:
         del eligible[key]
         dates.pop(key, None)
