@@ -429,6 +429,81 @@ class KnowledgeTests(NoteBuildFixture):
         self.assertEqual(before[note], (note.read_bytes(), note.stat().st_mtime_ns))
         self.assertEqual(self.build()['calls'], {})
 
+    def test_cached_chapter_checks_current_claims_on_both_sides_of_unrelated_headings(self):
+        self.claude('a', ['允许自动发送周报。', '好。', '先别发。模板用简版。', '收到。'])
+        Model.override['distill'] = dict(title='周报', body='### 当前有效\n- 暂停自动发送周报。 [s1]\n- 模板用简版。 [s1]')
+        active = '- 暂停自动发送周报。 [N1]'
+        Model.override['compose'] = dict(body=active)
+        Model.override['summary'] = dict(overview='暂停自动发送周报。')
+        self.build()
+        with mock.patch.object(sys, 'path', [str(fixture.SCRIPTS), *sys.path]):
+            from knowledge import sections, summary_tokens
+            from library import Library
+        original = self.read()
+        stale = '### 当前投递权限\n- 周报的原许可仍然有效。 [N1]'
+        both = '### 当前投递权限\n' + active + '\n- 原许可仍然有效。 [N1]'
+        styles = ['### %s\n- 模板用简版。 [N1]' % heading for heading in ('当前有效', '经过', '版式', '已失效附件')]
+        styles.extend(['### 版式\n- 模板示例 `### 已失效`。 [N1]', '#### 已失效\n- 模板用简版。 [N1]'])
+        Model.calls.clear()
+        for style in styles:
+            for permission in (stale, both):
+                for parts in ((style, permission), (permission, style)):
+                    with self.subTest(parts=parts):
+                        old = original.replace(active, '\n'.join(parts))
+                        self.write('MEMORY.md', old)
+                        # 保持旧章与正确摘要的指纹匹配，只观察引用核对带来的待办。
+                        library = Library(self.library)
+                        current, _ = sections(library)
+                        library.overview['projects'] = summary_tokens(library, current, ['cedar'], {'cedar': '2026-12-01'})
+                        library.save()
+                        preview = self.build(run=False)
+                        self.assertEqual((preview['next_stage'], preview['pending']['p3_notes']), ('p3', 1))
+                        self.assertEqual(self.read(), old)
+        self.assertFalse(Model.calls)
+
+    def test_literal_archive_text_survives_correction_and_summary_refresh(self):
+        self.claude('a', ['允许自动发送周报。模板用详版。', '好。', '先别发。模板用简版。', '收到。'])
+        Model.override['distill'] = dict(title='周报', body='### 当前有效\n- 暂停自动发送周报。 [s1]\n'
+                                         '- 模板用简版。 [s1]\n### 经过\n- 模板用详版。 [s1]')
+        prefix = '### 已失效附件\n- 模板用简版。 [N1]\n- 模板示例 `### 已失效`。 [N1]\n\n### 当前投递权限\n'
+        active = '- 暂停自动发送周报。 [N1]'
+        stale = '- 周报的原许可仍然有效。 [N1]'
+        Model.override['compose'] = dict(body=prefix + stale)
+        self.assertEqual(self.build(code=3)['errors'], {'invalid_answer': 1})
+        Model.override['compose'] = dict(body=prefix + active)
+        Model.override['summary'] = dict(overview='暂停自动发送周报。')
+        self.assertEqual(self.build()['coverage'], 'complete')
+        manual = '人工备注：在模板中保留 `### 已失效` 示例。'
+        prior = '- 2026-12-01：模板用详版 → 模板用简版 [N1]'
+        old = self.read().replace(active, stale + '\n' + manual + '\n### 已失效\n' + prior)
+        self.write('MEMORY.md', old)
+        Model.calls.clear()
+        self.assertEqual(self.build(run=False)['pending']['p3_notes'], 1)
+        self.assertEqual(self.read(), old)
+        archive = '- 2026-12-01：周报的原许可仍然有效 → 暂停自动发送周报 [N1]'
+        Model.override['compose'] = dict(body='### 当前投递权限\n' + active + '\n### 已失效\n' + archive)
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.stages(), ['compose', 'summary'])
+        current, _, history = self.read().partition('\n### 已失效\n')
+        self.assertIn(prefix, current)
+        self.assertIn(manual, current)
+        self.assertIn(active, current)
+        self.assertNotIn(stale, current)
+        self.assertIn(prior + '\n' + archive, history)
+        self.assertIn('暂停自动发送周报。', Model.calls[-1][1])
+        self.assertNotIn(' → ', Model.calls[-1][1])
+        self.assertEqual(self.build()['calls'], {})
+
+    def test_cached_chapter_keeps_a_historical_permission_before_a_current_pause(self):
+        self.claude('a', ['允许自动发送周报。', '好。', '先别发。', '收到。'])
+        Model.override['distill'] = dict(title='周报', body='### 当前有效\n- 暂停自动发送周报。 [s1]\n'
+                                         '### 经过\n- 此前允许自动发送周报。 [s1]')
+        Model.override['compose'] = dict(body='### 经过\n- 此前，周报的原许可仍然有效。 [N1]\n'
+                                         '### 当前投递权限\n- 暂停自动发送周报。 [N1]',
+                                         unaffected=[dict(old='此前，周报的原许可仍然有效', reason='仅说明暂停前的历史。')])
+        self.assertEqual(self.build()['coverage'], 'complete')
+        self.assertEqual(self.build()['calls'], {})
+
     def test_cached_denial_and_question_do_not_reinstate_a_permission(self):
         self.claude('a', ['暂停自动发送日报。', '好。'])
         Model.override['distill'] = dict(title='日报', body='- 暂停自动发送日报。 [s1]')

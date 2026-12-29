@@ -36,6 +36,7 @@ SUMMARY = MARK + ''' 你负责给记忆库的总摘要补充导航。输入是�
 SECTION = re.compile(r'^<!-- project:([^\n]+?) -->\n## ([^\n]+)\n(.*?)(?=^<!-- project:|^ {0,3}#{1,2}(?:[ \t]|$)|\Z)', re.S | re.M)
 DEFINITION = re.compile(r'^\[(N\d+)\]: (\S+)\n?', re.M)
 ARCHIVE = '### 已失效'
+ARCHIVE_LINE = re.compile(r'^[^\S\n]*' + re.escape(ARCHIVE) + r'[^\S\n]*$', re.M)
 SUMMARY_WARNING = '摘要中有已暂停的许可，请先查主记忆。'
 
 
@@ -73,6 +74,12 @@ def current_note(note):
     return re.split(r'^### (?:经过|已失效)\s*$', current, maxsplit=1, flags=re.M)[0]
 
 
+def split_chapter(body):
+    """只有独占一行的完整归档标题能结束现行条目，正文示例和相似标题原样保留。"""
+    heading = ARCHIVE_LINE.search(body)
+    return (body[:heading.start()], body[heading.end():]) if heading else (body, '')
+
+
 def delivery_targets(text):
     """分别取暂停和许可的完整对象名。明确恢复和恢复后的许可指向同一对象。"""
     paused = {stated_target(part) for part in held_clauses(text)}
@@ -82,7 +89,7 @@ def delivery_targets(text):
 
 def cited_claims(body):
     """只核对能归到单篇笔记的现行条目，多篇合引时不推断各自的对象。"""
-    for line in body.partition(ARCHIVE)[0].splitlines():
+    for line in split_chapter(body)[0].splitlines():
         refs = note_refs(line)
         if len(refs) == 1:
             yield next(iter(refs)), claim(line)
@@ -112,7 +119,7 @@ def restored_names(text):
 def restoration_conflicts(body, library, paths):
     """逐行核对恢复及明确的收件范围变更。合引只取本行引用的当前依据。"""
     permitted, scopes = {}, {}
-    for line in body.partition(ARCHIVE)[0].splitlines():
+    for line in split_chapter(body)[0].splitlines():
         if '恢复' not in line and '收件范围' not in line:
             continue
         refs = note_refs(line)
@@ -135,7 +142,7 @@ def check_permissions(before, updated, notes, unaffected):
     """核对仍生效的许可与暂停。笔记经过里的历史暂停不改变已恢复的安排。"""
     def decisions(body):
         permissions, holds = set(), set()
-        for line in body.partition(ARCHIVE)[0].splitlines():
+        for line in split_chapter(body)[0].splitlines():
             if not note_refs(line):
                 continue
             for part in re.split(r'[。；;]', claim(line)):
@@ -221,10 +228,10 @@ def update_body(before, proposed, incoming, periods, report):
         raise Failure('invalid_answer', '章节内容缺失、过长或包含控制标记')
     allowed = note_refs(before) | incoming
     body, used = resolve(markdown(proposed, 16000), {r: '[%s]' % r for r in allowed}, report)
-    check_current_state(body.partition(ARCHIVE)[0])
+    check_current_state(split_chapter(body)[0])
     if note_refs(proposed) - allowed or not incoming.issubset(used):
         raise Failure('invalid_answer', '章节引用超出范围或漏掉本批笔记')
-    active, _, history = before.partition(ARCHIVE)
+    active, history = split_chapter(before)
     old = active.rstrip().splitlines()
     additions, retired = [], history.strip().splitlines()
     archive, heading = False, ''
@@ -334,7 +341,7 @@ def prepare(library, options, report, *, preview, upstream=None):
                                 paused_by_note[ref] = conflict
             # 旧章可能只写许可而漏掉暂停。与摘要一样，只核对明确断言，避免把“不再允许”当成许可。
             if paused_by_note:
-                for ref, text in cited_claims(current_note(old)):
+                for ref, text in cited_claims(old):
                     if ref in paused_by_note and paused_by_note[ref].intersection(asserted_permissions(text)):
                         recheck.append(paths[ref])
             recheck.extend(paths[ref] for ref in restoration_conflicts(old, library, paths))
@@ -522,7 +529,7 @@ def habit_supported(library, text, keys, current, eligible, *, recheck=None):
     for key in keys:
         if recheck is not None and key not in recheck:
             continue
-        lines = current[key][1].partition(ARCHIVE)[0].splitlines()
+        lines = split_chapter(current[key][1])[0].splitlines()
         # “取消某项要求”也可能逐字复述原话，只有独立的有效句子才能保留为习惯。
         refs = {r for line in lines if remainder(line, text) is not None for r in note_refs(line)}
         found = False
@@ -552,7 +559,7 @@ def scope_conflict(changes, terms):
 
 def summary_restrictions(body):
     """首次写章节可能只有当前暂停，尚无旧许可可归档。两类依据都只取本项目。"""
-    active, _, archive = body.partition(ARCHIVE)
+    active, archive = split_chapter(body)
     current = {part.strip() for line in active.splitlines() if note_refs(line)
                for part in re.split(r'[。；;]', claim(line))}
     paused = {stated_target(part) for sentence in current for part in held_clauses(sentence)} - {'', None}
@@ -702,7 +709,7 @@ def overview(library, calls, options, current, eligible, dates, report):
         for key in pending + sorted(context):
             label = 'P%d' % (len(labels) + 1)
             title, body = current[key]
-            block = '===== %s | %s | 最近 %s\n%s\n\n' % (label, title, dates.get(key) or '未知', REF.sub('', body.partition(ARCHIVE)[0]))
+            block = '===== %s | %s | 最近 %s\n%s\n\n' % (label, title, dates.get(key) or '未知', REF.sub('', split_chapter(body)[0]))
             size = len(block.encode('utf-8'))
             if size > remaining:
                 break

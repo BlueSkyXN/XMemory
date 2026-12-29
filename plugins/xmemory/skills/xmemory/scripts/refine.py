@@ -1052,7 +1052,8 @@ def conflicting_refs(body, *, topic=False):
     """P2 笔记和 P3 章节共享现行条目校验。返回需核查的暂停依据，不自动删除原文。"""
     holds, claims = defaultdict(set), defaultdict(set)
     for line in body.splitlines():
-        if line.strip() in ('### 已失效', '### 经过'):
+        # “经过”只在 P2 笔记中划分历史。P3 项目章节到“已失效”才结束现行条目。
+        if line.strip() == '### 已失效' or (topic and line.strip() == '### 经过'):
             break
         if line.lstrip().startswith('#'):
             continue
